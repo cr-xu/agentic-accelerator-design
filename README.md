@@ -4,6 +4,20 @@ An Agentic AI Framework for Accelerator Lattice Design.
 
 It utilizes the [Academy](https://github.com/academy-agents/academy) package to deploy agents across distributed and federated resources.
 
+## Concrete Execution Plan
+
+The first executable milestone is tracked in [plan/v1-demo.md](plan/v1-demo.md).
+
+## Local Environment
+
+Copy `.env.example` to `.env` and fill in the LLM settings before running the live reporter path:
+
+```bash
+cp .env.example .env
+```
+
+The CLI loads `.env` automatically for `aad run`. Reporter-specific variables are optional and fall back to the global `AAD_*` values. For ARGO, set `AAD_PROVIDER=argo`, keep the model as the ARGO model ID, and use `AAD_API_KEY=$USER`.
+
 ## Conceptual Workflow
 
 ### Optimization Only
@@ -26,6 +40,71 @@ It utilizes the [Academy](https://github.com/academy-agents/academy) package to 
 8. Analyze the existing result, start new configurations
 
 ## Conceptual Structure and Interfaces for Implementation
+
+Architecture (High level)
+
+```mermaid
+flowchart TD
+    A[User Design Prompt] --> B[Requirement Parser<br/>LLM → DesignRequest]
+    B --> C[Design Planner<br/>LLM → LatticeCandidate]
+    C --> D[Deterministic Validator<br/>Schema + physics checks]
+    D --> E[Simulation Builder<br/>Cheetah → SimulationConfig]
+    E --> F[Optimization Builder<br/>Xopt VOCS + evaluator]
+    F --> G[Academy Execution Backend<br/>local / Globus / federated]
+    G --> H[Result Analyzer<br/>metrics + plots + next step]
+    H --> I[Experiment Store<br/>JSONL / SQLite / artifacts]
+
+    D -->|invalid| C
+    H -->|iterate| C
+```
+
+Execution (long-term planned)
+
+```mermaid
+flowchart LR
+    A[User prompt] --> B[Parse design intent]
+    B --> C[Validated DesignRequest]
+
+    C --> D{Workflow mode}
+
+    D -->|Optimization only| E[Select fixed lattice template]
+    D -->|Agentic design| F[Design planner agent]
+
+    F --> G[Propose candidate lattices]
+    G --> H[Validate lattice candidates]
+    H -->|invalid| F
+    H -->|valid| I[Build simulation config]
+
+    E --> I
+
+    I --> J[Generate Xopt VOCS]
+    J --> K[Validate optimization config]
+
+    K --> L[Create RunSpec]
+
+    L --> M[Academy execution backend]
+
+    M --> N{Academy execution mode}
+
+    N -->|Local| O[Local worker / local agent]
+    N -->|Globus Compute| P[Remote endpoint worker]
+    N -->|Federated resources| Q[Distributed agent workers]
+
+    O --> R[Cheetah simulation + Xopt optimization]
+    P --> R
+    Q --> R
+
+    R --> S[Optimization history and raw artifacts]
+    S --> T[ResultRecord]
+    T --> U[Run / artifact store]
+
+    T --> V[Result analyzer agent]
+    V --> W[Generate report]
+    V --> X{Continue iteration?}
+
+    X -->|yes| F
+    X -->|no| Y[Recommended lattice / optimized settings]
+```
 
 ### Minimal Usage Implementation
 
