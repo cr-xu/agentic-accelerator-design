@@ -1,0 +1,46 @@
+agents:
+  planner:
+    type: static_fodo
+  simulation:
+    type: cheetah_static_fodo
+  optimization_config:
+    type: xopt_expected_improvement
+  optimization_runner:
+    type: xopt_local
+  reporter:
+    type: litellm
+
+template:
+  name: fixed_fodo
+  drift_length_m: 1.0
+  quadrupole_length_m: 0.2
+  final_drift_length_m: 0.5
+
+beam:
+  beta_x_m: 2.0
+  alpha_x: 0.0
+  beta_y_m: 2.0
+  alpha_y: 0.0
+  emittance_x_m_rad: 1.0e-6
+  emittance_y_m_rad: 1.0e-6
+  energy_eV: 1.0e8
+
+variables:
+  qf_k1:
+    lower: 0.0
+    upper: 8.0
+    initial: 2.0
+  qd_k1:
+    lower: -8.0
+    upper: 0.0
+    initial: -2.0
+
+target:
+  beta_x_m: 3.0
+  beta_y_m: 3.0
+
+optimizer:
+  generator: expected_improvement
+  seed: 42
+  random_evaluations: 5
+  bayes_evaluations: 20
