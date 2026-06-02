@@ -80,6 +80,72 @@ def load_env_file(path: Path) -> None:
         os.environ.setdefault(key, value)
 
 
+def resolve_agent_llm_config(
+    agent_prefix: str,
+    env: Mapping[str, str] | None = None,
+) -> LLMRuntimeConfig:
+    """Resolve LLM config for a named agent.
+
+    Looks for AAD_{PREFIX}_MODEL / _PROVIDER / _API_KEY / _API_BASE first,
+    then falls back to the global AAD_MODEL etc. vars.
+
+    agent_prefix examples: "PARSER", "PLANNER", "SIM_BUILDER", "OPT_CONFIG"
+    """
+
+    values = env if env is not None else os.environ
+    p = agent_prefix.upper()
+    model = values.get(f"AAD_{p}_MODEL") or values.get(GLOBAL_MODEL_ENV)
+    raw_provider = values.get(f"AAD_{p}_PROVIDER") or values.get(GLOBAL_PROVIDER_ENV)
+    api_key = values.get(f"AAD_{p}_API_KEY") or values.get(GLOBAL_API_KEY_ENV)
+    api_base = values.get(f"AAD_{p}_API_BASE") or values.get(GLOBAL_API_BASE_ENV)
+    provider = _resolve_provider(raw_provider, api_base)
+
+    if provider == "argo":
+        api_base = api_base or values.get(ARGO_API_BASE_ENV) or ARGO_DEFAULT_API_BASE
+        api_key = _resolve_argo_api_key(api_key, values)
+
+    missing = []
+    if not model:
+        missing.append(f"AAD_{p}_MODEL or {GLOBAL_MODEL_ENV}")
+    if not api_key:
+        missing.append(f"AAD_{p}_API_KEY or {GLOBAL_API_KEY_ENV}")
+    if not api_base:
+        missing.append(f"AAD_{p}_API_BASE or {GLOBAL_API_BASE_ENV}")
+    if missing:
+        raise RuntimeError(
+            f"Missing LLM config for agent '{agent_prefix}': " + ", ".join(missing)
+        )
+
+    return LLMRuntimeConfig(
+        model=model,
+        provider=provider,
+        api_key=api_key,
+        api_base=api_base,
+    )
+
+
+def resolve_parser_llm_config(env: Mapping[str, str] | None = None) -> LLMRuntimeConfig:
+    return resolve_agent_llm_config("PARSER", env)
+
+
+def resolve_planner_llm_config(
+    env: Mapping[str, str] | None = None,
+) -> LLMRuntimeConfig:
+    return resolve_agent_llm_config("PLANNER", env)
+
+
+def resolve_sim_builder_llm_config(
+    env: Mapping[str, str] | None = None,
+) -> LLMRuntimeConfig:
+    return resolve_agent_llm_config("SIM_BUILDER", env)
+
+
+def resolve_opt_config_llm_config(
+    env: Mapping[str, str] | None = None,
+) -> LLMRuntimeConfig:
+    return resolve_agent_llm_config("OPT_CONFIG", env)
+
+
 def resolve_report_llm_config(
     env: Mapping[str, str] | None = None,
 ) -> LLMRuntimeConfig:

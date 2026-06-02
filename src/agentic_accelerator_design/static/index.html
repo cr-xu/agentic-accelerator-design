@@ -1,0 +1,1079 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Agentic Accelerator Design</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/marked@11.0.0/marked.min.js"></script>
+<style>
+/* ── Reset & base ──────────────────────────────────────────────────── */
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+:root{
+  --bg:#f6f8fa;--surface:#ffffff;--border:#d0d7de;--border2:#8c959f;
+  --text:#1f2328;--text2:#57606a;--text3:#8c959f;
+  --blue:#0550ae;--blue-lt:#dbeafe;--blue-md:#388bfd;
+  --red:#cf222e; --red-lt:#ffdce0;
+  --green:#1a7f37;--green-lt:#d1f0d9;
+  --yellow:#9a6700;--yellow-lt:#fff8c5;
+  --gray-lt:#f6f8fa;--gray-md:#d0d7de;
+  --qf:#0550ae;--qd:#cf222e;--drift:#8c959f;
+  --font:'Inter',system-ui,sans-serif;
+  --radius:6px;--shadow:0 1px 3px rgba(0,0,0,.12),0 1px 2px rgba(0,0,0,.08);
+}
+body{font-family:var(--font);background:var(--bg);color:var(--text);font-size:14px;line-height:1.5}
+a{color:var(--blue)}
+button{cursor:pointer;font-family:inherit;font-size:13px}
+input,textarea,select{font-family:inherit;font-size:14px}
+
+/* ── Layout ────────────────────────────────────────────────────────── */
+.container{max-width:1400px;margin:0 auto;padding:0 20px}
+.grid-2{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.grid-3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:16px}
+
+/* ── Cards ─────────────────────────────────────────────────────────── */
+.card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:16px;box-shadow:var(--shadow)}
+.card-title{font-size:13px;font-weight:600;color:var(--text2);text-transform:uppercase;letter-spacing:.04em;margin-bottom:12px;display:flex;align-items:center;gap:6px}
+.card-title svg{width:14px;height:14px;flex-shrink:0}
+
+/* ── Header ─────────────────────────────────────────────────────────── */
+header{background:var(--surface);border-bottom:1px solid var(--border);padding:0 20px;position:sticky;top:0;z-index:100}
+.header-inner{max-width:1400px;margin:0 auto;height:52px;display:flex;align-items:center;gap:12px}
+.logo{display:flex;align-items:center;gap:8px;font-weight:700;font-size:15px;color:var(--text);text-decoration:none}
+.logo-icon{width:28px;height:28px;background:var(--blue);border-radius:6px;display:flex;align-items:center;justify-content:center;color:#fff;font-size:16px}
+.header-spacer{flex:1}
+select.run-select{padding:5px 8px;border:1px solid var(--border);border-radius:var(--radius);background:var(--surface);color:var(--text)}
+.btn{padding:6px 14px;border-radius:var(--radius);font-weight:500;border:1px solid transparent;transition:all .15s}
+.btn-primary{background:var(--blue);color:#fff;border-color:var(--blue)}
+.btn-primary:hover{background:#0466c8}
+.btn-outline{background:var(--surface);color:var(--text);border-color:var(--border)}
+.btn-outline:hover{background:var(--gray-lt)}
+.btn-danger{background:var(--red);color:#fff;border-color:var(--red)}
+.btn-sm{padding:4px 10px;font-size:12px}
+
+/* ── Pipeline steps bar ─────────────────────────────────────────────── */
+.pipeline-bar{background:var(--surface);border-bottom:1px solid var(--border);padding:0 20px}
+.pipeline-inner{max-width:1400px;margin:0 auto;display:flex;align-items:stretch;height:44px;gap:0;overflow-x:auto}
+.pipe-step{display:flex;align-items:center;gap:6px;padding:0 14px;font-size:12px;font-weight:500;color:var(--text3);border-bottom:2px solid transparent;white-space:nowrap;flex-shrink:0;transition:all .2s}
+.pipe-step.done{color:var(--green);border-color:var(--green)}
+.pipe-step.running{color:var(--blue);border-color:var(--blue)}
+.pipe-step.error{color:var(--red);border-color:var(--red)}
+.pipe-dot{width:8px;height:8px;border-radius:50%;background:currentColor;flex-shrink:0}
+.pipe-step.running .pipe-dot{animation:pulse 1s infinite}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.3}}
+.pipe-arrow{color:var(--border2);font-size:10px;padding:0 2px}
+
+/* ── Main layout ────────────────────────────────────────────────────── */
+main{padding:20px;max-width:1400px;margin:0 auto;display:flex;flex-direction:column;gap:16px}
+.section{display:none}
+.section.visible{display:block}
+.section.fade-in{animation:fadeIn .4s ease}
+@keyframes fadeIn{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:translateY(0)}}
+
+/* ── Prompt section ─────────────────────────────────────────────────── */
+.prompt-card{padding:20px}
+.prompt-label{font-size:14px;font-weight:600;margin-bottom:8px}
+.prompt-sub{font-size:12px;color:var(--text2);margin-bottom:12px}
+textarea#prompt{width:100%;min-height:100px;padding:10px;border:1px solid var(--border);border-radius:var(--radius);resize:vertical;line-height:1.6}
+textarea#prompt:focus{outline:none;border-color:var(--blue);box-shadow:0 0 0 3px var(--blue-lt)}
+.prompt-footer{display:flex;align-items:center;gap:10px;margin-top:10px}
+.prompt-example{font-size:12px;color:var(--text2);cursor:pointer;text-decoration:underline}
+.prompt-example:hover{color:var(--blue)}
+
+/* ── Requirements card ──────────────────────────────────────────────── */
+.req-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.param-table{width:100%;border-collapse:collapse;font-size:13px}
+.param-table th{text-align:left;color:var(--text2);font-weight:500;padding:4px 8px;border-bottom:1px solid var(--border)}
+.param-table td{padding:4px 8px;border-bottom:1px solid var(--gray-lt)}
+.param-table tr:last-child td{border-bottom:none}
+.param-val{font-family:'SF Mono',monospace;color:var(--text)}
+.req-actions{display:flex;gap:10px;margin-top:14px;padding-top:14px;border-top:1px solid var(--border)}
+.badge{display:inline-flex;align-items:center;padding:2px 8px;border-radius:10px;font-size:11px;font-weight:600}
+.badge-blue{background:var(--blue-lt);color:var(--blue)}
+.badge-green{background:var(--green-lt);color:var(--green)}
+.badge-red{background:var(--red-lt);color:var(--red)}
+.badge-yellow{background:var(--yellow-lt);color:var(--yellow)}
+
+/* ── Beamline SVG ──────────────────────────────────────────────────── */
+#lattice-svg{width:100%;height:240px;display:block;background:#fff}
+.element-legend{display:flex;gap:20px;margin-top:10px;font-size:12px;align-items:center}
+.leg-item{display:flex;align-items:center;gap:5px}
+.leg-swatch{width:14px;height:14px;border-radius:2px;flex-shrink:0}
+.element-table{width:100%;border-collapse:collapse;font-size:12px;margin-top:12px}
+.element-table th{text-align:left;color:var(--text2);font-weight:500;padding:4px 8px;border-bottom:1px solid var(--border);font-size:11px;text-transform:uppercase;letter-spacing:.04em}
+.element-table td{padding:4px 8px;border-bottom:1px solid var(--gray-lt);font-family:'SF Mono',monospace}
+.element-table tr:last-child td{border-bottom:none}
+.el-qf{color:var(--qf);font-weight:600}
+.el-qd{color:var(--qd);font-weight:600}
+.el-drift{color:var(--drift)}
+
+/* ── Charts ────────────────────────────────────────────────────────── */
+.chart-wrap{position:relative;height:260px}
+
+/* ── Eval ticker ───────────────────────────────────────────────────── */
+.ticker{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:12px 16px;display:flex;align-items:center;gap:0;overflow:hidden;font-size:13px}
+.tick-item{display:flex;flex-direction:column;align-items:center;padding:0 18px;border-right:1px solid var(--border);flex:1}
+.tick-item:last-child{border-right:none}
+.tick-label{font-size:10px;text-transform:uppercase;letter-spacing:.05em;color:var(--text3);margin-bottom:2px}
+.tick-val{font-family:'SF Mono',monospace;font-size:15px;font-weight:700;color:var(--text)}
+.tick-val.improved{color:var(--green)}
+.tick-val.worse{color:var(--red)}
+.tick-phase{padding:2px 8px;border-radius:10px;font-size:10px;font-weight:600}
+.tick-phase.random{background:var(--yellow-lt);color:var(--yellow)}
+.tick-phase.bayesian{background:var(--blue-lt);color:var(--blue)}
+.tick-phase.initial{background:var(--gray-lt);color:var(--text2)}
+
+/* ── Results section ───────────────────────────────────────────────── */
+.results-grid{display:grid;grid-template-columns:380px 1fr;gap:16px;align-items:start}
+.result-stat{display:flex;justify-content:space-between;align-items:baseline;padding:8px 0;border-bottom:1px solid var(--gray-lt)}
+.result-stat:last-child{border-bottom:none}
+.stat-label{color:var(--text2);font-size:13px}
+.stat-value{font-family:'SF Mono',monospace;font-weight:600;font-size:14px}
+.stat-value.good{color:var(--green)}
+.stat-value.neutral{color:var(--text)}
+.report-body{font-size:14px;line-height:1.7;color:var(--text)}
+.report-body h1,.report-body h2,.report-body h3{color:var(--text);margin:1em 0 .5em;font-weight:600}
+.report-body h2{font-size:15px;border-bottom:1px solid var(--border);padding-bottom:4px}
+.report-body table{border-collapse:collapse;width:100%;margin:8px 0}
+.report-body th,.report-body td{padding:6px 10px;border:1px solid var(--border);text-align:left}
+.report-body th{background:var(--gray-lt);font-weight:600;font-size:12px}
+.report-body code{background:var(--gray-lt);padding:1px 5px;border-radius:3px;font-family:'SF Mono',monospace;font-size:12px}
+.report-body p{margin:.5em 0}
+
+/* ── Utility ─────────────────────────────────────────────────────────── */
+.hidden{display:none!important}
+.text-green{color:var(--green)}
+.text-red{color:var(--red)}
+.text-blue{color:var(--blue)}
+.mono{font-family:'SF Mono',monospace}
+.spinner{width:14px;height:14px;border:2px solid var(--border);border-top-color:var(--blue);border-radius:50%;animation:spin .7s linear infinite;display:inline-block}
+@keyframes spin{to{transform:rotate(360deg)}}
+.progress-bar-wrap{background:var(--gray-lt);border-radius:4px;height:6px;overflow:hidden;margin-top:8px}
+.progress-bar{height:100%;background:var(--blue);border-radius:4px;transition:width .3s}
+.status-msg{font-size:13px;color:var(--text2);padding:10px 0;text-align:center}
+</style>
+</head>
+<body>
+
+<!-- ── Header ─────────────────────────────────────────────────────── -->
+<header>
+  <div class="header-inner">
+    <a class="logo" href="#">
+      <div class="logo-icon">⚛</div>
+      Agentic Accelerator Design
+    </a>
+    <div class="header-spacer"></div>
+    <select class="run-select" id="runSelect" title="Load a completed run">
+      <option value="">— Load past run —</option>
+    </select>
+    <button class="btn btn-outline btn-sm" onclick="refreshRuns()">↻ Refresh</button>
+    <button class="btn btn-primary btn-sm" onclick="resetUI()">＋ New Design</button>
+  </div>
+</header>
+
+<!-- ── Pipeline status bar ─────────────────────────────────────────── -->
+<div class="pipeline-bar">
+  <div class="pipeline-inner">
+    <div class="pipe-step" id="step-prompt"><div class="pipe-dot"></div>1 · Prompt</div>
+    <div class="pipe-arrow">›</div>
+    <div class="pipe-step" id="step-parser"><div class="pipe-dot"></div>2 · Requirement Parser</div>
+    <div class="pipe-arrow">›</div>
+    <div class="pipe-step" id="step-confirm"><div class="pipe-dot"></div>3 · Confirm</div>
+    <div class="pipe-arrow">›</div>
+    <div class="pipe-step" id="step-planner"><div class="pipe-dot"></div>4 · Design Planner</div>
+    <div class="pipe-arrow">›</div>
+    <div class="pipe-step" id="step-sim"><div class="pipe-dot"></div>5 · Simulation Builder</div>
+    <div class="pipe-arrow">›</div>
+    <div class="pipe-step" id="step-optcfg"><div class="pipe-dot"></div>6 · Opt Config</div>
+    <div class="pipe-arrow">›</div>
+    <div class="pipe-step" id="step-optimizer"><div class="pipe-dot"></div>7 · Bayesian Loop</div>
+    <div class="pipe-arrow">›</div>
+    <div class="pipe-step" id="step-reporter"><div class="pipe-dot"></div>8 · Reporter</div>
+  </div>
+</div>
+
+<!-- ── Main ───────────────────────────────────────────────────────── -->
+<main>
+
+<!-- 1 · Prompt input -->
+<section class="section visible" id="sec-prompt">
+  <div class="card prompt-card">
+    <div class="card-title">
+      <svg viewBox="0 0 16 16" fill="currentColor"><path d="M0 2.75A2.75 2.75 0 012.75 0h10.5A2.75 2.75 0 0116 2.75v7.5A2.75 2.75 0 0113.25 13H8.5l-3.75 2.625A.75.75 0 013.5 15V13H2.75A2.75 2.75 0 010 10.25v-7.5z"/></svg>
+      Lattice Design Request
+    </div>
+    <div class="prompt-sub">Describe the accelerator lattice you want to design. Include beam parameters, geometry preferences, target optics, and any constraints. The AI pipeline will parse your requirements, design the lattice, and run Bayesian optimisation with live Cheetah beam tracking.</div>
+    <textarea id="prompt" placeholder="e.g. I need a FODO lattice to transport a 100 MeV proton beam. Drift sections should be about 1 metre. I want to match the final beta functions to 3 metres in both planes. Use quadrupole strengths between ±8 m⁻². Run 5 random evaluations then 20 Bayesian steps."></textarea>
+    <div class="prompt-footer">
+      <button class="btn btn-primary" onclick="startDesign()">▶ Run Design Pipeline</button>
+      <span class="prompt-example" onclick="fillExample()">Use example prompt</span>
+      <span id="submit-status" style="font-size:12px;color:var(--text2)"></span>
+    </div>
+  </div>
+</section>
+
+<!-- 2 · Requirements review -->
+<section class="section" id="sec-requirements">
+  <div class="card">
+    <div class="card-title">
+      <svg viewBox="0 0 16 16" fill="currentColor"><path d="M0 1.75C0 .784.784 0 1.75 0h12.5C15.216 0 16 .784 16 1.75v9.5A1.75 1.75 0 0114.25 13H8.06l-2.573 2.573A1.458 1.458 0 013 14.543V13H1.75A1.75 1.75 0 010 11.25v-9.5z"/></svg>
+      Parsed Requirements
+      <span class="badge badge-yellow" id="req-status-badge">Awaiting confirmation</span>
+    </div>
+    <div class="req-grid">
+      <div>
+        <div class="card-title" style="font-size:11px;margin-bottom:8px">Beam Parameters</div>
+        <table class="param-table" id="req-beam-table"><tbody></tbody></table>
+      </div>
+      <div>
+        <div class="card-title" style="font-size:11px;margin-bottom:8px">Lattice Geometry</div>
+        <table class="param-table" id="req-geom-table"><tbody></tbody></table>
+      </div>
+      <div>
+        <div class="card-title" style="font-size:11px;margin-bottom:8px">Optimisation Targets</div>
+        <table class="param-table" id="req-target-table"><tbody></tbody></table>
+      </div>
+      <div>
+        <div class="card-title" style="font-size:11px;margin-bottom:8px">Variable Bounds</div>
+        <table class="param-table" id="req-vars-table"><tbody></tbody></table>
+      </div>
+    </div>
+    <div class="req-actions" id="req-actions">
+      <button class="btn btn-primary" onclick="confirmRequirements(true)">✓ Confirm — start design</button>
+      <button class="btn btn-outline" onclick="confirmRequirements(false)">✗ Reject — start over</button>
+    </div>
+    <div id="req-confirmed-msg" class="hidden" style="padding-top:10px;font-size:13px;color:var(--green);font-weight:500">
+      ✓ Requirements confirmed — pipeline continuing…
+    </div>
+  </div>
+</section>
+
+<!-- 3 · Beamline diagram -->
+<section class="section" id="sec-lattice">
+  <div class="card">
+    <div class="card-title">
+      <svg viewBox="0 0 16 16" fill="currentColor"><path d="M1 3.5a.5.5 0 01.5-.5h13a.5.5 0 010 1h-13a.5.5 0 01-.5-.5zm0 4a.5.5 0 01.5-.5h13a.5.5 0 010 1h-13a.5.5 0 01-.5-.5zm0 4a.5.5 0 01.5-.5h13a.5.5 0 010 1h-13a.5.5 0 01-.5-.5z"/></svg>
+      Beamline Lattice
+      <span id="lattice-live-badge" class="badge badge-blue hidden">live update</span>
+    </div>
+    <svg id="lattice-svg" aria-label="FODO beamline diagram"></svg>
+    <div class="element-legend">
+      <span style="font-size:11px;color:var(--text2)">Legend:</span>
+      <div class="leg-item"><div class="leg-swatch" style="background:var(--qf)"></div><span>QF (Focusing quad)</span></div>
+      <div class="leg-item"><div class="leg-swatch" style="background:var(--qd)"></div><span>QD (Defocusing quad)</span></div>
+      <div class="leg-item"><div class="leg-swatch" style="background:var(--drift)"></div><span>Drift</span></div>
+      <div class="leg-item"><div class="leg-swatch" style="background:#388bfd;border-radius:0"></div><span>β<sub>x</sub> envelope</span></div>
+      <div class="leg-item"><div class="leg-swatch" style="background:#cf222e;border-radius:0"></div><span>β<sub>y</sub> envelope</span></div>
+    </div>
+    <table class="element-table" id="element-table" style="margin-top:14px">
+      <thead>
+        <tr><th>Name</th><th>Type</th><th>Length (m)</th><th>Strength (m⁻²)</th><th>β_x out (m)</th><th>β_y out (m)</th></tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+  </div>
+</section>
+
+<!-- 4 · Optimisation charts + eval ticker -->
+<section class="section" id="sec-opt">
+  <!-- Eval ticker -->
+  <div class="ticker" id="eval-ticker">
+    <div class="tick-item">
+      <span class="tick-label">Iteration</span>
+      <span class="tick-val" id="tick-n">—</span>
+    </div>
+    <div class="tick-item">
+      <span class="tick-label">Phase</span>
+      <span class="tick-val"><span class="tick-phase initial" id="tick-phase">—</span></span>
+    </div>
+    <div class="tick-item">
+      <span class="tick-label">qf_k1 (m⁻²)</span>
+      <span class="tick-val" id="tick-qf">—</span>
+    </div>
+    <div class="tick-item">
+      <span class="tick-label">qd_k1 (m⁻²)</span>
+      <span class="tick-val" id="tick-qd">—</span>
+    </div>
+    <div class="tick-item">
+      <span class="tick-label">β<sub>x</sub> (m)</span>
+      <span class="tick-val" id="tick-bx">—</span>
+    </div>
+    <div class="tick-item">
+      <span class="tick-label">β<sub>y</sub> (m)</span>
+      <span class="tick-val" id="tick-by">—</span>
+    </div>
+    <div class="tick-item">
+      <span class="tick-label">Loss</span>
+      <span class="tick-val" id="tick-loss">—</span>
+    </div>
+    <div class="tick-item">
+      <span class="tick-label">Best Loss</span>
+      <span class="tick-val text-green" id="tick-best">—</span>
+    </div>
+  </div>
+
+  <!-- Progress bar -->
+  <div class="card" style="padding:12px 16px">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+      <span style="font-size:12px;font-weight:600;color:var(--text2)" id="opt-progress-label">Preparing…</span>
+      <span style="font-size:12px;color:var(--text3)" id="opt-progress-pct">0%</span>
+    </div>
+    <div class="progress-bar-wrap"><div class="progress-bar" id="opt-progress-bar" style="width:0%"></div></div>
+  </div>
+
+  <!-- Charts -->
+  <div class="grid-2">
+    <div class="card">
+      <div class="card-title">
+        <svg viewBox="0 0 16 16" fill="currentColor"><path d="M0 0h1v15h15v1H0V0zm10 3.5a.5.5 0 01.5-.5h4a.5.5 0 010 1h-4a.5.5 0 01-.5-.5zm-3 3a.5.5 0 01.5-.5h4a.5.5 0 010 1h-4a.5.5 0 01-.5-.5zm-3 3a.5.5 0 01.5-.5h4a.5.5 0 010 1h-4a.5.5 0 01-.5-.5z"/></svg>
+        Loss vs Iteration
+      </div>
+      <div class="chart-wrap"><canvas id="loss-chart"></canvas></div>
+    </div>
+    <div class="card">
+      <div class="card-title">
+        <svg viewBox="0 0 16 16" fill="currentColor"><path d="M7.5 2a5.5 5.5 0 100 11 5.5 5.5 0 000-11zM0 7.5a7.5 7.5 0 1115 0 7.5 7.5 0 01-15 0z"/><path d="M7.5 4.5a3 3 0 100 6 3 3 0 000-6z"/></svg>
+        Parameter Space  <span style="font-size:10px;font-weight:400;color:var(--text3)">(qf_k1 × qd_k1, colour = loss)</span>
+      </div>
+      <div class="chart-wrap"><canvas id="param-chart"></canvas></div>
+    </div>
+  </div>
+
+  <!-- Beta function chart -->
+  <div class="card">
+    <div class="card-title">
+      <svg viewBox="0 0 16 16" fill="currentColor"><path d="M15.5 3.5a.5.5 0 01.5.5v8a.5.5 0 01-.5.5h-15a.5.5 0 01-.5-.5v-8a.5.5 0 01.5-.5h15z"/></svg>
+      β Function Profile — Current Best Solution
+      <span style="font-size:11px;font-weight:400;color:var(--text3);margin-left:4px">(along the lattice)</span>
+    </div>
+    <div class="chart-wrap" style="height:200px"><canvas id="beta-chart"></canvas></div>
+  </div>
+</section>
+
+<!-- 5 · Final results -->
+<section class="section" id="sec-results">
+  <div class="results-grid">
+    <div>
+      <div class="card">
+        <div class="card-title">Optimisation Summary</div>
+        <div id="summary-stats"></div>
+      </div>
+      <div class="card" style="margin-top:16px">
+        <div class="card-title">Best Solution</div>
+        <table class="param-table" id="best-table"><tbody></tbody></table>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-title">
+        <svg viewBox="0 0 16 16" fill="currentColor"><path d="M0 1.75C0 .784.784 0 1.75 0h12.5C15.216 0 16 .784 16 1.75v9.5A1.75 1.75 0 0114.25 13H8.06l-2.573 2.573A1.458 1.458 0 013 14.543V13H1.75A1.75 1.75 0 010 11.25v-9.5z"/></svg>
+        Optimisation Report
+      </div>
+      <div class="report-body" id="report-body"></div>
+    </div>
+  </div>
+</section>
+
+<!-- Error banner -->
+<div class="card hidden" id="error-banner" style="border-color:var(--red);background:var(--red-lt)">
+  <strong style="color:var(--red)">Pipeline error:</strong>
+  <span id="error-msg" style="color:var(--red)"></span>
+</div>
+
+</main>
+
+<script>
+// ── State ──────────────────────────────────────────────────────────────
+const state = {
+  latticeCfg: null,      // validated_config from run
+  evalHistory: [],       // all EVAL events
+  bestLoss: Infinity,
+  totalEvals: 0,
+  randomEvals: 5,
+  bayesEvals: 20,
+  profile: null,         // beta profile from /api/profile
+  sseSource: null,
+};
+
+// ── Chart instances ─────────────────────────────────────────────────────
+let lossChart, paramChart, betaChart;
+
+// ── Example prompt ──────────────────────────────────────────────────────
+const EXAMPLE = `I need a FODO lattice to transport a 100 MeV proton beam. \
+The drift sections should be about 1.0 m each. Use quadrupoles of length 0.2 m. \
+I want to match the final Twiss beta functions to 3.0 m in both x and y planes. \
+Allow quadrupole strengths qf between 0 and 8 m⁻² and qd between -8 and 0 m⁻². \
+Run 5 random evaluations followed by 20 Bayesian optimisation steps.`;
+
+function fillExample() { document.getElementById('prompt').value = EXAMPLE; }
+
+// ── Step state helpers ──────────────────────────────────────────────────
+const STEPS = {
+  RequirementParser: 'step-parser',
+  UserConfirmation:  'step-confirm',
+  DesignPlanner:     'step-planner',
+  SimulationBuilder: 'step-sim',
+  OptimizationConfig:'step-optcfg',
+  Optimizer:         'step-optimizer',
+  Reporter:          'step-reporter',
+};
+function stepRunning(agent) {
+  const id = STEPS[agent]; if (!id) return;
+  document.getElementById(id).className = 'pipe-step running';
+}
+function stepDone(agent) {
+  const id = STEPS[agent]; if (!id) return;
+  document.getElementById(id).className = 'pipe-step done';
+}
+function stepError(agent) {
+  const id = STEPS[agent]; if (!id) return;
+  document.getElementById(id).className = 'pipe-step error';
+}
+
+// ── Section helpers ─────────────────────────────────────────────────────
+function showSection(id) {
+  const el = document.getElementById(id);
+  el.classList.add('visible','fade-in');
+}
+function hideSection(id) {
+  document.getElementById(id).classList.remove('visible','fade-in');
+}
+
+// ── Reset ───────────────────────────────────────────────────────────────
+function resetUI() {
+  if (state.sseSource) { state.sseSource.close(); state.sseSource = null; }
+  state.evalHistory = []; state.bestLoss = Infinity; state.totalEvals = 0;
+  state.latticeCfg = null; state.profile = null;
+
+  ['step-prompt','step-parser','step-confirm','step-planner',
+   'step-sim','step-optcfg','step-optimizer','step-reporter']
+    .forEach(id => document.getElementById(id).className = 'pipe-step');
+  document.getElementById('step-prompt').className = 'pipe-step running';
+
+  ['sec-requirements','sec-lattice','sec-opt','sec-results'].forEach(hideSection);
+  showSection('sec-prompt');
+  document.getElementById('error-banner').classList.add('hidden');
+  document.getElementById('req-actions').classList.remove('hidden');
+  document.getElementById('req-confirmed-msg').classList.add('hidden');
+  document.getElementById('req-status-badge').textContent = 'Awaiting confirmation';
+  document.getElementById('req-status-badge').className = 'badge badge-yellow';
+  document.getElementById('submit-status').textContent = '';
+
+  if (lossChart)  { lossChart.destroy();  lossChart  = null; }
+  if (paramChart) { paramChart.destroy(); paramChart = null; }
+  if (betaChart)  { betaChart.destroy();  betaChart  = null; }
+}
+
+// ── Start design ────────────────────────────────────────────────────────
+async function startDesign() {
+  const prompt = document.getElementById('prompt').value.trim();
+  if (!prompt) { alert('Please enter a design prompt.'); return; }
+  document.getElementById('submit-status').textContent = 'Starting pipeline…';
+  document.getElementById('step-prompt').className = 'pipe-step done';
+  stepRunning('RequirementParser');
+
+  try {
+    const res = await fetch('/api/start-design', {
+      method: 'POST',
+      headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({prompt}),
+    });
+    const data = await res.json();
+    if (data.error) throw new Error(data.error);
+    document.getElementById('submit-status').textContent = `Run ${data.run_id} started`;
+    startSSE();
+  } catch(e) {
+    document.getElementById('submit-status').textContent = '';
+    showError(e.message);
+  }
+}
+
+// ── SSE stream ──────────────────────────────────────────────────────────
+function startSSE() {
+  const es = new EventSource('/api/events');
+  state.sseSource = es;
+
+  const handlers = {
+    AGENT_START:      d => { stepRunning(d.agent); },
+    AGENT_DONE:       d => { stepDone(d.agent); },
+    REQUIREMENTS:     d => onRequirements(d.data),
+    DESIGN_READY:     d => onDesignReady(d.data),
+    SIM_READY:        d => onSimReady(d.data),
+    OPT_CONFIG_READY: d => onOptConfigReady(d.data),
+    EVAL:             d => onEval(d),
+    PIPELINE_DONE:    d => onDone(d),
+    PIPELINE_ERROR:   d => { showError(d.message); Object.values(STEPS).forEach(id => { if(document.getElementById(id).classList.contains('running')) stepError(id); }); },
+    STREAM_END:       () => { es.close(); },
+  };
+
+  Object.entries(handlers).forEach(([evt, fn]) => {
+    es.addEventListener(evt, e => {
+      try { fn(JSON.parse(e.data)); } catch(err) { console.error(evt, err); }
+    });
+  });
+
+  es.onerror = () => { /* connection may drop and auto-reconnect */ };
+}
+
+// ── Event handlers ──────────────────────────────────────────────────────
+function onRequirements(data) {
+  showSection('sec-requirements');
+  fillReqTables(data);
+  state.randomEvals = data.random_evaluations || 5;
+  state.bayesEvals  = data.bayes_evaluations  || 20;
+}
+
+function onDesignReady(data) {
+  // store for later lattice drawing
+  state.designData = data;
+}
+
+function onSimReady(data) {
+  state.simData = data;
+  // SimulationSpec dict has template + beam — store so fetchBetaProfile can use it
+  state.latticeCfg = data;
+  showSection('sec-lattice');
+  drawLattice(data, null, null);
+  document.getElementById('lattice-live-badge').classList.remove('hidden');
+}
+
+function onOptConfigReady(data) {
+  showSection('sec-opt');
+  initCharts();
+}
+
+function onEval(d) {
+  state.totalEvals++;
+  if (d.is_best) state.bestLoss = d.loss;
+  state.evalHistory.push(d);
+  updateTicker(d);
+  updateLossChart(d);
+  updateParamChart(d);
+  updateProgress(d);
+
+  // If best solution changed, fetch new beta profile and update diagram
+  if (d.is_best && state.simData) {
+    fetchBetaProfile(d.qf_k1, d.qd_k1).then(prof => {
+      if (!prof) return;
+      state.profile = prof;
+      drawLattice(state.simData, d, prof);
+      updateBetaChart(prof);
+    });
+  }
+}
+
+function onDone(d) {
+  const result = d.result;
+  showSection('sec-results');
+  fillSummary(result, d.report_md);
+  document.getElementById('opt-progress-label').textContent = 'Optimisation complete';
+  document.getElementById('opt-progress-pct').textContent = '100%';
+  document.getElementById('opt-progress-bar').style.width = '100%';
+  document.getElementById('lattice-live-badge').classList.add('hidden');
+  refreshRuns();
+}
+
+// ── User confirmation ───────────────────────────────────────────────────
+async function confirmRequirements(ok) {
+  document.getElementById('req-actions').classList.add('hidden');
+  if (ok) {
+    document.getElementById('req-confirmed-msg').classList.remove('hidden');
+    document.getElementById('req-status-badge').textContent = 'Confirmed';
+    document.getElementById('req-status-badge').className = 'badge badge-green';
+  }
+  stepDone('UserConfirmation');
+  await fetch('/api/confirm', {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({ok}),
+  });
+  if (!ok) { resetUI(); }
+}
+
+// ── Fill requirements tables ─────────────────────────────────────────────
+function fillReqTables(d) {
+  const fmt = (v, unit='') => v !== undefined ? `${typeof v==='number'?v.toPrecision(4):v}${unit}` : '—';
+
+  fillTable('req-beam-table', [
+    ['Energy',         fmt(d.beam_energy_eV, ' eV')],
+    ['β_x (initial)',  fmt(d.beam_beta_x_m,  ' m')],
+    ['β_y (initial)',  fmt(d.beam_beta_y_m,  ' m')],
+    ['α_x',           fmt(d.beam_alpha_x)],
+    ['α_y',           fmt(d.beam_alpha_y)],
+    ['ε_x',           fmt(d.beam_emittance_x_m_rad, ' m·rad')],
+    ['ε_y',           fmt(d.beam_emittance_y_m_rad, ' m·rad')],
+  ]);
+  fillTable('req-geom-table', [
+    ['Template',       d.lattice_template || '—'],
+    ['Drift length',   fmt(d.drift_length_m, ' m')],
+    ['Quad length',    fmt(d.quadrupole_length_m, ' m')],
+    ['Final drift',    fmt(d.final_drift_length_m, ' m')],
+  ]);
+  fillTable('req-target-table', [
+    ['Target β_x',     fmt(d.target_beta_x_m, ' m')],
+    ['Target β_y',     fmt(d.target_beta_y_m, ' m')],
+  ]);
+  fillTable('req-vars-table', [
+    ['qf_k1 lower',    fmt(d.qf_k1_lower, ' m⁻²')],
+    ['qf_k1 upper',    fmt(d.qf_k1_upper, ' m⁻²')],
+    ['qf_k1 initial',  fmt(d.qf_k1_initial,' m⁻²')],
+    ['qd_k1 lower',    fmt(d.qd_k1_lower, ' m⁻²')],
+    ['qd_k1 upper',    fmt(d.qd_k1_upper, ' m⁻²')],
+    ['qd_k1 initial',  fmt(d.qd_k1_initial,' m⁻²')],
+    ['Random evals',   d.random_evaluations],
+    ['Bayes evals',    d.bayes_evaluations],
+  ]);
+}
+
+function fillTable(tableId, rows) {
+  const tbody = document.querySelector(`#${tableId} tbody`);
+  tbody.innerHTML = rows.map(([label, val]) =>
+    `<tr><td>${label}</td><td class="param-val">${val}</td></tr>`
+  ).join('');
+}
+
+// ── Beamline SVG ─────────────────────────────────────────────────────────
+function drawLattice(simData, bestEval, profile) {
+  const svg = document.getElementById('lattice-svg');
+  const W = svg.clientWidth || 900;
+  const H = 240;
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+
+  const elements = simData?.lattice_metadata?.elements || simData?.elements || [];
+  if (!elements.length) return;
+
+  const totalLength = elements.reduce((s, e) => s + (e.length_m || 0), 0);
+  const margin = { l: 30, r: 30, t: 40, b: 50 };
+  const drawW = W - margin.l - margin.r;
+  const axisY = margin.t + (H - margin.t - margin.b) * 0.55;
+  const maxElemH = 70;
+
+  // Beta profile for envelope
+  let maxBeta = 10;
+  if (profile) {
+    maxBeta = Math.max(...profile.map(p => Math.max(p.beta_x, p.beta_y)), 1);
+  }
+
+  // QF/QD strengths for height scaling
+  const qfK1 = bestEval ? Math.abs(bestEval.qf_k1 || 0) : 2;
+  const qdK1 = bestEval ? Math.abs(bestEval.qd_k1 || 0) : 2;
+  const maxK1 = Math.max(qfK1, qdK1, 0.1);
+
+  let html = '';
+  let x = margin.l;
+  let s = 0;
+  const elemBounds = [];
+
+  // Draw elements
+  elements.forEach(el => {
+    const len = el.length_m || 0;
+    const elW = (len / totalLength) * drawW;
+    const isQF = el.name === 'QF';
+    const isQD = el.name === 'QD';
+    const isDrift = el.type === 'Drift';
+    const k1 = isQF ? qfK1 : isQD ? qdK1 : 0;
+    const heightFrac = isDrift ? 0.25 : 0.35 + 0.65 * (k1 / maxK1);
+    const elH = isDrift ? 20 : Math.min(maxElemH, heightFrac * maxElemH);
+    const elY = axisY - elH / 2;
+
+    const fill = isQF ? '#0550ae' : isQD ? '#cf222e' : '#8c959f';
+    const opacity = isDrift ? 0.35 : 0.7 + 0.3 * (k1 / maxK1);
+
+    // Element body
+    html += `<rect x="${x}" y="${elY}" width="${elW}" height="${elH}" rx="2" fill="${fill}" opacity="${opacity}"/>`;
+
+    // Field lines inside quads
+    if (!isDrift) {
+      const lineColor = isQF ? '#fff' : '#fff';
+      const cx = x + elW / 2;
+      const cy = axisY;
+      const r = elH * 0.35;
+      const nc = 4;
+      for (let i = 0; i < nc; i++) {
+        const angle = (i / nc) * Math.PI * 2;
+        const lx = cx + r * Math.cos(angle);
+        const ly = cy + r * Math.sin(angle) * 0.5;
+        html += `<line x1="${cx}" y1="${cy}" x2="${lx}" y2="${ly}" stroke="${lineColor}" stroke-width="0.8" opacity="0.5"/>`;
+      }
+    }
+
+    // Label
+    html += `<text x="${x + elW / 2}" y="${axisY + elH / 2 + 14}" text-anchor="middle" font-size="10" fill="#1f2328" font-family="system-ui">${el.name}</text>`;
+
+    // Length label
+    if (elW > 35) {
+      html += `<text x="${x + elW / 2}" y="${H - 6}" text-anchor="middle" font-size="9" fill="#8c959f" font-family="system-ui">${len.toFixed(2)}m</text>`;
+    }
+
+    elemBounds.push({ x, w: elW, name: el.name, type: el.type, s, len });
+    s += len;
+    x += elW;
+  });
+
+  // Beam axis
+  html += `<line x1="${margin.l}" y1="${axisY}" x2="${margin.l + drawW}" y2="${axisY}" stroke="#d0d7de" stroke-width="1" stroke-dasharray="4,3"/>`;
+
+  // Beta envelope curves
+  if (profile && profile.length >= 2) {
+    const toX = s => margin.l + (s / totalLength) * drawW;
+    const toBetaY = (beta, dir) => {
+      const norm = Math.min(beta / maxBeta, 1.5);
+      return axisY - dir * norm * (axisY - margin.t - 5);
+    };
+
+    const ptsX = profile.map(p => toX(p.s));
+    const ptsBX = profile.map(p => toBetaY(p.beta_x,  1));
+    const ptsBY = profile.map(p => toBetaY(p.beta_y, -1));
+
+    html += svgPath(ptsX, ptsBX, '#388bfd', 0.9);
+    html += svgPath(ptsX, ptsBY, '#cf222e', 0.9);
+
+    // Labels
+    const lastX = ptsX[ptsX.length - 1];
+    html += `<text x="${lastX + 3}" y="${ptsBX[ptsBX.length-1]}" font-size="10" fill="#388bfd" font-family="system-ui">β<tspan baseline-shift="sub" font-size="7">x</tspan></text>`;
+    html += `<text x="${lastX + 3}" y="${ptsBY[ptsBY.length-1]}" font-size="10" fill="#cf222e" font-family="system-ui">β<tspan baseline-shift="sub" font-size="7">y</tspan></text>`;
+  }
+
+  // S axis labels
+  html += `<text x="${margin.l}" y="${H - margin.b + 24}" text-anchor="start" font-size="9" fill="#8c959f" font-family="system-ui">s = 0</text>`;
+  html += `<text x="${margin.l + drawW}" y="${H - margin.b + 24}" text-anchor="end" font-size="9" fill="#8c959f" font-family="system-ui">s = ${totalLength.toFixed(2)} m</text>`;
+
+  svg.innerHTML = html;
+
+  // Fill element table
+  updateElementTable(elements, bestEval, profile);
+}
+
+function svgPath(xs, ys, color, opacity) {
+  if (xs.length < 2) return '';
+  let d = `M ${xs[0]} ${ys[0]}`;
+  for (let i = 1; i < xs.length; i++) {
+    const cpx = (xs[i - 1] + xs[i]) / 2;
+    d += ` C ${cpx} ${ys[i-1]}, ${cpx} ${ys[i]}, ${xs[i]} ${ys[i]}`;
+  }
+  return `<path d="${d}" stroke="${color}" stroke-width="2" fill="none" opacity="${opacity}"/>`;
+}
+
+function updateElementTable(elements, bestEval, profile) {
+  const tbody = document.querySelector('#element-table tbody');
+  const qfK1 = bestEval?.qf_k1;
+  const qdK1 = bestEval?.qd_k1;
+
+  const profileMap = {};
+  if (profile) profile.forEach(p => { profileMap[p.element] = p; });
+
+  tbody.innerHTML = elements.map(el => {
+    const isQF = el.name === 'QF';
+    const isQD = el.name === 'QD';
+    const k1 = isQF && qfK1 !== undefined ? qfK1.toFixed(4) :
+                isQD && qdK1 !== undefined ? qdK1.toFixed(4) : '—';
+    const cls = isQF ? 'el-qf' : isQD ? 'el-qd' : 'el-drift';
+    const p = profileMap[el.name];
+    const bx = p ? p.beta_x.toFixed(3) : '—';
+    const by = p ? p.beta_y.toFixed(3) : '—';
+    return `<tr>
+      <td class="${cls}">${el.name}</td>
+      <td>${el.type}</td>
+      <td>${(el.length_m||0).toFixed(3)}</td>
+      <td>${k1}</td>
+      <td>${bx}</td>
+      <td>${by}</td>
+    </tr>`;
+  }).join('');
+}
+
+// ── Chart initialisation ──────────────────────────────────────────────────
+function initCharts() {
+  if (lossChart) return;
+
+  lossChart = new Chart(document.getElementById('loss-chart'), {
+    type: 'scatter',
+    data: { datasets: [
+      { label: 'Random', data: [], backgroundColor: '#d29922', pointRadius: 5, pointHoverRadius: 7 },
+      { label: 'Bayesian', data: [], backgroundColor: '#388bfd', pointRadius: 5, pointHoverRadius: 7 },
+      { label: 'Best', data: [], backgroundColor: '#1a7f37', pointRadius: 8, pointStyle: 'star', pointHoverRadius: 10 },
+    ]},
+    options: {
+      responsive: true, maintainAspectRatio: false,
+      scales: {
+        x: { title: { display: true, text: 'Iteration', font:{size:11} }, ticks:{font:{size:11}} },
+        y: { type: 'logarithmic', title: { display: true, text: 'Loss (log scale)', font:{size:11} }, ticks:{font:{size:11}} },
+      },
+      plugins: { legend: { position: 'top', labels:{font:{size:11},boxWidth:10} } },
+      animation: { duration: 300 },
+    },
+  });
+
+  paramChart = new Chart(document.getElementById('param-chart'), {
+    type: 'scatter',
+    data: { datasets: [
+      { label: 'Explored', data: [], backgroundColor: [], borderColor: 'rgba(0,0,0,0)', pointRadius: 6, pointHoverRadius: 8 },
+      { label: 'Best', data: [], backgroundColor: '#1a7f37', pointRadius: 10, pointStyle: 'star', pointHoverRadius: 12 },
+    ]},
+    options: {
+      responsive: true, maintainAspectRatio: false,
+      scales: {
+        x: { title: { display: true, text: 'qf_k1 (m⁻²)', font:{size:11} }, ticks:{font:{size:11}} },
+        y: { title: { display: true, text: 'qd_k1 (m⁻²)', font:{size:11} }, ticks:{font:{size:11}} },
+      },
+      plugins: { legend: { position: 'top', labels:{font:{size:11},boxWidth:10} } },
+      animation: { duration: 200 },
+    },
+  });
+
+  betaChart = new Chart(document.getElementById('beta-chart'), {
+    type: 'line',
+    data: { datasets: [
+      { label: 'β_x (m)', data: [], borderColor: '#388bfd', backgroundColor: 'rgba(56,139,253,0.08)', fill: true, tension: 0.4, pointRadius: 4 },
+      { label: 'β_y (m)', data: [], borderColor: '#cf222e', backgroundColor: 'rgba(207,34,46,0.08)',  fill: true, tension: 0.4, pointRadius: 4 },
+    ]},
+    options: {
+      responsive: true, maintainAspectRatio: false,
+      scales: {
+        x: { title: { display: true, text: 's (m)', font:{size:11} }, ticks:{font:{size:11}} },
+        y: { title: { display: true, text: 'β function (m)', font:{size:11} }, ticks:{font:{size:11}} },
+      },
+      plugins: { legend: { position: 'top', labels:{font:{size:11},boxWidth:10} } },
+      animation: { duration: 400 },
+    },
+  });
+}
+
+// ── Chart updates ─────────────────────────────────────────────────────────
+function lossColor(loss, minLoss, maxLoss) {
+  const t = Math.max(0, Math.min(1, (Math.log(loss+1e-9) - Math.log(minLoss+1e-9)) / (Math.log(maxLoss+1e-9) - Math.log(minLoss+1e-9))));
+  const r = Math.round(207 * t + 26 * (1 - t));
+  const g = Math.round(34  * t + 127 * (1 - t));
+  const b = Math.round(46  * t + 55  * (1 - t));
+  return `rgb(${r},${g},${b})`;
+}
+
+function updateLossChart(d) {
+  if (!lossChart) return;
+  const dsIdx = d.phase === 'bayesian' ? 1 : 0;
+  lossChart.data.datasets[dsIdx].data.push({ x: d.n, y: d.loss });
+  if (d.is_best) {
+    lossChart.data.datasets[2].data = [{ x: d.n, y: d.loss }];
+  }
+  lossChart.update('none');
+}
+
+function updateParamChart(d) {
+  if (!paramChart) return;
+  const allLosses = state.evalHistory.map(e => e.loss);
+  const minL = Math.min(...allLosses);
+  const maxL = Math.max(...allLosses);
+  const colors = state.evalHistory.map(e => lossColor(e.loss, minL, maxL));
+  const pts    = state.evalHistory.map(e => ({ x: e.qf_k1, y: e.qd_k1 }));
+  paramChart.data.datasets[0].data = pts;
+  paramChart.data.datasets[0].backgroundColor = colors;
+  if (d.is_best) {
+    paramChart.data.datasets[1].data = [{ x: d.qf_k1, y: d.qd_k1 }];
+  }
+  paramChart.update('none');
+}
+
+function updateBetaChart(profile) {
+  if (!betaChart) return;
+  betaChart.data.datasets[0].data = profile.map(p => ({ x: p.s, y: p.beta_x }));
+  betaChart.data.datasets[1].data = profile.map(p => ({ x: p.s, y: p.beta_y }));
+  betaChart.update();
+}
+
+// ── Ticker ─────────────────────────────────────────────────────────────
+function updateTicker(d) {
+  document.getElementById('tick-n').textContent    = d.n;
+  document.getElementById('tick-qf').textContent   = d.qf_k1 != null ? d.qf_k1.toFixed(3) : '—';
+  document.getElementById('tick-qd').textContent   = d.qd_k1 != null ? d.qd_k1.toFixed(3) : '—';
+  document.getElementById('tick-bx').textContent   = d.beta_x != null ? d.beta_x.toFixed(3) : '—';
+  document.getElementById('tick-by').textContent   = d.beta_y != null ? d.beta_y.toFixed(3) : '—';
+  const lossEl = document.getElementById('tick-loss');
+  lossEl.textContent = d.loss != null ? d.loss.toFixed(5) : '—';
+  lossEl.className   = 'tick-val ' + (d.is_best ? 'improved' : '');
+  document.getElementById('tick-best').textContent = isFinite(state.bestLoss) ? state.bestLoss.toFixed(5) : '—';
+
+  const phaseEl = document.getElementById('tick-phase');
+  phaseEl.textContent = d.phase || 'initial';
+  phaseEl.className   = `tick-phase ${d.phase || 'initial'}`;
+}
+
+// ── Progress ──────────────────────────────────────────────────────────────
+function updateProgress(d) {
+  const total = 1 + state.randomEvals + state.bayesEvals;
+  const pct   = Math.round(100 * Math.min(d.n, total) / total);
+  document.getElementById('opt-progress-bar').style.width  = pct + '%';
+  document.getElementById('opt-progress-pct').textContent  = pct + '%';
+  const phase = d.phase === 'bayesian' ? 'Bayesian optimisation' : d.phase === 'random' ? 'Random sampling' : 'Initial evaluation';
+  document.getElementById('opt-progress-label').textContent = `${phase} — iteration ${d.n} / ${total}`;
+}
+
+// ── Beta profile fetch ────────────────────────────────────────────────────
+async function fetchBetaProfile(qf_k1, qd_k1) {
+  if (!state.latticeCfg) return null;
+  try {
+    const c = state.latticeCfg;
+    const cfg = {
+      drift_length_m:       c.template?.drift_length_m,
+      quadrupole_length_m:  c.template?.quadrupole_length_m,
+      final_drift_length_m: c.template?.final_drift_length_m,
+      beam_beta_x_m:        c.beam?.beta_x_m,
+      beam_beta_y_m:        c.beam?.beta_y_m,
+      beam_emittance_x_m_rad: c.beam?.emittance_x_m_rad,
+      beam_emittance_y_m_rad: c.beam?.emittance_y_m_rad,
+      beam_energy_eV:       c.beam?.energy_eV,
+    };
+    const res = await fetch('/api/profile', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({qf_k1, qd_k1, config: cfg}),
+    });
+    const data = await res.json();
+    return data.profile || null;
+  } catch { return null; }
+}
+
+// ── Results ─────────────────────────────────────────────────────────────
+function fillSummary(result, reportMd) {
+  const stats = document.getElementById('summary-stats');
+  const reduction = result.initial_loss && result.best_loss
+    ? ((1 - result.best_loss / result.initial_loss) * 100).toFixed(1)
+    : '—';
+
+  stats.innerHTML = [
+    ['Status',       `<span class="${result.status==='success'?'text-green':'text-red'}">${result.status}</span>`],
+    ['Initial loss', result.initial_loss?.toFixed(5) ?? '—'],
+    ['Best loss',    `<span class="text-green">${result.best_loss?.toFixed(5) ?? '—'}</span>`],
+    ['Reduction',    `<span class="text-green">${reduction}%</span>`],
+    ['Evaluations',  state.totalEvals],
+  ].map(([l,v]) => `<div class="result-stat"><span class="stat-label">${l}</span><span class="stat-value">${v}</span></div>`).join('');
+
+  const bp = result.best_parameters || {};
+  const fb = result.final_beta || {};
+  const bestTbody = document.querySelector('#best-table tbody');
+  bestTbody.innerHTML = [
+    ...Object.entries(bp).map(([k,v]) => [k, typeof v==='number'?v.toFixed(4):v, 'm⁻²']),
+    ['β_x (final)', fb.beta_x_m?.toFixed(4) ?? '—', 'm'],
+    ['β_y (final)', fb.beta_y_m?.toFixed(4) ?? '—', 'm'],
+  ].map(([l,v,u]) => `<tr><td>${l}</td><td class="param-val">${v} ${u||''}</td></tr>`).join('');
+
+  if (reportMd) {
+    document.getElementById('report-body').innerHTML = marked.parse(reportMd);
+  }
+}
+
+// ── Error banner ────────────────────────────────────────────────────────
+function showError(msg) {
+  const el = document.getElementById('error-banner');
+  document.getElementById('error-msg').textContent = ' ' + msg;
+  el.classList.remove('hidden');
+}
+
+// ── Load past run ────────────────────────────────────────────────────────
+async function refreshRuns() {
+  const sel = document.getElementById('runSelect');
+  try {
+    const res = await fetch('/api/runs');
+    const runs = await res.json();
+    sel.innerHTML = '<option value="">— Load past run —</option>' +
+      runs.map(r => `<option value="${r.id}">${r.id} (loss ${r.best_loss?.toFixed(4) ?? '?'})</option>`).join('');
+  } catch { /* ignore */ }
+}
+
+document.getElementById('runSelect').addEventListener('change', async function() {
+  const id = this.value;
+  if (!id) return;
+  resetUI();
+  try {
+    const res = await fetch(`/api/run/${id}`);
+    const data = await res.json();
+    if (data.error) { showError(data.error); return; }
+
+    // Populate all sections from stored artifacts
+    if (data.requirements) {
+      showSection('sec-requirements');
+      fillReqTables(data.requirements);
+      state.randomEvals = data.requirements.random_evaluations || 5;
+      state.bayesEvals  = data.requirements.bayes_evaluations  || 20;
+      document.getElementById('req-actions').classList.add('hidden');
+      document.getElementById('req-status-badge').textContent = 'Loaded from file';
+      document.getElementById('req-status-badge').className = 'badge badge-blue';
+    }
+
+    if (data.validated_config) {
+      state.latticeCfg = data.validated_config;
+    }
+
+    if (data.result?.history) {
+      showSection('sec-opt');
+      initCharts();
+      const history = data.result.history;
+      state.evalHistory = history.map((h, i) => ({
+        n: i + 1,
+        qf_k1: h.qf_k1, qd_k1: h.qd_k1,
+        beta_x: h.beta_x_m, beta_y: h.beta_y_m,
+        loss: h.beta_loss,
+        phase: h.source === 'initial' ? 'initial' : h.source === 'xopt' ? 'bayesian' : 'random',
+        is_best: false,
+      }));
+      // Mark best
+      let minL = Infinity;
+      state.evalHistory.forEach(e => { if (e.loss < minL) { minL = e.loss; e.is_best = true; } });
+      state.bestLoss = minL;
+      state.totalEvals = state.evalHistory.length;
+      state.evalHistory.forEach(e => {
+        updateLossChart(e);
+        updateParamChart(e);
+      });
+      lossChart.update();
+      paramChart.update();
+
+      const best = data.result;
+      if (best.best_parameters) {
+        const qf = best.best_parameters.qf_k1;
+        const qd = best.best_parameters.qd_k1;
+        fetchBetaProfile(qf, qd).then(prof => {
+          if (!prof) return;
+          state.profile = prof;
+          updateBetaChart(prof);
+        });
+        updateTicker({ n: state.totalEvals, qf_k1: qf, qd_k1: qd,
+          beta_x: best.final_beta?.beta_x_m, beta_y: best.final_beta?.beta_y_m,
+          loss: best.best_loss, phase: 'bayesian', is_best: true });
+      }
+
+      showSection('sec-results');
+      fillSummary(data.result, data.report_md);
+    }
+
+    // Lattice from sim data
+    if (data.validated_config) {
+      const cfg = data.validated_config;
+      const fakeSimData = {
+        lattice_metadata: {
+          elements: [
+            { name:'D1', type:'Drift',       length_m: cfg.template?.drift_length_m },
+            { name:'QF', type:'Quadrupole',  length_m: cfg.template?.quadrupole_length_m, variable:'qf_k1' },
+            { name:'D2', type:'Drift',       length_m: cfg.template?.drift_length_m },
+            { name:'QD', type:'Quadrupole',  length_m: cfg.template?.quadrupole_length_m, variable:'qd_k1' },
+            { name:'D3', type:'Drift',       length_m: cfg.template?.final_drift_length_m },
+          ]
+        }
+      };
+      showSection('sec-lattice');
+      const bp = data.result?.best_parameters || {};
+      const bf = data.result?.final_beta || {};
+      const fakeEval = { qf_k1: bp.qf_k1, qd_k1: bp.qd_k1, beta_x: bf.beta_x_m, beta_y: bf.beta_y_m };
+      drawLattice(fakeSimData, fakeEval, state.profile);
+    }
+
+    // Step bar
+    ['step-prompt','step-parser','step-confirm','step-planner',
+     'step-sim','step-optcfg','step-optimizer','step-reporter']
+      .forEach(id => document.getElementById(id).className = 'pipe-step done');
+
+  } catch(e) { showError(e.message); }
+});
+
+// ── Init ────────────────────────────────────────────────────────────────
+document.getElementById('step-prompt').className = 'pipe-step running';
+refreshRuns();
+</script>
+</body>
+</html>

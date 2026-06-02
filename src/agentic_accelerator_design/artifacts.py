@@ -10,7 +10,14 @@ from typing import Any
 import yaml
 from pydantic import BaseModel
 
-from .models import OptimizationSpec, ResultRecord, SimulationSpec
+from .models import (
+    DesignRequest,
+    LatticeDesignTemplate,
+    OptimizationSpec,
+    ParsedRequirements,
+    ResultRecord,
+    SimulationSpec,
+)
 
 
 def prepare_output_dir(path: Path) -> Path:
@@ -64,6 +71,49 @@ def write_run_artifacts(
     }
 
     write_yaml(artifact_paths["request_copy"], raw_request)
+    write_json(artifact_paths["validated_config"], design_request)
+    write_json(artifact_paths["lattice_metadata"], simulation_spec.lattice_metadata)
+    write_yaml(artifact_paths["xopt_config"], optimization_spec)
+    write_yaml(artifact_paths["vocs"], optimization_spec.vocs)
+    write_history_csv(artifact_paths["history"], result.history)
+    write_text(artifact_paths["report_markdown"], report_markdown)
+
+    result.artifacts = {
+        name: str(path) for name, path in artifact_paths.items() if name != "result"
+    }
+    write_json(artifact_paths["result"], result)
+    result.artifacts["result"] = str(artifact_paths["result"])
+    write_json(artifact_paths["result"], result)
+    return result
+
+
+def write_design_pipeline_artifacts(
+    output_dir: Path,
+    requirements: ParsedRequirements,
+    design: LatticeDesignTemplate,
+    simulation_spec: SimulationSpec,
+    optimization_spec: OptimizationSpec,
+    design_request: DesignRequest,
+    result: ResultRecord,
+    report_markdown: str,
+) -> ResultRecord:
+    """Write all artifacts for the interactive design pipeline run."""
+
+    prepare_output_dir(output_dir)
+    artifact_paths = {
+        "requirements": output_dir / "requirements.json",
+        "design_template": output_dir / "design_template.json",
+        "validated_config": output_dir / "validated_config.json",
+        "lattice_metadata": output_dir / "lattice_metadata.json",
+        "xopt_config": output_dir / "xopt_config.yaml",
+        "vocs": output_dir / "vocs.yaml",
+        "history": output_dir / "history.csv",
+        "report_markdown": output_dir / "report.md",
+        "result": output_dir / "result.json",
+    }
+
+    write_json(artifact_paths["requirements"], requirements)
+    write_json(artifact_paths["design_template"], design)
     write_json(artifact_paths["validated_config"], design_request)
     write_json(artifact_paths["lattice_metadata"], simulation_spec.lattice_metadata)
     write_yaml(artifact_paths["xopt_config"], optimization_spec)

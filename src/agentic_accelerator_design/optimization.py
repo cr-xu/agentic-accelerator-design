@@ -8,6 +8,8 @@ from typing import Any
 from .models import DesignRequest, EvaluationResult, OptimizationSpec, ResultRecord
 from .simulation import FodoSimulation, MissingDependencyError
 
+EvalCallback = Callable[[dict[str, Any]], None]
+
 
 def build_optimization_spec(request: DesignRequest) -> OptimizationSpec:
     """Build an Xopt Expected Improvement config for beta matching."""
@@ -41,9 +43,16 @@ class XoptRunner:
         request: DesignRequest,
         simulation: FodoSimulation,
         spec: OptimizationSpec,
+        *,
+        on_evaluation: EvalCallback | None = None,
     ) -> ResultRecord:
         initial = simulation.evaluate(request.initial_parameters)
-        history = [initial.model_dump(mode="json") | {"source": "initial"}]
+        initial_record: dict[str, Any] = initial.model_dump(mode="json") | {
+            "source": "initial"
+        }
+        history = [initial_record]
+        if on_evaluation is not None:
+            on_evaluation(initial_record)
 
         try:
             from xopt import VOCS, Evaluator, Xopt
@@ -73,12 +82,28 @@ class XoptRunner:
         xopt = Xopt(generator=generator, evaluator=evaluator, vocs=vocs)
         _seed_generator(generator, spec.seed)
 
-        xopt.random_evaluate(spec.random_evaluations)
+        # Random phase — one at a time so callback fires per evaluation
+        for _ in range(spec.random_evaluations):
+            xopt.random_evaluate(1)
+            rows = _records_from_xopt_data(xopt.data)
+            if rows:
+                row = rows[-1] | {"phase": "random"}
+                history.append(row)
+                if on_evaluation is not None:
+                    on_evaluation(row)
+
+        # Bayesian phase — one step at a time
+        n_random = len(history) - 1  # subtract the initial record
         for _ in range(spec.bayes_evaluations):
             xopt.step()
+            rows = _records_from_xopt_data(xopt.data)
+            n_bayes_so_far = len(history) - 1 - n_random
+            if len(rows) > n_random + n_bayes_so_far:
+                row = rows[-1] | {"phase": "bayesian"}
+                history.append(row)
+                if on_evaluation is not None:
+                    on_evaluation(row)
 
-        rows = _records_from_xopt_data(xopt.data)
-        history.extend(rows)
         best = _best_row(history)
         return ResultRecord(
             status="success",
