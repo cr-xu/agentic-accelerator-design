@@ -29,7 +29,8 @@ class LiteLLMReporter:
                     "role": "system",
                     "content": (
                         "Write concise accelerator optimization reports in "
-                        "Markdown. Do not include secrets or environment values."
+                        "Markdown. Do not include secrets or environment values. "
+                        "Only describe artifacts from the provided artifact list."
                     ),
                 },
                 {

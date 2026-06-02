@@ -12,7 +12,7 @@ from .agents import (
     OptimizationRunnerAgent,
     StaticPlannerAgent,
 )
-from .artifacts import write_run_artifacts
+from .artifacts import planned_artifact_paths, write_run_artifacts
 from .config import load_request_yaml
 from .models import DesignRequest, OptimizationSpec, ResultRecord, SimulationSpec
 
@@ -20,7 +20,7 @@ from .models import DesignRequest, OptimizationSpec, ResultRecord, SimulationSpe
 async def run_v1_demo(request_path: Path, output_dir: Path) -> ResultRecord:
     raw_request = load_request_yaml(request_path)
     design_data, simulation_data, optimization_data, result_data, report = (
-        await _run_with_academy(raw_request)
+        await _run_with_academy(raw_request, output_dir)
     )
 
     design = DesignRequest.model_validate(design_data)
@@ -41,6 +41,7 @@ async def run_v1_demo(request_path: Path, output_dir: Path) -> ResultRecord:
 
 async def _run_with_academy(
     raw_request: dict[str, Any],
+    output_dir: Path,
 ) -> tuple[dict, dict, dict, dict, str]:
     try:
         from academy.exchange.local import LocalExchangeFactory
@@ -78,6 +79,7 @@ async def _run_with_academy(
             simulation_data,
             optimization_data,
         )
+        result_data["artifacts"] = planned_artifact_paths(output_dir)
         report = await reporter.action("report", result_data)
         return design_data, simulation_data, optimization_data, result_data, report
     finally:

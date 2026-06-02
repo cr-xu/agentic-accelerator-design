@@ -42,6 +42,22 @@ def write_history_csv(path: Path, history: list[dict[str, Any]]) -> None:
             writer.writerow(row)
 
 
+def planned_artifact_paths(output_dir: Path) -> dict[str, str]:
+    """Return the artifact paths a v1 run will produce."""
+
+    artifact_paths = {
+        "request_copy": output_dir / "request.yaml",
+        "validated_config": output_dir / "validated_config.json",
+        "lattice_metadata": output_dir / "lattice_metadata.json",
+        "xopt_config": output_dir / "xopt_config.yaml",
+        "vocs": output_dir / "vocs.yaml",
+        "history": output_dir / "history.csv",
+        "report_markdown": output_dir / "report.md",
+        "result": output_dir / "result.json",
+    }
+    return {name: str(path) for name, path in artifact_paths.items()}
+
+
 def write_run_artifacts(
     output_dir: Path,
     raw_request: dict[str, Any],
@@ -53,14 +69,7 @@ def write_run_artifacts(
 ) -> ResultRecord:
     prepare_output_dir(output_dir)
     artifact_paths = {
-        "request_copy": output_dir / "request.yaml",
-        "validated_config": output_dir / "validated_config.json",
-        "lattice_metadata": output_dir / "lattice_metadata.json",
-        "xopt_config": output_dir / "xopt_config.yaml",
-        "vocs": output_dir / "vocs.yaml",
-        "history": output_dir / "history.csv",
-        "report_markdown": output_dir / "report.md",
-        "result": output_dir / "result.json",
+        name: Path(path) for name, path in planned_artifact_paths(output_dir).items()
     }
 
     write_yaml(artifact_paths["request_copy"], raw_request)
@@ -71,11 +80,7 @@ def write_run_artifacts(
     write_history_csv(artifact_paths["history"], result.history)
     write_text(artifact_paths["report_markdown"], report_markdown)
 
-    result.artifacts = {
-        name: str(path) for name, path in artifact_paths.items() if name != "result"
-    }
-    write_json(artifact_paths["result"], result)
-    result.artifacts["result"] = str(artifact_paths["result"])
+    result.artifacts = {name: str(path) for name, path in artifact_paths.items()}
     write_json(artifact_paths["result"], result)
     return result
 

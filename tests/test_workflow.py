@@ -8,7 +8,7 @@ from agentic_accelerator_design.simulation import build_simulation_spec
 
 
 def test_run_v1_demo_writes_artifacts_with_mocked_agents(monkeypatch, tmp_path):
-    async def fake_run_with_academy(raw_request):
+    async def fake_run_with_academy(raw_request, output_dir):
         request = DesignRequest.model_validate(raw_request)
         simulation = build_simulation_spec(request)
         optimization = build_optimization_spec(request)

@@ -1,4 +1,7 @@
-from agentic_accelerator_design.artifacts import write_run_artifacts
+from agentic_accelerator_design.artifacts import (
+    planned_artifact_paths,
+    write_run_artifacts,
+)
 from agentic_accelerator_design.config import load_request_yaml
 from agentic_accelerator_design.models import DesignRequest, ResultRecord
 from agentic_accelerator_design.optimization import build_optimization_spec
@@ -36,3 +39,18 @@ def test_write_run_artifacts_creates_expected_files(tmp_path):
 
     for path in final.artifacts.values():
         assert __import__("pathlib").Path(path).exists()
+
+
+def test_planned_artifact_paths_matches_written_artifacts(tmp_path):
+    planned = planned_artifact_paths(tmp_path)
+
+    assert sorted(planned) == [
+        "history",
+        "lattice_metadata",
+        "report_markdown",
+        "request_copy",
+        "result",
+        "validated_config",
+        "vocs",
+        "xopt_config",
+    ]
