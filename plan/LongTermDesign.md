@@ -74,3 +74,18 @@ Build an agentic AI framework for accelerator lattice design. The system should 
 
 8. Overall: loading indicators or a visual cue that the LLM is thinking would be helpful, especially after submitting a prompt. It is currently difficult to tell whether the site is frozen or the LLM is processing. It should feel more like interacting with Claude, where the response visibly builds as it is being generated.
 
+## What generated-v1 had:
+
+server.py — stdlib ThreadingHTTPServer with SSE streaming, ~658 lines
+static/index.html — single 1079-line file with all CSS + JS inlined
+LLM-powered requirement parser (LiteLLM parses your natural language prompt into structured JSON)
+Full pipeline: Prompt → LLM parse → User confirm → Design plan → Sim build → Opt config → Bayesian loop → Report
+Real-time optimization charts (Chart.js), SVG beamline diagram, eval ticker, beta profile
+
+## What the rebuild should fix:
+
+No stop button — pipeline couldn't be cancelled
+Requirements were read-only display, not editable
+No "LLM is thinking" feedback — site looked frozen during LLM calls
+Refresh button was confusing (it just re-fetched the run list)
+Everything jammed into one 1079-line HTML file
