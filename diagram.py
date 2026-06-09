@@ -11,14 +11,14 @@ fig.patch.set_facecolor("#ffffff")
 
 # Colour key — each colour represents a role in the system
 C = {
-    "user":        "#1f2328",  # dark gray  — the human user
-    "router":      "#0550ae",  # navy blue  — entry points (CLI, server)
-    "orchestrate": "#1a7f37",  # green      — pipeline coordination
-    "llm":         "#b35900",  # orange     — LLM-backed agents & clients
-    "physics":     "#cf222e",  # red        — physics simulation & optimisation
-    "data":        "#6e40c9",  # purple     — data structures, rules, validation
-    "output":      "#3d444d",  # slate      — final output files
-    "web":         "#0969da",  # blue       — web interface layer
+    "user":        "#1f2328",  # dark charcoal — the human user
+    "router":      "#c4166a",  # hot pink      — entry points (CLI, server)
+    "orchestrate": "#1a7f37",  # green         — pipeline coordination
+    "llm":         "#b35900",  # burnt orange  — LLM-backed agents & clients
+    "physics":     "#cf222e",  # red           — physics simulation & optimisation
+    "data":        "#6e40c9",  # purple        — data structures, rules, validation
+    "output":      "#3d444d",  # slate gray    — final output files
+    "web":         "#0e7490",  # teal          — web interface layer
 }
 
 LEGEND = [
