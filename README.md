@@ -4,6 +4,65 @@ An Agentic AI Framework for Accelerator Lattice Design.
 
 It utilizes the [Academy](https://github.com/academy-agents/academy) package to deploy agents across distributed and federated resources.
 
+## Getting Started
+
+### Prerequisites
+
+- [uv](https://docs.astral.sh/uv/getting-started/installation/) — used for Python version and dependency management
+- Python 3.14 (installed automatically by `uv` below)
+
+### Setup
+
+```bash
+# 1. Clone the repo
+git clone <repo-url>
+cd agentic-accelerator-design
+
+# 2. Install Python 3.14
+uv python install 3.14
+
+# 3. Install all dependencies (including dev tools)
+uv sync --dev
+
+# 4. Copy the environment file and fill in your LLM credentials
+cp .env.example .env
+```
+
+Open `.env` and set at minimum:
+
+```
+AAD_MODEL=<model-id>        # e.g. claude-sonnet-4-6
+AAD_PROVIDER=<provider>     # e.g. anthropic or argo
+AAD_API_KEY=<your-key>
+AAD_API_BASE=<api-url>      # leave blank for default Anthropic endpoint
+```
+
+For ARGO (Argonne's LLM gateway), use `AAD_PROVIDER=argo`, set `AAD_MODEL` to the ARGO model ID, and set `AAD_API_KEY=$USER`.
+
+### Running the web dashboard
+
+```bash
+uv run aad serve --port 8080
+```
+
+Then open [http://localhost:8080](http://localhost:8080) in your browser.
+
+### Running the CLI pipeline directly
+
+```bash
+uv run aad run
+```
+
+### Running tests and linting
+
+```bash
+uv run pytest
+uv run black --check .
+uv run isort --check-only .
+```
+
+---
+
 ## Concrete Execution Plan
 
 The first executable milestone is tracked in [plan/v1-demo.md](plan/v1-demo.md).
