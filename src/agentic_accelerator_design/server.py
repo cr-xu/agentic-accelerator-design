@@ -9,12 +9,14 @@ import asyncio
 import json
 import queue
 import threading
+import uuid
 from pathlib import Path
 
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 
 STATIC_DIR = Path(__file__).parent / "static"
 
@@ -69,6 +71,11 @@ class PipelineState:
 _pipeline = PipelineState()
 
 
+class StartRequest(BaseModel):
+    prompt: str
+    auto_approve: bool = False
+
+
 @app.get("/api/events")
 async def api_events():
     return StreamingResponse(
@@ -76,6 +83,40 @@ async def api_events():
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+@app.post("/api/start")
+async def api_start(req: StartRequest):
+    if _pipeline.run_id is not None:
+        raise HTTPException(status_code=409, detail="A run is already in progress.")
+    run_id = uuid.uuid4().hex[:12]
+    _pipeline.reset()
+    _pipeline.run_id = run_id
+    thread = threading.Thread(
+        target=_run_pipeline,
+        args=(run_id, req.prompt, req.auto_approve),
+        daemon=True,
+    )
+    thread.start()
+    return {"run_id": run_id}
+
+
+@app.post("/api/stop")
+async def api_stop():
+    _pipeline.stop()
+    return {"ok": True}
+
+
+@app.post("/api/confirm")
+async def api_confirm():
+    _pipeline.confirm()
+    return {"ok": True}
+
+
+def _run_pipeline(run_id: str, prompt: str, auto_approve: bool) -> None:
+    _pipeline.push("started", {"run_id": run_id, "prompt": prompt})
+    _pipeline.push("done", {"run_id": run_id})
+    _pipeline.run_id = None
 
 
 # Static files are mounted last so they don't shadow API routes.
