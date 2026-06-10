@@ -46,12 +46,6 @@ header {
 }
 .logo { font-weight: 700; font-size: 15px; }
 .header-spacer { flex: 1; }
-select#run-select {
-  padding: 5px 8px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--surface);
-}
 
 /* ── Pipeline bar ────────────────────────────────────────────────────────── */
 .pipeline-bar {

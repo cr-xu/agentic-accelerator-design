@@ -1,11 +1,9 @@
-// ── State ──────────────────────────────────────────────────────────────────
 const state = {
-  runId: null,       // active or most recently completed run ID
-  sseSource: null,   // open EventSource connection
-  autoApprove: false, // mirrors the auto-approve checkbox
+  runId: null,
+  sseSource: null,
+  autoApprove: false,
 };
 
-// ── Section visibility ─────────────────────────────────────────────────────
 function showSection(id) {
   document.getElementById(id).classList.add('visible');
   document.getElementById(id).classList.remove('hidden');
@@ -16,7 +14,6 @@ function hideSection(id) {
   document.getElementById(id).classList.add('hidden');
 }
 
-// ── Pipeline step state ────────────────────────────────────────────────────
 function stepRunning(id) { _stepClass(id, 'running'); }
 function stepDone(id)    { _stepClass(id, 'done'); }
 function stepError(id)   { _stepClass(id, 'error'); }
@@ -28,20 +25,18 @@ function _stepClass(id, cls) {
   el.className = 'pipe-step' + (cls ? ' ' + cls : '');
 }
 
-// ── Thinking indicator ─────────────────────────────────────────────────────
 function showThinking() { document.getElementById('thinking').classList.remove('hidden'); }
 function hideThinking() { document.getElementById('thinking').classList.add('hidden'); }
 
-// ── Error banner ───────────────────────────────────────────────────────────
 function showError(msg) {
   document.getElementById('error-msg').textContent = msg;
   document.getElementById('error-banner').classList.remove('hidden');
 }
+
 function clearError() {
   document.getElementById('error-banner').classList.add('hidden');
 }
 
-// ── Past runs panel ────────────────────────────────────────────────────────
 function toggleRunsPanel() {
   document.getElementById('runs-panel').classList.toggle('hidden');
 }
@@ -53,16 +48,15 @@ function populateRunsTable(runs) {
     return;
   }
   tbody.innerHTML = runs.map(r => {
-    const statusBadge = r.status === 'success'
+    const badge = r.status === 'success'
       ? '<span class="badge badge-success">Success</span>'
       : '<span class="badge badge-failure">Failure</span>';
     const loss = r.best_loss != null ? r.best_loss.toFixed(4) : '—';
-    const date = r.date || '—';
     return `<tr data-run-id="${r.id}">
       <td>${r.name || r.id}</td>
-      <td>${statusBadge}</td>
+      <td>${badge}</td>
       <td>${loss}</td>
-      <td>${date}</td>
+      <td>${r.date || '—'}</td>
     </tr>`;
   }).join('');
 
@@ -72,16 +66,13 @@ function populateRunsTable(runs) {
 }
 
 function loadRun(runId) {
-  // Will be wired to /api/run/<id> in a later commit.
   console.log('Load run:', runId);
   toggleRunsPanel();
 }
 
-// ── Init ────────────────────────────────────────────────────────────────────
 document.getElementById('chk-auto-approve').addEventListener('change', e => {
   state.autoApprove = e.target.checked;
 });
-
 document.getElementById('btn-past-runs').addEventListener('click', toggleRunsPanel);
 document.getElementById('btn-close-runs').addEventListener('click', toggleRunsPanel);
 
