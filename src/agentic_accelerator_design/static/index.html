@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Agentic Accelerator Design</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+
+<!-- ── Header ─────────────────────────────────────────────────────────── -->
+<header>
+  <div class="header-inner">
+    <span class="logo">Agentic Accelerator Design</span>
+    <div class="header-spacer"></div>
+    <button class="btn btn-outline" id="btn-past-runs">Past Runs ▾</button>
+    <button class="btn btn-danger" id="btn-stop" disabled>■ Stop</button>
+    <button class="btn btn-primary" id="btn-new">＋ New Design</button>
+  </div>
+</header>
+
+<!-- ── Past runs panel ────────────────────────────────────────────────── -->
+<div id="runs-panel" class="runs-panel hidden">
+  <div class="runs-panel-inner">
+    <div class="runs-panel-header">
+      <span class="runs-panel-title">Past Runs</span>
+      <button class="runs-close" id="btn-close-runs">✕</button>
+    </div>
+    <div class="runs-table-wrap">
+      <table class="runs-table">
+        <thead>
+          <tr>
+            <th>Name</th>
+            <th>Status</th>
+            <th>Best Loss</th>
+            <th>Date</th>
+          </tr>
+        </thead>
+        <tbody id="runs-table-body">
+          <tr><td colspan="4" class="runs-empty">No past runs found.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<!-- ── Pipeline status bar ────────────────────────────────────────────── -->
+<div class="pipeline-bar">
+  <div class="pipeline-inner">
+    <div class="pipe-step" id="step-prompt">1 · Prompt</div>
+    <div class="pipe-arrow">›</div>
+    <div class="pipe-step" id="step-parser">2 · Requirements</div>
+    <div class="pipe-arrow">›</div>
+    <div class="pipe-step" id="step-confirm">3 · Confirm</div>
+    <div class="pipe-arrow">›</div>
+    <div class="pipe-step" id="step-planner">4 · Design</div>
+    <div class="pipe-arrow">›</div>
+    <div class="pipe-step" id="step-sim">5 · Simulation</div>
+    <div class="pipe-arrow">›</div>
+    <div class="pipe-step" id="step-optimizer">6 · Optimize</div>
+    <div class="pipe-arrow">›</div>
+    <div class="pipe-step" id="step-reporter">7 · Report</div>
+  </div>
+</div>
+
+<!-- ── Main content ────────────────────────────────────────────────────── -->
+<main>
+
+  <!-- 1. Prompt input -->
+  <section id="sec-prompt" class="section visible">
+    <div class="card">
+      <div class="card-title">Lattice Design Request</div>
+      <p class="card-subtitle">Describe the accelerator lattice you want to design. The pipeline will parse your requirements, design the lattice, and run Bayesian optimisation.</p>
+      <textarea id="prompt-input" placeholder="e.g. I need a FODO lattice to transport a 100 MeV proton beam with final beta functions matched to 3 m in both planes."></textarea>
+      <div class="prompt-actions">
+        <button class="btn btn-primary" id="btn-run">▶ Run Design Pipeline</button>
+        <span class="prompt-example" id="btn-example">Use example prompt</span>
+        <span class="thinking-indicator hidden" id="thinking">
+          <span class="spinner"></span> Thinking…
+        </span>
+      </div>
+    </div>
+  </section>
+
+  <!-- 2. Requirements card -->
+  <section id="sec-requirements" class="section hidden">
+    <div class="card">
+      <div class="card-title">Parsed Requirements</div>
+      <div id="requirements-body"></div>
+      <div class="card-actions">
+        <button class="btn btn-primary" id="btn-confirm">✓ Confirm — continue</button>
+        <button class="btn btn-outline" id="btn-reject">✗ Scrap — start over</button>
+        <label class="auto-approve-label">
+          <input type="checkbox" id="chk-auto-approve"> Auto-approve future steps
+        </label>
+      </div>
+    </div>
+  </section>
+
+  <!-- 3. Beamline diagram -->
+  <section id="sec-lattice" class="section hidden">
+    <div class="card">
+      <div class="card-title">Beamline Layout</div>
+      <div id="lattice-diagram"></div>
+    </div>
+  </section>
+
+  <!-- 4. Optimization -->
+  <section id="sec-optimization" class="section hidden">
+    <div class="card">
+      <div class="card-title">Bayesian Optimisation</div>
+      <div id="optimization-body"></div>
+    </div>
+  </section>
+
+  <!-- 5. Results -->
+  <section id="sec-results" class="section hidden">
+    <div class="card">
+      <div class="card-title">Results</div>
+      <div id="results-body"></div>
+    </div>
+  </section>
+
+  <!-- Error banner -->
+  <div id="error-banner" class="error-banner hidden">
+    <strong>Error:</strong> <span id="error-msg"></span>
+  </div>
+
+</main>
+
+<script src="/app.js"></script>
+</body>
+</html>

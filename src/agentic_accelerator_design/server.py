@@ -9,8 +9,15 @@ from pathlib import Path
 
 import uvicorn
 from fastapi import FastAPI
+from fastapi.staticfiles import StaticFiles
+
+STATIC_DIR = Path(__file__).parent / "static"
 
 app = FastAPI(title="Agentic Accelerator Design")
+
+# API routes will be added here in later commits.
+# Static files are mounted last so they don't shadow API routes.
+app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="static")
 
 
 def run_server(
