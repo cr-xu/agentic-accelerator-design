@@ -37,6 +37,7 @@ class Run:
         self._done = False
         self.stop_event = threading.Event()
         self.confirm_event = threading.Event()
+        self.reject_event = threading.Event()
 
     def push(self, event: str, data: object | None = None) -> None:
         """Safe to call from any thread."""
@@ -144,6 +145,12 @@ async def api_stop(req: RunIdRequest):
 @app.post("/api/confirm")
 async def api_confirm(req: RunIdRequest):
     _get_run(req.run_id).confirm_event.set()
+    return {"ok": True}
+
+
+@app.post("/api/reject")
+async def api_reject(req: RunIdRequest):
+    _get_run(req.run_id).reject_event.set()
     return {"ok": True}
 
 

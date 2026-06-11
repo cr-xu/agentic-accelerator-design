@@ -135,6 +135,25 @@ async function stopRun() {
   });
 }
 
+async function confirmRun() {
+  await _sendGate('/api/confirm');
+}
+
+async function rejectRun() {
+  await _sendGate('/api/reject');
+}
+
+async function _sendGate(path) {
+  if (!state.runId) return;
+  document.getElementById('btn-confirm').disabled = true;
+  document.getElementById('btn-reject').disabled = true;
+  await fetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ run_id: state.runId }),
+  });
+}
+
 function resetUI() {
   if (state.sseSource) {
     state.sseSource.close();
@@ -144,6 +163,8 @@ function resetUI() {
   setRunning(false);
   clearError();
   hideThinking();
+  document.getElementById('btn-confirm').disabled = false;
+  document.getElementById('btn-reject').disabled = false;
   STEPS.forEach(stepReset);
   SECTIONS.forEach(s => s === 'sec-prompt' ? showSection(s) : hideSection(s));
   stepRunning('step-prompt');
@@ -208,5 +229,7 @@ document.getElementById('btn-close-runs').addEventListener('click', toggleRunsPa
 document.getElementById('btn-run').addEventListener('click', startRun);
 document.getElementById('btn-stop').addEventListener('click', stopRun);
 document.getElementById('btn-new').addEventListener('click', resetUI);
+document.getElementById('btn-confirm').addEventListener('click', confirmRun);
+document.getElementById('btn-reject').addEventListener('click', rejectRun);
 
 stepRunning('step-prompt');
