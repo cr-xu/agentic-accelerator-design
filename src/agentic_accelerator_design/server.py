@@ -22,6 +22,8 @@ STATIC_DIR = Path(__file__).parent / "static"
 
 app = FastAPI(title="Agentic Accelerator Design")
 
+_runs_dir: Path = Path("runs")
+
 
 class PipelineState:
     def __init__(self) -> None:
@@ -113,6 +115,37 @@ async def api_confirm():
     return {"ok": True}
 
 
+@app.get("/api/runs")
+async def api_runs():
+    if not _runs_dir.exists():
+        return []
+    summaries = []
+    for run_dir in sorted(_runs_dir.iterdir(), reverse=True):
+        if not run_dir.is_dir():
+            continue
+        result_path = run_dir / "result.json"
+        if not result_path.exists():
+            continue
+        data = json.loads(result_path.read_text())
+        summaries.append({
+            "id": run_dir.name,
+            "name": data.get("name", run_dir.name),
+            "status": data.get("status", "unknown"),
+            "best_loss": data.get("best_loss"),
+            "date": data.get("date"),
+        })
+    return summaries
+
+
+@app.get("/api/run/{run_id}")
+async def api_run(run_id: str):
+    run_dir = _runs_dir / run_id
+    result_path = run_dir / "result.json"
+    if not result_path.exists():
+        raise HTTPException(status_code=404, detail="Run not found.")
+    return json.loads(result_path.read_text())
+
+
 def _run_pipeline(run_id: str, prompt: str, auto_approve: bool) -> None:
     _pipeline.push("started", {"run_id": run_id, "prompt": prompt})
     _pipeline.push("done", {"run_id": run_id})
@@ -128,6 +161,8 @@ def run_server(
     port: int = 8080,
     runs_dir: Path = Path("runs"),
 ) -> None:
+    global _runs_dir
+    _runs_dir = runs_dir
     print(f"Agentic Accelerator Design  →  http://{host}:{port}")
     print(f"Run artifacts:              {runs_dir.resolve()}")
     print("Ctrl-C to stop.\n")
