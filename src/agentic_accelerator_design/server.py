@@ -7,9 +7,9 @@ from __future__ import annotations
 
 import asyncio
 import json
-import queue
 import threading
 import uuid
+from collections.abc import AsyncIterator
 from pathlib import Path
 
 import uvicorn
@@ -21,56 +21,61 @@ from pydantic import BaseModel
 STATIC_DIR = Path(__file__).parent / "static"
 
 app = FastAPI(title="Agentic Accelerator Design")
+app.state.runs = {}  # dict[run_id, Run]
 
 _runs_dir: Path = Path("runs")
 
 
-class PipelineState:
-    def __init__(self) -> None:
-        self._queue: queue.Queue[dict | None] = queue.Queue()
-        self._stop = threading.Event()
-        self._confirm = threading.Event()
-        self.run_id: str | None = None
+class Run:
+    """State for a single pipeline run with SSE fan-out to many subscribers."""
 
-    def push(self, event: str, data: object = None) -> None:
-        self._queue.put({"event": event, "data": data or {}})
+    def __init__(self, run_id: str, loop: asyncio.AbstractEventLoop) -> None:
+        self.run_id = run_id
+        self._loop = loop
+        self._subscribers: list[asyncio.Queue[dict | None]] = []
+        self._history: list[dict] = []
+        self._done = False
+        self.stop_event = threading.Event()
+        self.confirm_event = threading.Event()
 
-    def stop(self) -> None:
-        self._stop.set()
+    def push(self, event: str, data: object | None = None) -> None:
+        """Safe to call from any thread."""
+        payload = {"event": event, "data": data or {}}
+        self._loop.call_soon_threadsafe(self._deliver, payload)
 
-    def confirm(self) -> None:
-        self._confirm.set()
+    def close(self) -> None:
+        """Safe to call from any thread."""
+        self._loop.call_soon_threadsafe(self._close)
 
-    def is_stopped(self) -> bool:
-        return self._stop.is_set()
+    def subscribe(self) -> asyncio.Queue[dict | None]:
+        """Replays buffered history so late subscribers don't miss early events."""
+        q: asyncio.Queue[dict | None] = asyncio.Queue()
+        for event in self._history:
+            q.put_nowait(event)
+        if self._done:
+            q.put_nowait(None)
+        else:
+            self._subscribers.append(q)
+        return q
 
-    def wait_for_confirm(self, timeout: float = 300.0) -> bool:
-        return self._confirm.wait(timeout)
+    def unsubscribe(self, q: asyncio.Queue[dict | None]) -> None:
+        if q in self._subscribers:
+            self._subscribers.remove(q)
 
-    def reset(self) -> None:
-        self._stop.clear()
-        self._confirm.clear()
-        while not self._queue.empty():
-            try:
-                self._queue.get_nowait()
-            except queue.Empty:
-                break
+    def _deliver(self, payload: dict) -> None:
+        if self._done:
+            return
+        self._history.append(payload)
+        for q in self._subscribers:
+            q.put_nowait(payload)
 
-    async def stream(self):
-        loop = asyncio.get_event_loop()
-        while True:
-            try:
-                item = await loop.run_in_executor(
-                    None, lambda: self._queue.get(timeout=15)
-                )
-                if item is None:
-                    return
-                yield f"event: {item['event']}\ndata: {json.dumps(item['data'])}\n\n"
-            except queue.Empty:
-                yield ": keepalive\n\n"
-
-
-_pipeline = PipelineState()
+    def _close(self) -> None:
+        if self._done:
+            return
+        self._done = True
+        for q in self._subscribers:
+            q.put_nowait(None)
+        self._subscribers.clear()
 
 
 class StartRequest(BaseModel):
@@ -78,10 +83,38 @@ class StartRequest(BaseModel):
     auto_approve: bool = False
 
 
+class RunIdRequest(BaseModel):
+    run_id: str
+
+
+def _get_run(run_id: str) -> Run:
+    runs: dict[str, Run] = app.state.runs
+    if run_id not in runs:
+        raise HTTPException(status_code=404, detail=f"Unknown run_id {run_id!r}.")
+    return runs[run_id]
+
+
 @app.get("/api/events")
-async def api_events():
+async def api_events(run_id: str):
+    run = _get_run(run_id)
+    queue = run.subscribe()
+
+    async def stream() -> AsyncIterator[str]:
+        try:
+            while True:
+                try:
+                    item = await asyncio.wait_for(queue.get(), timeout=15.0)
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+                    continue
+                if item is None:
+                    return
+                yield f"event: {item['event']}\ndata: {json.dumps(item['data'])}\n\n"
+        finally:
+            run.unsubscribe(queue)
+
     return StreamingResponse(
-        _pipeline.stream(),
+        stream(),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
@@ -89,14 +122,13 @@ async def api_events():
 
 @app.post("/api/start")
 async def api_start(req: StartRequest):
-    if _pipeline.run_id is not None:
-        raise HTTPException(status_code=409, detail="A run is already in progress.")
+    loop = asyncio.get_running_loop()
     run_id = uuid.uuid4().hex[:12]
-    _pipeline.reset()
-    _pipeline.run_id = run_id
+    run = Run(run_id=run_id, loop=loop)
+    app.state.runs[run_id] = run
     thread = threading.Thread(
         target=_run_pipeline,
-        args=(run_id, req.prompt, req.auto_approve),
+        args=(run, req.prompt, req.auto_approve),
         daemon=True,
     )
     thread.start()
@@ -104,14 +136,14 @@ async def api_start(req: StartRequest):
 
 
 @app.post("/api/stop")
-async def api_stop():
-    _pipeline.stop()
+async def api_stop(req: RunIdRequest):
+    _get_run(req.run_id).stop_event.set()
     return {"ok": True}
 
 
 @app.post("/api/confirm")
-async def api_confirm():
-    _pipeline.confirm()
+async def api_confirm(req: RunIdRequest):
+    _get_run(req.run_id).confirm_event.set()
     return {"ok": True}
 
 
@@ -127,13 +159,15 @@ async def api_runs():
         if not result_path.exists():
             continue
         data = json.loads(result_path.read_text())
-        summaries.append({
-            "id": run_dir.name,
-            "name": data.get("name", run_dir.name),
-            "status": data.get("status", "unknown"),
-            "best_loss": data.get("best_loss"),
-            "date": data.get("date"),
-        })
+        summaries.append(
+            {
+                "id": run_dir.name,
+                "name": data.get("name", run_dir.name),
+                "status": data.get("status", "unknown"),
+                "best_loss": data.get("best_loss"),
+                "date": data.get("date"),
+            }
+        )
     return summaries
 
 
@@ -146,10 +180,10 @@ async def api_run(run_id: str):
     return json.loads(result_path.read_text())
 
 
-def _run_pipeline(run_id: str, prompt: str, auto_approve: bool) -> None:
-    _pipeline.push("started", {"run_id": run_id, "prompt": prompt})
-    _pipeline.push("done", {"run_id": run_id})
-    _pipeline.run_id = None
+def _run_pipeline(run: Run, prompt: str, auto_approve: bool) -> None:
+    run.push("started", {"run_id": run.run_id, "prompt": prompt})
+    run.push("done", {"run_id": run.run_id})
+    run.close()
 
 
 # Static files are mounted last so they don't shadow API routes.

@@ -110,7 +110,6 @@ async function startRun() {
   clearError();
   setRunning(true);
   stepRunning('step-prompt');
-  connectSSE();
 
   try {
     const res = await fetch('/api/start', {
@@ -120,6 +119,7 @@ async function startRun() {
     });
     if (!res.ok) throw new Error(await res.text());
     state.runId = (await res.json()).run_id;
+    connectSSE(state.runId);
   } catch (e) {
     showError(e.message || 'Failed to start run.');
     onPipelineEnd();
@@ -127,7 +127,12 @@ async function startRun() {
 }
 
 async function stopRun() {
-  await fetch('/api/stop', { method: 'POST' });
+  if (!state.runId) return;
+  await fetch('/api/stop', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ run_id: state.runId }),
+  });
 }
 
 function resetUI() {
@@ -154,9 +159,9 @@ function onPipelineEnd() {
   hideThinking();
 }
 
-function connectSSE() {
+function connectSSE(runId) {
   if (state.sseSource) state.sseSource.close();
-  const src = new EventSource('/api/events');
+  const src = new EventSource(`/api/events?run_id=${encodeURIComponent(runId)}`);
   state.sseSource = src;
 
   src.addEventListener('step', e => {
