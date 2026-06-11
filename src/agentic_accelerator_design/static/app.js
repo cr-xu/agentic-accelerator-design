@@ -4,6 +4,16 @@ const state = {
   autoApprove: false,
 };
 
+const STEPS = [
+  'step-prompt', 'step-parser', 'step-confirm',
+  'step-planner', 'step-sim', 'step-optimizer', 'step-reporter',
+];
+
+const SECTIONS = [
+  'sec-prompt', 'sec-requirements', 'sec-lattice',
+  'sec-optimization', 'sec-results',
+];
+
 function showSection(id) {
   document.getElementById(id).classList.add('visible');
   document.getElementById(id).classList.remove('hidden');
@@ -37,8 +47,25 @@ function clearError() {
   document.getElementById('error-banner').classList.add('hidden');
 }
 
+function setRunning(running) {
+  document.getElementById('btn-run').disabled = running;
+  document.getElementById('btn-stop').disabled = !running;
+}
+
 function toggleRunsPanel() {
-  document.getElementById('runs-panel').classList.toggle('hidden');
+  const panel = document.getElementById('runs-panel');
+  const opening = panel.classList.contains('hidden');
+  panel.classList.toggle('hidden');
+  if (opening) fetchRuns();
+}
+
+async function fetchRuns() {
+  try {
+    const res = await fetch('/api/runs');
+    populateRunsTable(await res.json());
+  } catch {
+    console.error('Failed to load past runs.');
+  }
 }
 
 function populateRunsTable(runs) {
@@ -65,15 +92,116 @@ function populateRunsTable(runs) {
   });
 }
 
-function loadRun(runId) {
-  console.log('Load run:', runId);
-  toggleRunsPanel();
+async function loadRun(runId) {
+  try {
+    const res = await fetch(`/api/run/${runId}`);
+    if (!res.ok) throw new Error();
+    const data = await res.json();
+    toggleRunsPanel();
+    console.log('Loaded run:', data);
+  } catch {
+    showError('Could not load run.');
+  }
 }
+
+async function startRun() {
+  const prompt = document.getElementById('prompt-input').value.trim();
+  if (!prompt) return;
+  clearError();
+  setRunning(true);
+  stepRunning('step-prompt');
+  connectSSE();
+
+  try {
+    const res = await fetch('/api/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt, auto_approve: state.autoApprove }),
+    });
+    if (!res.ok) throw new Error(await res.text());
+    state.runId = (await res.json()).run_id;
+  } catch (e) {
+    showError(e.message || 'Failed to start run.');
+    onPipelineEnd();
+  }
+}
+
+async function stopRun() {
+  await fetch('/api/stop', { method: 'POST' });
+}
+
+function resetUI() {
+  if (state.sseSource) {
+    state.sseSource.close();
+    state.sseSource = null;
+  }
+  state.runId = null;
+  setRunning(false);
+  clearError();
+  hideThinking();
+  STEPS.forEach(stepReset);
+  SECTIONS.forEach(s => s === 'sec-prompt' ? showSection(s) : hideSection(s));
+  stepRunning('step-prompt');
+}
+
+function onPipelineEnd() {
+  if (state.sseSource) {
+    state.sseSource.close();
+    state.sseSource = null;
+  }
+  state.runId = null;
+  setRunning(false);
+  hideThinking();
+}
+
+function connectSSE() {
+  if (state.sseSource) state.sseSource.close();
+  const src = new EventSource('/api/events');
+  state.sseSource = src;
+
+  src.addEventListener('step', e => {
+    const { step, status } = JSON.parse(e.data);
+    if (status === 'running') stepRunning(step);
+    else if (status === 'done') stepDone(step);
+    else if (status === 'error') stepError(step);
+  });
+
+  src.addEventListener('thinking', e => {
+    JSON.parse(e.data).active ? showThinking() : hideThinking();
+  });
+
+  src.addEventListener('section', e => {
+    showSection(JSON.parse(e.data).id);
+  });
+
+  src.addEventListener('error_msg', e => {
+    showError(JSON.parse(e.data).message || 'An error occurred.');
+    onPipelineEnd();
+  });
+
+  src.addEventListener('done', () => onPipelineEnd());
+
+  src.onerror = () => {
+    if (state.runId) showError('Connection to server lost.');
+    onPipelineEnd();
+  };
+}
+
+const EXAMPLE_PROMPT =
+  'I need a FODO lattice to transport a 100 MeV proton beam ' +
+  'with final beta functions matched to 3 m in both planes.';
+
+document.getElementById('btn-example').addEventListener('click', () => {
+  document.getElementById('prompt-input').value = EXAMPLE_PROMPT;
+});
 
 document.getElementById('chk-auto-approve').addEventListener('change', e => {
   state.autoApprove = e.target.checked;
 });
 document.getElementById('btn-past-runs').addEventListener('click', toggleRunsPanel);
 document.getElementById('btn-close-runs').addEventListener('click', toggleRunsPanel);
+document.getElementById('btn-run').addEventListener('click', startRun);
+document.getElementById('btn-stop').addEventListener('click', stopRun);
+document.getElementById('btn-new').addEventListener('click', resetUI);
 
 stepRunning('step-prompt');
