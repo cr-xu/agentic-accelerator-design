@@ -1,10 +1,12 @@
 import json
 
 import pytest
+from pydantic import ValidationError
 
 from agentic_accelerator_design.config import LLMRuntimeConfig
 from agentic_accelerator_design.models import ParsedRequirements
 from agentic_accelerator_design.parser import _extract_json, parse_requirements
+from agentic_accelerator_design.server import _format_validation_error
 
 CONFIG = LLMRuntimeConfig(
     model="provider/model",
@@ -73,3 +75,38 @@ def test_extract_json_json_fences():
 
 def test_extract_json_bare_fences():
     assert _extract_json('```\n{"a": 1}\n```') == {"a": 1}
+
+
+def test_format_validation_error_uses_friendly_labels_and_phrases():
+    bad = {
+        "summary": "x",
+        "beam": {
+            "particle": "neutron",
+            "energy_eV": -1,
+            "twiss_x": {"beta_m": 2.0},
+            "twiss_y": {"beta_m": 2.0},
+            "emittance_x_normalized_m_rad": 1e-6,
+            "emittance_y_normalized_m_rad": 1e-6,
+        },
+        "target": {},
+        "lattice": {},
+    }
+    with pytest.raises(ValidationError) as exc_info:
+        ParsedRequirements.model_validate(bad)
+
+    msg = _format_validation_error(exc_info.value)
+
+    assert "Beam · Particle" in msg
+    assert "Beam · Energy" in msg
+    assert "must be" in msg
+    assert "https://" not in msg
+    assert "type=" not in msg
+
+
+def test_format_validation_error_required_fields():
+    with pytest.raises(ValidationError) as exc_info:
+        ParsedRequirements.model_validate({"summary": "x"})
+
+    msg = _format_validation_error(exc_info.value)
+
+    assert "is required" in msg
