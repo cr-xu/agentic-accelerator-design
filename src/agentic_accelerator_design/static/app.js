@@ -2,6 +2,7 @@ const state = {
   runId: null,
   sseSource: null,
   autoApprove: false,
+  lastPrompt: '',
 };
 
 const STEPS = [
@@ -35,8 +36,34 @@ function _stepClass(id, cls) {
   el.className = 'pipe-step' + (cls ? ' ' + cls : '');
 }
 
-function showThinking() { document.getElementById('thinking').classList.remove('hidden'); }
-function hideThinking() { document.getElementById('thinking').classList.add('hidden'); }
+const THINKING_VERBS = [
+  'Thinking', 'Pondering', 'Cogitating', 'Reasoning', 'Reflecting',
+  'Considering', 'Brainstorming', 'Computing', 'Deliberating', 'Musing',
+  'Contemplating', 'Analyzing', 'Evaluating', 'Processing', 'Mulling',
+  'Crunching', 'Tracking beams', 'Tuning quads', 'Solving Twiss',
+];
+
+let _thinkingInterval = null;
+
+function showThinking() {
+  document.getElementById('thinking').classList.remove('hidden');
+  _cycleThinkingWord();
+  if (_thinkingInterval) clearInterval(_thinkingInterval);
+  _thinkingInterval = setInterval(_cycleThinkingWord, 2500);
+}
+
+function hideThinking() {
+  document.getElementById('thinking').classList.add('hidden');
+  if (_thinkingInterval) {
+    clearInterval(_thinkingInterval);
+    _thinkingInterval = null;
+  }
+}
+
+function _cycleThinkingWord() {
+  const verb = THINKING_VERBS[Math.floor(Math.random() * THINKING_VERBS.length)];
+  document.getElementById('thinking-word').textContent = verb;
+}
 
 function showError(msg) {
   document.getElementById('error-msg').textContent = msg;
@@ -50,6 +77,8 @@ function clearError() {
 function setRunning(running) {
   document.getElementById('btn-run').disabled = running;
   document.getElementById('btn-stop').disabled = !running;
+  document.getElementById('btn-example').classList.toggle('hidden', running);
+  document.getElementById('btn-edit').classList.toggle('hidden', !running);
 }
 
 function toggleRunsPanel() {
@@ -107,6 +136,7 @@ async function loadRun(runId) {
 async function startRun() {
   const prompt = document.getElementById('prompt-input').value.trim();
   if (!prompt) return;
+  state.lastPrompt = prompt;
   clearError();
   setRunning(true);
   stepRunning('step-prompt');
@@ -136,18 +166,31 @@ async function stopRun() {
 }
 
 async function confirmRun() {
-  await _sendGate('/api/confirm');
-}
-
-async function rejectRun() {
-  await _sendGate('/api/reject');
-}
-
-async function _sendGate(path) {
   if (!state.runId) return;
   document.getElementById('btn-confirm').disabled = true;
   document.getElementById('btn-reject').disabled = true;
-  await fetch(path, {
+  try {
+    const res = await fetch('/api/confirm', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ run_id: state.runId, requirements: collectEdits() }),
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body.detail || `Confirm failed (HTTP ${res.status})`);
+    }
+  } catch (e) {
+    document.getElementById('btn-confirm').disabled = false;
+    document.getElementById('btn-reject').disabled = false;
+    showError(e.message || 'Failed to confirm.');
+  }
+}
+
+async function rejectRun() {
+  if (!state.runId) return;
+  document.getElementById('btn-confirm').disabled = true;
+  document.getElementById('btn-reject').disabled = true;
+  await fetch('/api/reject', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ run_id: state.runId }),
@@ -200,6 +243,17 @@ function connectSSE(runId) {
     showSection(JSON.parse(e.data).id);
   });
 
+  src.addEventListener('requirements', e => {
+    renderRequirements(JSON.parse(e.data));
+    document.getElementById('btn-edit').classList.add('hidden');
+  });
+
+  src.addEventListener('restart', e => {
+    const data = JSON.parse(e.data);
+    resetUI();
+    document.getElementById('prompt-input').value = data.prompt || state.lastPrompt;
+  });
+
   src.addEventListener('error_msg', e => {
     showError(JSON.parse(e.data).message || 'An error occurred.');
     onPipelineEnd();
@@ -213,12 +267,160 @@ function connectSSE(runId) {
   };
 }
 
-const EXAMPLE_PROMPT =
-  'I need a FODO lattice to transport a 100 MeV proton beam ' +
-  'with final beta functions matched to 3 m in both planes.';
+function renderRequirements(reqs) {
+  const body = document.getElementById('requirements-body');
+  const beam = reqs.beam || {};
+  const tx = beam.twiss_x || {};
+  const ty = beam.twiss_y || {};
+  const target = reqs.target || {};
+  const lattice = reqs.lattice || {};
+
+  // Optional flag fades unfilled fields; user can still click in to edit.
+  const num = (path, value, opt = false) => {
+    const isEmpty = value == null;
+    const cls = (opt && isEmpty) ? 'opt' : '';
+    return `<input data-path="${path}" data-type="number" type="number" step="any" value="${isEmpty ? '' : value}" class="${cls}">`;
+  };
+  const txt = (path, value, opt = false) => {
+    const isEmpty = value == null || value === '';
+    const cls = (opt && isEmpty) ? 'opt' : '';
+    return `<input data-path="${path}" data-type="text" type="text" value="${esc(value ?? '')}" class="${cls}">`;
+  };
+  const sel = (path, value, options) => {
+    const opts = options.map(o => `<option value="${o}"${o === value ? ' selected' : ''}>${o}</option>`).join('');
+    return `<select data-path="${path}" data-type="text">${opts}</select>`;
+  };
+  const chk = (path, value, label) =>
+    `<label class="bool"><input data-path="${path}" data-type="bool" type="checkbox"${value ? ' checked' : ''}> ${label}</label>`;
+
+  body.innerHTML = `
+    <input data-path="summary" data-type="text" class="req-summary-input" value="${esc(reqs.summary ?? '')}">
+    <div class="req-grid">
+      <section>
+        <h4>Beam</h4>
+        <dl>
+          <dt>Particle</dt><dd>${sel('beam.particle', beam.particle || 'proton', ['proton', 'electron', 'positron'])}</dd>
+          <dt>Energy (eV)</dt><dd>${num('beam.energy_eV', beam.energy_eV)}</dd>
+          <dt>σ_E / E</dt><dd>${num('beam.energy_spread', beam.energy_spread, true)}</dd>
+          <dt>Bunch charge (C)</dt><dd>${num('beam.bunch_charge_C', beam.bunch_charge_C, true)}</dd>
+          <dt>σ_z (m)</dt><dd>${num('beam.bunch_length_m', beam.bunch_length_m, true)}</dd>
+          <dt>ε_x norm</dt><dd>${num('beam.emittance_x_normalized_m_rad', beam.emittance_x_normalized_m_rad)}</dd>
+          <dt>ε_y norm</dt><dd>${num('beam.emittance_y_normalized_m_rad', beam.emittance_y_normalized_m_rad)}</dd>
+        </dl>
+      </section>
+      <section>
+        <h4>Twiss (incoming)</h4>
+        <dl>
+          <dt>β_x (m)</dt><dd>${num('beam.twiss_x.beta_m', tx.beta_m)}</dd>
+          <dt>α_x</dt><dd>${num('beam.twiss_x.alpha', tx.alpha)}</dd>
+          <dt>β_y (m)</dt><dd>${num('beam.twiss_y.beta_m', ty.beta_m)}</dd>
+          <dt>α_y</dt><dd>${num('beam.twiss_y.alpha', ty.alpha)}</dd>
+          <dt>η_x (m)</dt><dd>${num('beam.twiss_x.dispersion_m', tx.dispersion_m, true)}</dd>
+          <dt>η_y (m)</dt><dd>${num('beam.twiss_y.dispersion_m', ty.dispersion_m, true)}</dd>
+        </dl>
+      </section>
+      <section>
+        <h4>Target</h4>
+        <dl>
+          <dt>β_x (m)</dt><dd>${num('target.beta_x_m', target.beta_x_m, true)}</dd>
+          <dt>α_x</dt><dd>${num('target.alpha_x', target.alpha_x, true)}</dd>
+          <dt>β_y (m)</dt><dd>${num('target.beta_y_m', target.beta_y_m, true)}</dd>
+          <dt>α_y</dt><dd>${num('target.alpha_y', target.alpha_y, true)}</dd>
+          <dt>η_x (m)</dt><dd>${num('target.dispersion_x_m', target.dispersion_x_m, true)}</dd>
+          <dt>η_y (m)</dt><dd>${num('target.dispersion_y_m', target.dispersion_y_m, true)}</dd>
+        </dl>
+      </section>
+      <section>
+        <h4>Lattice</h4>
+        <dl>
+          <dt>Type</dt><dd>${txt('lattice.type', lattice.type || 'fodo')}</dd>
+          <dt>Length (m)</dt><dd>${num('lattice.total_length_m', lattice.total_length_m, true)}</dd>
+          <dt>Bend (rad)</dt><dd>${num('lattice.total_bend_angle_rad', lattice.total_bend_angle_rad, true)}</dd>
+          <dt>Max |k1|</dt><dd>${num('lattice.max_quad_strength_1_per_m2', lattice.max_quad_strength_1_per_m2, true)}</dd>
+        </dl>
+        <div style="margin-top: 10px; display: flex; flex-direction: column; gap: 4px;">
+          ${chk('lattice.needs_chromaticity_correction', !!lattice.needs_chromaticity_correction, 'Chromaticity correction')}
+          ${chk('lattice.needs_dispersion_suppression', !!lattice.needs_dispersion_suppression, 'Dispersion suppression')}
+          ${chk('lattice.needs_bunch_compression', !!lattice.needs_bunch_compression, 'Bunch compression')}
+          ${chk('lattice.periodic', !!lattice.periodic, 'Periodic cell')}
+        </div>
+      </section>
+    </div>
+    <div class="req-notes">
+      <strong>Notes:</strong>
+      <textarea data-path="notes" data-type="text">${esc(reqs.notes ?? '')}</textarea>
+    </div>
+  `;
+}
+
+function collectEdits() {
+  const result = {};
+  document.querySelectorAll('#requirements-body [data-path]').forEach(el => {
+    const path = el.dataset.path;
+    const type = el.dataset.type;
+    if (type === 'bool') {
+      setByPath(result, path, el.checked);
+      return;
+    }
+    const raw = el.value.trim();
+    if (raw === '') return;  // omit empty fields so Pydantic uses schema defaults
+    if (type === 'number') {
+      const num = parseFloat(raw);
+      if (Number.isNaN(num)) return;
+      setByPath(result, path, num);
+    } else {
+      setByPath(result, path, raw);
+    }
+  });
+  return result;
+}
+
+function setByPath(obj, path, value) {
+  const parts = path.split('.');
+  let cur = obj;
+  for (let i = 0; i < parts.length - 1; i++) {
+    if (cur[parts[i]] == null) cur[parts[i]] = {};
+    cur = cur[parts[i]];
+  }
+  cur[parts[parts.length - 1]] = value;
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c =>
+    ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+}
+
+function fmtEnergy(eV) {
+  if (eV == null) return null;
+  if (eV >= 1e9) return (eV / 1e9).toFixed(2) + ' GeV';
+  if (eV >= 1e6) return (eV / 1e6).toFixed(2) + ' MeV';
+  if (eV >= 1e3) return (eV / 1e3).toFixed(2) + ' keV';
+  return eV + ' eV';
+}
+
+function fmtEmittance(e) {
+  if (e == null) return null;
+  if (e < 1e-6) return (e * 1e9).toFixed(2) + ' nm·rad';
+  if (e < 1e-3) return (e * 1e6).toFixed(2) + ' μm·rad';
+  return e + ' m·rad';
+}
+
+const EXAMPLE_PROMPTS = [
+  'I need a FODO lattice to transport a 100 MeV proton beam with final beta functions matched to 3 m in both planes.',
+  'Design a periodic FODO cell for a 1 GeV electron beam with chromaticity correction. Match β_x = 5 m and β_y = 2 m.',
+  'Build an achromatic transport for a 250 MeV electron beam with 1 μm-rad normalized emittance. Total bend 30°, suppress dispersion at the exit.',
+  'Bunch compression chicane for a 100 MeV electron beam, compressing σ_z from 1 mm to 100 μm. Match β = 4 m in both planes at exit.',
+  'Triplet matching section for a 50 MeV proton beam: β_x = 8 m, α_x = -0.5, β_y = 4 m, α_y = 0.2 in. Match to β = 1 m, α = 0 in both planes.',
+  'Periodic cell for a 3 GeV positron storage ring — FODO with sextupoles, normalized emittance 50 nm·rad in both planes.',
+  'Quick FODO test: 200 MeV proton, β = 2 m in, target β = 3 m out, max |k1| = 5 m⁻².',
+  'Quadrupole triplet for a 10 GeV proton beam, focus to β_x = β_y = 0.5 m for a fixed-target experiment.',
+];
 
 document.getElementById('btn-example').addEventListener('click', () => {
-  document.getElementById('prompt-input').value = EXAMPLE_PROMPT;
+  const current = document.getElementById('prompt-input').value;
+  const choices = EXAMPLE_PROMPTS.filter(p => p !== current);
+  const prompt = choices[Math.floor(Math.random() * choices.length)];
+  document.getElementById('prompt-input').value = prompt;
 });
 
 document.getElementById('chk-auto-approve').addEventListener('change', e => {
@@ -228,6 +430,7 @@ document.getElementById('btn-past-runs').addEventListener('click', toggleRunsPan
 document.getElementById('btn-close-runs').addEventListener('click', toggleRunsPanel);
 document.getElementById('btn-run').addEventListener('click', startRun);
 document.getElementById('btn-stop').addEventListener('click', stopRun);
+document.getElementById('btn-edit').addEventListener('click', stopRun);
 document.getElementById('btn-new').addEventListener('click', resetUI);
 document.getElementById('btn-confirm').addEventListener('click', confirmRun);
 document.getElementById('btn-reject').addEventListener('click', rejectRun);
