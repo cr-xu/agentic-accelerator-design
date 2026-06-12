@@ -1,0 +1,84 @@
+"""LiteLLM-backed natural-language requirement parser."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable
+from typing import Any
+
+from .config import LLMRuntimeConfig
+from .models import ParsedRequirements
+from .simulation import MissingDependencyError
+
+CompletionClient = Callable[..., Any]
+
+_SYSTEM_PROMPT = (
+    "You parse natural-language particle accelerator design requests into "
+    "structured JSON conforming to the provided JSON Schema. Use reasonable "
+    "defaults for unspecified values. Return ONLY a JSON object — no markdown "
+    "fences, no commentary."
+)
+
+
+def parse_requirements(
+    prompt: str,
+    config: LLMRuntimeConfig,
+    completion_client: CompletionClient | None = None,
+) -> ParsedRequirements:
+    """Parse a natural-language prompt into ParsedRequirements via LiteLLM."""
+    client = completion_client or _load_litellm_completion()
+    response = client(
+        model=config.litellm_model,
+        api_key=config.api_key,
+        api_base=str(config.api_base),
+        messages=[
+            {"role": "system", "content": _SYSTEM_PROMPT},
+            {"role": "user", "content": _build_user_prompt(prompt)},
+        ],
+    )
+    text = _response_text(response)
+    data = _extract_json(text)
+    return ParsedRequirements.model_validate(data)
+
+
+def _build_user_prompt(prompt: str) -> str:
+    schema = ParsedRequirements.model_json_schema()
+    return (
+        "Schema:\n"
+        f"{json.dumps(schema, indent=2)}\n\n"
+        "Design request:\n"
+        f"{prompt}"
+    )
+
+
+def _extract_json(text: str) -> dict:
+    """Strip optional ```json fences and parse the rest as JSON."""
+    text = text.strip()
+    if text.startswith("```"):
+        text = text.split("```", 2)[1]
+        if text.startswith("json"):
+            text = text[4:]
+        text = text.strip()
+    if text.endswith("```"):
+        text = text.rsplit("```", 1)[0].strip()
+    return json.loads(text)
+
+
+def _response_text(response: Any) -> str:
+    if isinstance(response, dict):
+        return response["choices"][0]["message"]["content"]
+    choice = response.choices[0]
+    message = choice.message
+    if isinstance(message, dict):
+        return message["content"]
+    return message.content
+
+
+def _load_litellm_completion() -> CompletionClient:
+    try:
+        from litellm import completion
+    except ImportError as exc:  # pragma: no cover - depends on uv sync.
+        raise MissingDependencyError(
+            "Requirement parsing requires `litellm`; run `uv sync`."
+        ) from exc
+    return completion

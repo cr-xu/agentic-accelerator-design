@@ -38,6 +38,64 @@ class AgentSetConfig(BaseModel):
     reporter: AgentConfig = Field(default_factory=lambda: AgentConfig(type="litellm"))
 
 
+class TwissPlane(BaseModel):
+    """Twiss parameters for one plane (x or y)."""
+
+    beta_m: PositiveFloat
+    alpha: float = 0.0
+    dispersion_m: float = 0.0
+    dispersion_prime: float = 0.0
+
+
+class BeamInput(BaseModel):
+    """Incoming beam definition captured from parsed design requirements."""
+
+    particle: Literal["proton", "electron", "positron"] = "proton"
+    energy_eV: PositiveFloat  # total energy
+    energy_spread: float = 0.0  # sigma_E / E, relative
+    bunch_charge_C: float | None = None
+    bunch_length_m: float | None = None
+    twiss_x: TwissPlane
+    twiss_y: TwissPlane
+    emittance_x_normalized_m_rad: PositiveFloat
+    emittance_y_normalized_m_rad: PositiveFloat
+
+
+class TargetTwiss(BaseModel):
+    """Desired beam state at the lattice exit. Any subset may be specified."""
+
+    beta_x_m: PositiveFloat | None = None
+    alpha_x: float | None = None
+    beta_y_m: PositiveFloat | None = None
+    alpha_y: float | None = None
+    dispersion_x_m: float | None = None
+    dispersion_y_m: float | None = None
+
+
+class LatticeHint(BaseModel):
+    """Hints and constraints for the lattice topology to design."""
+
+    type: str = "fodo"  # free string — fodo, triplet, achromat, etc.
+    total_length_m: PositiveFloat | None = None
+    total_bend_angle_rad: float | None = None
+    max_quad_strength_1_per_m2: PositiveFloat | None = None
+    needs_chromaticity_correction: bool = False
+    needs_dispersion_suppression: bool = False
+    needs_bunch_compression: bool = False
+    periodic: bool = False
+
+
+class ParsedRequirements(BaseModel):
+    """Natural-language design intent parsed into structured fields."""
+
+    summary: str
+    beam: BeamInput
+    target: TargetTwiss
+    lattice: LatticeHint
+    objective: str = "match_target_twiss"
+    notes: str | None = None
+
+
 class FodoTemplate(BaseModel):
     """Fixed FODO lattice geometry for the first demo."""
 
