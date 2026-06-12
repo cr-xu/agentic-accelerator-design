@@ -50,6 +50,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "serve":
         load_env_file(Path(".env"))
         from .server import run_server
+
         run_server(host=args.host, port=args.port, runs_dir=args.runs_dir)
         return 0
 
