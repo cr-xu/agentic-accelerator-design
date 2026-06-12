@@ -1,6 +1,6 @@
 """Validated data models for the v1 demo workflow."""
 
-from typing import Any, Literal
+from typing import Annotated, Any, Literal, Union
 
 from pydantic import (
     BaseModel,
@@ -94,6 +94,97 @@ class ParsedRequirements(BaseModel):
     lattice: LatticeHint
     objective: str = "match_target_twiss"
     notes: str | None = None
+
+
+class _ElementBase(BaseModel):
+    name: str
+    length_m: float = Field(default=0.0, ge=0.0)
+
+
+class Drift(_ElementBase):
+    kind: Literal["drift"] = "drift"
+
+
+class Quadrupole(_ElementBase):
+    kind: Literal["quadrupole"] = "quadrupole"
+    k1_1_per_m2: float
+
+
+class Sextupole(_ElementBase):
+    kind: Literal["sextupole"] = "sextupole"
+    k2_1_per_m3: float
+
+
+class Octupole(_ElementBase):
+    kind: Literal["octupole"] = "octupole"
+    k3_1_per_m4: float
+
+
+class Dipole(_ElementBase):
+    kind: Literal["dipole"] = "dipole"
+    bend_angle_rad: float
+    edge_angle_in_rad: float = 0.0
+    edge_angle_out_rad: float = 0.0
+    gap_m: float = 0.0
+    fringe_field_integral: float = 0.0
+
+
+class Solenoid(_ElementBase):
+    kind: Literal["solenoid"] = "solenoid"
+    k_1_per_m: float
+
+
+class Cavity(_ElementBase):
+    kind: Literal["cavity"] = "cavity"
+    voltage_V: float
+    frequency_Hz: PositiveFloat
+    phase_rad: float = 0.0
+
+
+class HorizontalCorrector(_ElementBase):
+    kind: Literal["hcor"] = "hcor"
+    angle_rad: float = 0.0
+
+
+class VerticalCorrector(_ElementBase):
+    kind: Literal["vcor"] = "vcor"
+    angle_rad: float = 0.0
+
+
+class Monitor(_ElementBase):
+    kind: Literal["monitor"] = "monitor"
+
+
+class Marker(_ElementBase):
+    kind: Literal["marker"] = "marker"
+
+
+Element = Annotated[
+    Union[
+        Drift,
+        Quadrupole,
+        Sextupole,
+        Octupole,
+        Dipole,
+        Solenoid,
+        Cavity,
+        HorizontalCorrector,
+        VerticalCorrector,
+        Monitor,
+        Marker,
+    ],
+    Field(discriminator="kind"),
+]
+
+
+class LatticeDesign(BaseModel):
+    name: str
+    description: str = ""
+    elements: list[Element]
+
+    @property
+    def total_length_m(self) -> float:
+        return sum(e.length_m for e in self.elements)
 
 
 class FodoTemplate(BaseModel):
