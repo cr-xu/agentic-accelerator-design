@@ -248,6 +248,10 @@ function connectSSE(runId) {
     document.getElementById('btn-edit').classList.add('hidden');
   });
 
+  src.addEventListener('lattice', e => {
+    renderLattice(JSON.parse(e.data));
+  });
+
   src.addEventListener('restart', e => {
     const data = JSON.parse(e.data);
     resetUI();
@@ -350,6 +354,86 @@ function renderRequirements(reqs) {
       <strong>Notes:</strong>
       <textarea data-path="notes" data-type="text">${esc(reqs.notes ?? '')}</textarea>
     </div>
+  `;
+}
+
+const ELEMENT_CLASS = {
+  drift: 'lat-drift',
+  quadrupole: 'lat-quad',
+  sextupole: 'lat-sext',
+  octupole: 'lat-oct',
+  dipole: 'lat-dipole',
+  solenoid: 'lat-solenoid',
+  cavity: 'lat-cavity',
+  hcor: 'lat-corrector',
+  vcor: 'lat-corrector',
+  monitor: 'lat-monitor',
+  marker: 'lat-marker',
+};
+
+const ELEMENT_LABEL = {
+  drift: 'Drift', quadrupole: 'Quad', sextupole: 'Sext', octupole: 'Oct',
+  dipole: 'Dipole', solenoid: 'Solenoid', cavity: 'Cavity',
+  hcor: 'H-cor', vcor: 'V-cor', monitor: 'BPM', marker: 'Marker',
+};
+
+function elementKeyParam(el) {
+  switch (el.kind) {
+    case 'quadrupole': return `k1 = ${el.k1_1_per_m2} m⁻²`;
+    case 'sextupole':  return `k2 = ${el.k2_1_per_m3} m⁻³`;
+    case 'octupole':   return `k3 = ${el.k3_1_per_m4} m⁻⁴`;
+    case 'dipole':     return `θ = ${(el.bend_angle_rad * 1000).toFixed(2)} mrad`;
+    case 'solenoid':   return `k = ${el.k_1_per_m} m⁻¹`;
+    case 'cavity':     return `${(el.voltage_V / 1e6).toFixed(2)} MV @ ${(el.frequency_Hz / 1e6).toFixed(1)} MHz`;
+    case 'hcor':
+    case 'vcor':       return `${(el.angle_rad * 1e6).toFixed(1)} μrad`;
+    default:           return '—';
+  }
+}
+
+function elementBlockClass(el) {
+  if (el.kind === 'quadrupole') {
+    return el.k1_1_per_m2 >= 0 ? 'lat-quad-f' : 'lat-quad-d';
+  }
+  return ELEMENT_CLASS[el.kind] || 'lat-drift';
+}
+
+function renderLattice(design) {
+  const body = document.getElementById('lattice-diagram');
+  const total = design.elements.reduce((s, e) => s + (e.length_m || 0), 0);
+
+  const strip = design.elements.map(el => {
+    const len = el.length_m || 0;
+    const minPx = len === 0 ? 6 : 24;
+    return `<div class="lat-elem ${elementBlockClass(el)}"
+                 style="flex: ${len.toFixed(4)} 0 ${minPx}px; min-width: ${minPx}px;"
+                 title="${esc(el.name)} · ${ELEMENT_LABEL[el.kind] || el.kind} · ${len} m · ${elementKeyParam(el)}">
+              <span class="lat-elem-name">${esc(el.name)}</span>
+            </div>`;
+  }).join('');
+
+  const rows = design.elements.map(el => `
+    <tr>
+      <td><code>${esc(el.name)}</code></td>
+      <td><span class="lat-tag ${elementBlockClass(el)}">${ELEMENT_LABEL[el.kind] || el.kind}</span></td>
+      <td>${(el.length_m || 0).toFixed(3)}</td>
+      <td>${elementKeyParam(el)}</td>
+    </tr>
+  `).join('');
+
+  body.innerHTML = `
+    <div class="lat-header">
+      <div class="lat-name">${esc(design.name || 'Lattice')}</div>
+      <div class="lat-meta">
+        ${design.elements.length} elements · total ${total.toFixed(3)} m
+      </div>
+    </div>
+    ${design.description ? `<p class="lat-desc">${esc(design.description)}</p>` : ''}
+    <div class="lat-strip">${strip}</div>
+    <table class="lat-table">
+      <thead><tr><th>Name</th><th>Kind</th><th>Length (m)</th><th>Key parameter</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table>
   `;
 }
 
