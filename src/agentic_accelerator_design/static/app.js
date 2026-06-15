@@ -172,8 +172,10 @@ async function stopRun() {
 
 function applyMode() {
   const editing = state.mode === 'edit';
+  const done = state.mode === 'done';
   document.getElementById('btn-confirm').classList.toggle('hidden', !editing);
   document.getElementById('btn-edit-parsed').classList.toggle('hidden', editing);
+  document.getElementById('btn-scrap').classList.toggle('hidden', done);
   document
     .querySelectorAll('#requirements-body input, #requirements-body select, #requirements-body textarea')
     .forEach(el => { el.disabled = !editing; });
@@ -195,6 +197,7 @@ async function editParsed() {
   }
   setRunning(false);
   hideThinking();
+  hideSection('sec-lattice');
   stepReset('step-confirm');
   stepReset('step-planner');
   state.mode = 'edit';
@@ -230,18 +233,9 @@ async function confirmRun() {
 }
 
 async function scrapRun() {
-  if (state.sseSource) {
-    state.sseSource.close();
-    state.sseSource = null;
-  }
-  const runId = state.runId;
-  state.runId = null;
-  if (runId) {
-    await fetch('/api/stop', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ run_id: runId }),
-    });
+  if (state.runId) {
+    await stopRun();
+    return;
   }
   resetUI();
   document.getElementById('prompt-input').value = state.lastPrompt;
@@ -321,7 +315,13 @@ function connectSSE(runId) {
     onPipelineEnd();
   });
 
-  src.addEventListener('done', () => onPipelineEnd());
+  src.addEventListener('done', () => {
+    if (state.mode === 'run') {
+      state.mode = 'done';
+      applyMode();
+    }
+    onPipelineEnd();
+  });
 
   src.onerror = () => {
     if (state.runId) showError('Connection to server lost.');
