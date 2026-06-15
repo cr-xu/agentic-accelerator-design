@@ -8,7 +8,6 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
-import time
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -95,8 +94,6 @@ class Run:
         self._history: list[dict] = []
         self._done = False
         self.stop_event = threading.Event()
-        self.confirm_event = threading.Event()
-        self.reject_event = threading.Event()
         self.parsed_requirements: ParsedRequirements | None = None
         self.confirmed_requirements: ParsedRequirements | None = None
         self.lattice_design: LatticeDesign | None = None
@@ -143,16 +140,11 @@ class Run:
 
 class StartRequest(BaseModel):
     prompt: str
-    auto_approve: bool = False
+    requirements: dict | None = None
 
 
 class RunIdRequest(BaseModel):
     run_id: str
-
-
-class ConfirmRequest(BaseModel):
-    run_id: str
-    requirements: dict | None = None  # edited form values; validated on receipt
 
 
 def _get_run(run_id: str) -> Run:
@@ -193,10 +185,20 @@ async def api_start(req: StartRequest):
     loop = asyncio.get_running_loop()
     run_id = uuid.uuid4().hex[:12]
     run = Run(run_id=run_id, loop=loop, prompt=req.prompt)
+
+    prefilled: ParsedRequirements | None = None
+    if req.requirements is not None:
+        try:
+            prefilled = ParsedRequirements.model_validate(req.requirements)
+        except ValidationError as exc:
+            raise HTTPException(
+                status_code=400, detail=_format_validation_error(exc)
+            ) from exc
+
     app.state.runs[run_id] = run
     thread = threading.Thread(
         target=_run_pipeline,
-        args=(run, req.auto_approve),
+        args=(run, prefilled),
         daemon=True,
     )
     thread.start()
@@ -207,32 +209,8 @@ async def api_start(req: StartRequest):
 async def api_stop(req: RunIdRequest):
     run = _get_run(req.run_id)
     run.stop_event.set()
-    # Push restart + close directly so the UI responds even if the worker
-    # is blocked in a sync LLM call.
     run.push("restart", {"prompt": run.prompt})
     run.close()
-    return {"ok": True}
-
-
-@app.post("/api/confirm")
-async def api_confirm(req: ConfirmRequest):
-    run = _get_run(req.run_id)
-    if req.requirements is not None:
-        try:
-            run.confirmed_requirements = ParsedRequirements.model_validate(
-                req.requirements
-            )
-        except ValidationError as exc:
-            raise HTTPException(
-                status_code=400, detail=_format_validation_error(exc)
-            ) from exc
-    run.confirm_event.set()
-    return {"ok": True}
-
-
-@app.post("/api/reject")
-async def api_reject(req: RunIdRequest):
-    _get_run(req.run_id).reject_event.set()
     return {"ok": True}
 
 
@@ -269,13 +247,19 @@ async def api_run(run_id: str):
     return json.loads(result_path.read_text())
 
 
-def _run_pipeline(run: Run, auto_approve: bool) -> None:
+def _run_pipeline(run: Run, prefilled: ParsedRequirements | None) -> None:
     try:
         run.push("started", {"run_id": run.run_id, "prompt": run.prompt})
-        _parse_step(run)
-        if not _confirm_step(run, auto_approve):
-            return
-        _design_step(run)
+        if prefilled is None:
+            _parse_step(run)
+        else:
+            run.parsed_requirements = prefilled
+            run.confirmed_requirements = prefilled
+            run.push("step", {"step": "step-parser", "status": "done"})
+            run.push("step", {"step": "step-confirm", "status": "done"})
+            run.push("section", {"id": "sec-requirements"})
+            run.push("requirements", prefilled.model_dump(mode="json"))
+            _design_step(run)
         run.push("done", {"run_id": run.run_id})
     except Exception as exc:
         run.push("error_msg", {"message": str(exc)})
@@ -295,33 +279,6 @@ def _parse_step(run: Run) -> None:
     run.push("step", {"step": "step-parser", "status": "done"})
     run.push("section", {"id": "sec-requirements"})
     run.push("requirements", requirements.model_dump(mode="json"))
-
-
-def _confirm_step(run: Run, auto_approve: bool, timeout: float = 600.0) -> bool:
-    run.push("step", {"step": "step-confirm", "status": "running"})
-    if auto_approve:
-        run.confirmed_requirements = run.parsed_requirements
-        run.push("step", {"step": "step-confirm", "status": "done"})
-        return True
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if run.confirm_event.is_set():
-            if run.confirmed_requirements is None:
-                run.confirmed_requirements = run.parsed_requirements
-            run.push("step", {"step": "step-confirm", "status": "done"})
-            return True
-        if run.reject_event.is_set():
-            run.push("step", {"step": "step-confirm", "status": "error"})
-            run.push("restart", {"prompt": run.prompt})
-            return False
-        if run.stop_event.is_set():
-            run.push("step", {"step": "step-confirm", "status": "error"})
-            run.push("error_msg", {"message": "Run stopped."})
-            return False
-        time.sleep(0.1)
-    run.push("step", {"step": "step-confirm", "status": "error"})
-    run.push("error_msg", {"message": "Confirmation timed out."})
-    return False
 
 
 def _design_step(run: Run) -> None:
