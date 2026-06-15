@@ -130,9 +130,6 @@ textarea#prompt-input:focus { outline: none; border-color: var(--blue); box-shad
 .prompt-example:hover { color: var(--blue); }
 .thinking-indicator { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--text-muted); }
 
-/* ── Auto-approve checkbox ──────────────────────────────────────────────── */
-.auto-approve-label { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--text-muted); margin-left: auto; }
-
 /* ── Sections ───────────────────────────────────────────────────────────── */
 .section { display: none; }
 .section.visible { display: block; }

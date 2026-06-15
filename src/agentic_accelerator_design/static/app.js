@@ -1,8 +1,8 @@
 const state = {
   runId: null,
   sseSource: null,
-  autoApprove: false,
   lastPrompt: '',
+  mode: 'edit',
 };
 
 const STEPS = [
@@ -46,14 +46,14 @@ const THINKING_VERBS = [
 let _thinkingInterval = null;
 
 function showThinking() {
-  document.getElementById('thinking').classList.remove('hidden');
+  document.querySelectorAll('.thinking-indicator').forEach(el => el.classList.remove('hidden'));
   _cycleThinkingWord();
   if (_thinkingInterval) clearInterval(_thinkingInterval);
   _thinkingInterval = setInterval(_cycleThinkingWord, 2500);
 }
 
 function hideThinking() {
-  document.getElementById('thinking').classList.add('hidden');
+  document.querySelectorAll('.thinking-indicator').forEach(el => el.classList.add('hidden'));
   if (_thinkingInterval) {
     clearInterval(_thinkingInterval);
     _thinkingInterval = null;
@@ -62,7 +62,7 @@ function hideThinking() {
 
 function _cycleThinkingWord() {
   const verb = THINKING_VERBS[Math.floor(Math.random() * THINKING_VERBS.length)];
-  document.getElementById('thinking-word').textContent = verb;
+  document.querySelectorAll('.thinking-word').forEach(el => el.textContent = verb);
 }
 
 function showError(msg) {
@@ -145,7 +145,7 @@ async function startRun() {
     const res = await fetch('/api/start', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ prompt, auto_approve: state.autoApprove }),
+      body: JSON.stringify({ prompt }),
     });
     if (!res.ok) throw new Error(await res.text());
     state.runId = (await res.json()).run_id;
@@ -165,36 +165,81 @@ async function stopRun() {
   });
 }
 
-async function confirmRun() {
-  if (!state.runId) return;
-  document.getElementById('btn-confirm').disabled = true;
-  document.getElementById('btn-reject').disabled = true;
-  try {
-    const res = await fetch('/api/confirm', {
+function applyMode() {
+  const editing = state.mode === 'edit';
+  document.getElementById('btn-confirm').classList.toggle('hidden', !editing);
+  document.getElementById('btn-edit-parsed').classList.toggle('hidden', editing);
+  document
+    .querySelectorAll('#requirements-body input, #requirements-body select, #requirements-body textarea')
+    .forEach(el => { el.disabled = !editing; });
+}
+
+async function editParsed() {
+  if (state.sseSource) {
+    state.sseSource.close();
+    state.sseSource = null;
+  }
+  const runId = state.runId;
+  state.runId = null;
+  if (runId) {
+    await fetch('/api/stop', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ run_id: state.runId, requirements: collectEdits() }),
+      body: JSON.stringify({ run_id: runId }),
+    });
+  }
+  setRunning(false);
+  hideThinking();
+  stepReset('step-confirm');
+  stepReset('step-planner');
+  state.mode = 'edit';
+  applyMode();
+}
+
+async function confirmRun() {
+  clearError();
+  state.mode = 'run';
+  applyMode();
+  setRunning(true);
+  stepDone('step-parser');
+  stepRunning('step-confirm');
+
+  try {
+    const res = await fetch('/api/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt: state.lastPrompt, requirements: collectEdits() }),
     });
     if (!res.ok) {
       const body = await res.json().catch(() => ({}));
       throw new Error(body.detail || `Confirm failed (HTTP ${res.status})`);
     }
+    state.runId = (await res.json()).run_id;
+    connectSSE(state.runId);
   } catch (e) {
-    document.getElementById('btn-confirm').disabled = false;
-    document.getElementById('btn-reject').disabled = false;
     showError(e.message || 'Failed to confirm.');
+    setRunning(false);
+    state.mode = 'edit';
+    applyMode();
   }
 }
 
-async function rejectRun() {
-  if (!state.runId) return;
-  document.getElementById('btn-confirm').disabled = true;
-  document.getElementById('btn-reject').disabled = true;
-  await fetch('/api/reject', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ run_id: state.runId }),
-  });
+async function scrapRun() {
+  if (state.sseSource) {
+    state.sseSource.close();
+    state.sseSource = null;
+  }
+  const runId = state.runId;
+  state.runId = null;
+  if (runId) {
+    await fetch('/api/stop', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ run_id: runId }),
+    });
+  }
+  resetUI();
+  document.getElementById('prompt-input').value = state.lastPrompt;
 }
 
 function resetUI() {
@@ -206,8 +251,8 @@ function resetUI() {
   setRunning(false);
   clearError();
   hideThinking();
-  document.getElementById('btn-confirm').disabled = false;
-  document.getElementById('btn-reject').disabled = false;
+  state.mode = 'edit';
+  applyMode();
   STEPS.forEach(stepReset);
   SECTIONS.forEach(s => s === 'sec-prompt' ? showSection(s) : hideSection(s));
   stepRunning('step-prompt');
@@ -233,6 +278,10 @@ function connectSSE(runId) {
     if (status === 'running') stepRunning(step);
     else if (status === 'done') stepDone(step);
     else if (status === 'error') stepError(step);
+    if (step === 'step-confirm' && status === 'done') {
+      state.mode = 'run';
+      applyMode();
+    }
   });
 
   src.addEventListener('thinking', e => {
@@ -245,6 +294,7 @@ function connectSSE(runId) {
 
   src.addEventListener('requirements', e => {
     renderRequirements(JSON.parse(e.data));
+    applyMode();
     document.getElementById('btn-edit').classList.add('hidden');
   });
 
@@ -404,6 +454,7 @@ function renderLattice(design) {
 
   const strip = design.elements.map(el => {
     const len = el.length_m || 0;
+    const widthPct = total > 0 ? (len / total) * 100 : (100 / design.elements.length);
     const minPx = len === 0 ? 6 : 24;
     return `<div class="lat-elem ${elementBlockClass(el)}"
                  style="flex: ${len.toFixed(4)} 0 ${minPx}px; min-width: ${minPx}px;"
@@ -507,16 +558,14 @@ document.getElementById('btn-example').addEventListener('click', () => {
   document.getElementById('prompt-input').value = prompt;
 });
 
-document.getElementById('chk-auto-approve').addEventListener('change', e => {
-  state.autoApprove = e.target.checked;
-});
 document.getElementById('btn-past-runs').addEventListener('click', toggleRunsPanel);
 document.getElementById('btn-close-runs').addEventListener('click', toggleRunsPanel);
 document.getElementById('btn-run').addEventListener('click', startRun);
 document.getElementById('btn-stop').addEventListener('click', stopRun);
 document.getElementById('btn-edit').addEventListener('click', stopRun);
 document.getElementById('btn-new').addEventListener('click', resetUI);
+document.getElementById('btn-edit-parsed').addEventListener('click', editParsed);
 document.getElementById('btn-confirm').addEventListener('click', confirmRun);
-document.getElementById('btn-reject').addEventListener('click', rejectRun);
+document.getElementById('btn-scrap').addEventListener('click', scrapRun);
 
 stepRunning('step-prompt');

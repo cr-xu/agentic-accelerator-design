@@ -72,7 +72,7 @@
         <span class="prompt-example" id="btn-example">Use example prompt</span>
         <span class="prompt-example hidden" id="btn-edit">✎ Edit prompt</span>
         <span class="thinking-indicator hidden" id="thinking">
-          <span class="spinner"></span> <span id="thinking-word">Thinking</span>…
+          <span class="spinner"></span> <span class="thinking-word">Thinking</span>…
         </span>
       </div>
     </div>
@@ -83,11 +83,12 @@
       <div class="card-title">Parsed Requirements</div>
       <div id="requirements-body"></div>
       <div class="card-actions">
-        <button class="btn btn-primary" id="btn-confirm">✓ Confirm — continue</button>
-        <button class="btn btn-outline" id="btn-reject">✗ Scrap — start over</button>
-        <label class="auto-approve-label">
-          <input type="checkbox" id="chk-auto-approve"> Auto-approve future steps
-        </label>
+        <button class="btn btn-primary" id="btn-confirm">✓ Confirm</button>
+        <button class="btn btn-outline hidden" id="btn-edit-parsed">✎ Edit parsed requirements</button>
+        <button class="btn btn-outline" id="btn-scrap">✗ Scrap</button>
+        <span class="thinking-indicator hidden" id="thinking-req">
+          <span class="spinner"></span> <span class="thinking-word">Thinking</span>…
+        </span>
       </div>
     </div>
   </section>
