@@ -20,8 +20,9 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ValidationError
 
 from .config import resolve_report_llm_config
-from .models import ParsedRequirements
+from .models import LatticeDesign, ParsedRequirements
 from .parser import parse_requirements
+from .planner import design_lattice
 
 _FRIENDLY_LABELS = {
     "summary": "Summary",
@@ -98,6 +99,7 @@ class Run:
         self.reject_event = threading.Event()
         self.parsed_requirements: ParsedRequirements | None = None
         self.confirmed_requirements: ParsedRequirements | None = None
+        self.lattice_design: LatticeDesign | None = None
 
     def push(self, event: str, data: object | None = None) -> None:
         """Safe to call from any thread."""
@@ -273,7 +275,7 @@ def _run_pipeline(run: Run, auto_approve: bool) -> None:
         _parse_step(run)
         if not _confirm_step(run, auto_approve):
             return
-        # Rest of the pipeline lands in upcoming commits.
+        _design_step(run)
         run.push("done", {"run_id": run.run_id})
     except Exception as exc:
         run.push("error_msg", {"message": str(exc)})
@@ -320,6 +322,21 @@ def _confirm_step(run: Run, auto_approve: bool, timeout: float = 600.0) -> bool:
     run.push("step", {"step": "step-confirm", "status": "error"})
     run.push("error_msg", {"message": "Confirmation timed out."})
     return False
+
+
+def _design_step(run: Run) -> None:
+    assert run.confirmed_requirements is not None
+    run.push("step", {"step": "step-planner", "status": "running"})
+    run.push("thinking", {"active": True})
+    try:
+        config = resolve_report_llm_config()
+        design = design_lattice(run.confirmed_requirements, config)
+    finally:
+        run.push("thinking", {"active": False})
+    run.lattice_design = design
+    run.push("step", {"step": "step-planner", "status": "done"})
+    run.push("section", {"id": "sec-lattice"})
+    run.push("lattice", design.model_dump(mode="json"))
 
 
 # Static files are mounted last so they don't shadow API routes.
