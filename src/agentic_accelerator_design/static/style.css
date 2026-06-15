@@ -125,6 +125,7 @@ textarea#prompt-input {
   line-height: 1.6;
 }
 textarea#prompt-input:focus { outline: none; border-color: var(--blue); box-shadow: 0 0 0 3px var(--blue-lt); }
+textarea#prompt-input:read-only { background: var(--bg); cursor: not-allowed; }
 .prompt-actions { display: flex; align-items: center; gap: 12px; margin-top: 10px; }
 .prompt-example { font-size: 12px; color: var(--text-muted); cursor: pointer; text-decoration: underline; }
 .prompt-example:hover { color: var(--blue); }

@@ -81,6 +81,10 @@ function setRunning(running) {
   document.getElementById('btn-edit').classList.toggle('hidden', !running);
 }
 
+function setPromptLocked(locked) {
+  document.getElementById('prompt-input').readOnly = locked;
+}
+
 function toggleRunsPanel() {
   const panel = document.getElementById('runs-panel');
   const opening = panel.classList.contains('hidden');
@@ -139,6 +143,7 @@ async function startRun() {
   state.lastPrompt = prompt;
   clearError();
   setRunning(true);
+  setPromptLocked(true);
   stepRunning('step-prompt');
 
   try {
@@ -249,6 +254,7 @@ function resetUI() {
   }
   state.runId = null;
   setRunning(false);
+  setPromptLocked(false);
   clearError();
   hideThinking();
   state.mode = 'edit';
@@ -265,6 +271,7 @@ function onPipelineEnd() {
   }
   state.runId = null;
   setRunning(false);
+  setPromptLocked(false);
   hideThinking();
 }
 
@@ -294,6 +301,7 @@ function connectSSE(runId) {
 
   src.addEventListener('requirements', e => {
     renderRequirements(JSON.parse(e.data));
+    setPromptLocked(false);
     applyMode();
     document.getElementById('btn-edit').classList.add('hidden');
   });
