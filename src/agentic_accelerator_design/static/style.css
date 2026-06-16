@@ -185,24 +185,50 @@ textarea#prompt-input:read-only { background: var(--bg); cursor: not-allowed; }
 .req-grid select.opt { opacity: .45; background: var(--bg); }
 .req-grid input:focus,
 .req-grid select:focus { opacity: 1; outline: none; border-color: var(--blue); box-shadow: 0 0 0 2px var(--blue-lt); }
-.req-grid label.bool { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-muted); }
+.req-optional {
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--text-muted);
+  text-transform: none;
+  letter-spacing: 0;
+  margin-left: 6px;
+  padding: 1px 6px;
+  background: var(--bg);
+  border-radius: 8px;
+}
 .req-notes {
   margin-top: 12px;
-  padding: 10px 14px;
+  padding: 12px 14px;
   background: var(--yellow-lt);
   border-radius: var(--radius);
   font-size: 13px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 12px;
 }
-.req-notes textarea {
+.req-notes-section h5 {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: .05em;
+  margin-bottom: 6px;
+}
+.req-notes-section textarea {
   width: 100%;
-  min-height: 40px;
-  margin-top: 4px;
+  min-height: 72px;
   border: 1px solid var(--border);
   border-radius: 4px;
-  padding: 6px;
+  padding: 6px 8px;
   font-family: inherit;
   font-size: 13px;
   resize: vertical;
+  background: var(--surface);
+}
+.req-notes-section textarea:focus {
+  outline: none;
+  border-color: var(--blue);
+  box-shadow: 0 0 0 2px var(--blue-lt);
 }
 
 /* ── Lattice diagram ────────────────────────────────────────────────────── */

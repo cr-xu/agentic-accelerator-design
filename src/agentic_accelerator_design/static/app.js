@@ -335,7 +335,7 @@ function renderRequirements(reqs) {
   const tx = beam.twiss_x || {};
   const ty = beam.twiss_y || {};
   const target = reqs.target || {};
-  const lattice = reqs.lattice || {};
+  const notes = reqs.notes || {};
 
   // Optional flag fades unfilled fields; user can still click in to edit.
   const num = (path, value, opt = false) => {
@@ -343,17 +343,16 @@ function renderRequirements(reqs) {
     const cls = (opt && isEmpty) ? 'opt' : '';
     return `<input data-path="${path}" data-type="number" type="number" step="any" value="${isEmpty ? '' : value}" class="${cls}">`;
   };
-  const txt = (path, value, opt = false) => {
-    const isEmpty = value == null || value === '';
-    const cls = (opt && isEmpty) ? 'opt' : '';
-    return `<input data-path="${path}" data-type="text" type="text" value="${esc(value ?? '')}" class="${cls}">`;
-  };
   const sel = (path, value, options) => {
     const opts = options.map(o => `<option value="${o}"${o === value ? ' selected' : ''}>${o}</option>`).join('');
     return `<select data-path="${path}" data-type="text">${opts}</select>`;
   };
-  const chk = (path, value, label) =>
-    `<label class="bool"><input data-path="${path}" data-type="bool" type="checkbox"${value ? ' checked' : ''}> ${label}</label>`;
+  const notesBox = (path, value, label, placeholder) => `
+    <section class="req-notes-section">
+      <h5>${label}</h5>
+      <textarea data-path="${path}" data-type="text" placeholder="${esc(placeholder)}">${esc(value ?? '')}</textarea>
+    </section>
+  `;
 
   body.innerHTML = `
     <input data-path="summary" data-type="text" class="req-summary-input" value="${esc(reqs.summary ?? '')}">
@@ -382,7 +381,7 @@ function renderRequirements(reqs) {
         </dl>
       </section>
       <section>
-        <h4>Target</h4>
+        <h4>Target <span class="req-optional">optional</span></h4>
         <dl>
           <dt>β_x (m)</dt><dd>${num('target.beta_x_m', target.beta_x_m, true)}</dd>
           <dt>α_x</dt><dd>${num('target.alpha_x', target.alpha_x, true)}</dd>
@@ -392,25 +391,11 @@ function renderRequirements(reqs) {
           <dt>η_y (m)</dt><dd>${num('target.dispersion_y_m', target.dispersion_y_m, true)}</dd>
         </dl>
       </section>
-      <section>
-        <h4>Lattice</h4>
-        <dl>
-          <dt>Type</dt><dd>${txt('lattice.type', lattice.type || 'fodo')}</dd>
-          <dt>Length (m)</dt><dd>${num('lattice.total_length_m', lattice.total_length_m, true)}</dd>
-          <dt>Bend (rad)</dt><dd>${num('lattice.total_bend_angle_rad', lattice.total_bend_angle_rad, true)}</dd>
-          <dt>Max |k1|</dt><dd>${num('lattice.max_quad_strength_1_per_m2', lattice.max_quad_strength_1_per_m2, true)}</dd>
-        </dl>
-        <div style="margin-top: 10px; display: flex; flex-direction: column; gap: 4px;">
-          ${chk('lattice.needs_chromaticity_correction', !!lattice.needs_chromaticity_correction, 'Chromaticity correction')}
-          ${chk('lattice.needs_dispersion_suppression', !!lattice.needs_dispersion_suppression, 'Dispersion suppression')}
-          ${chk('lattice.needs_bunch_compression', !!lattice.needs_bunch_compression, 'Bunch compression')}
-          ${chk('lattice.periodic', !!lattice.periodic, 'Periodic cell')}
-        </div>
-      </section>
     </div>
     <div class="req-notes">
-      <strong>Notes:</strong>
-      <textarea data-path="notes" data-type="text">${esc(reqs.notes ?? '')}</textarea>
+      ${notesBox('notes.beam', notes.beam, 'Beam', 'Anything about the incoming beam that did not fit above — source, jitter, halo, etc.')}
+      ${notesBox('notes.lattice', notes.lattice, 'Lattice', 'Topology hints, available space, magnet inventory, mechanical constraints.')}
+      ${notesBox('notes.goal', notes.goal, 'Goal', 'What success looks like — e.g. "minimize ε_x growth" or "match β_x = 3 m". Leave Target empty if the goal is not a specific Twiss value.')}
     </div>
   `;
 }
