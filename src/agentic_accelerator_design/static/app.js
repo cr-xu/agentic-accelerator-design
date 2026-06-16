@@ -329,6 +329,62 @@ function connectSSE(runId) {
   };
 }
 
+const UNIT_PRESETS = {
+  energy: [
+    { label: 'eV',  scale: 1 },
+    { label: 'keV', scale: 1e3 },
+    { label: 'MeV', scale: 1e6 },
+    { label: 'GeV', scale: 1e9 },
+    { label: 'TeV', scale: 1e12 },
+  ],
+  charge: [
+    { label: 'C',  scale: 1 },
+    { label: 'nC', scale: 1e-9 },
+    { label: 'pC', scale: 1e-12 },
+  ],
+  bunchLength: [
+    { label: 'm',  scale: 1 },
+    { label: 'mm', scale: 1e-3 },
+    { label: 'μm', scale: 1e-6 },
+  ],
+  emittance: [
+    { label: 'm·rad',  scale: 1 },
+    { label: 'μm·rad', scale: 1e-6 },
+    { label: 'nm·rad', scale: 1e-9 },
+  ],
+  beta: [
+    { label: 'm',  scale: 1 },
+    { label: 'cm', scale: 1e-2 },
+    { label: 'mm', scale: 1e-3 },
+  ],
+};
+
+const FIELD_UNITS = {
+  'beam.energy_eV': 'energy',
+  'beam.bunch_charge_C': 'charge',
+  'beam.bunch_length_m': 'bunchLength',
+  'beam.emittance_x_normalized_m_rad': 'emittance',
+  'beam.emittance_y_normalized_m_rad': 'emittance',
+  'beam.twiss_x.beta_m': 'beta',
+  'beam.twiss_y.beta_m': 'beta',
+  'beam.twiss_x.dispersion_m': 'beta',
+  'beam.twiss_y.dispersion_m': 'beta',
+  'target.beta_x_m': 'beta',
+  'target.beta_y_m': 'beta',
+  'target.dispersion_x_m': 'beta',
+  'target.dispersion_y_m': 'beta',
+};
+
+function pickUnit(valueSI, units) {
+  if (valueSI == null || valueSI === 0) return units[0];
+  const abs = Math.abs(valueSI);
+  const desc = [...units].sort((a, b) => b.scale - a.scale);
+  for (const u of desc) {
+    if (abs / u.scale >= 1) return u;
+  }
+  return desc[desc.length - 1];
+}
+
 function renderRequirements(reqs) {
   const body = document.getElementById('requirements-body');
   const beam = reqs.beam || {};
@@ -339,9 +395,18 @@ function renderRequirements(reqs) {
 
   // Optional flag fades unfilled fields; user can still click in to edit.
   const num = (path, value, opt = false) => {
+    const preset = FIELD_UNITS[path] ? UNIT_PRESETS[FIELD_UNITS[path]] : null;
     const isEmpty = value == null;
     const cls = (opt && isEmpty) ? 'opt' : '';
-    return `<input data-path="${path}" data-type="number" type="number" step="any" value="${isEmpty ? '' : value}" class="${cls}">`;
+    if (!preset) {
+      return `<input data-path="${path}" data-type="number" type="number" step="any" value="${isEmpty ? '' : value}" class="${cls}">`;
+    }
+    const picked = pickUnit(value, preset);
+    const displayed = isEmpty ? '' : value / picked.scale;
+    const opts = preset
+      .map(u => `<option value="${u.scale}"${u === picked ? ' selected' : ''}>${u.label}</option>`)
+      .join('');
+    return `<span class="num-with-unit"><input data-path="${path}" data-type="number" type="number" step="any" value="${displayed}" class="${cls}"><select data-unit-for="${path}" class="unit-select">${opts}</select></span>`;
   };
   const sel = (path, value, options) => {
     const opts = options.map(o => `<option value="${o}"${o === value ? ' selected' : ''}>${o}</option>`).join('');
@@ -361,10 +426,10 @@ function renderRequirements(reqs) {
         <h4>Beam</h4>
         <dl>
           <dt>Particle</dt><dd>${sel('beam.particle', beam.particle || 'proton', ['proton', 'electron', 'positron'])}</dd>
-          <dt>Energy (eV)</dt><dd>${num('beam.energy_eV', beam.energy_eV)}</dd>
+          <dt>Energy</dt><dd>${num('beam.energy_eV', beam.energy_eV)}</dd>
           <dt>σ_E / E</dt><dd>${num('beam.energy_spread', beam.energy_spread, true)}</dd>
-          <dt>Bunch charge (C)</dt><dd>${num('beam.bunch_charge_C', beam.bunch_charge_C, true)}</dd>
-          <dt>σ_z (m)</dt><dd>${num('beam.bunch_length_m', beam.bunch_length_m, true)}</dd>
+          <dt>Bunch charge</dt><dd>${num('beam.bunch_charge_C', beam.bunch_charge_C, true)}</dd>
+          <dt>σ_z</dt><dd>${num('beam.bunch_length_m', beam.bunch_length_m, true)}</dd>
           <dt>ε_x norm</dt><dd>${num('beam.emittance_x_normalized_m_rad', beam.emittance_x_normalized_m_rad)}</dd>
           <dt>ε_y norm</dt><dd>${num('beam.emittance_y_normalized_m_rad', beam.emittance_y_normalized_m_rad)}</dd>
         </dl>
@@ -372,23 +437,23 @@ function renderRequirements(reqs) {
       <section>
         <h4>Twiss (incoming)</h4>
         <dl>
-          <dt>β_x (m)</dt><dd>${num('beam.twiss_x.beta_m', tx.beta_m)}</dd>
+          <dt>β_x</dt><dd>${num('beam.twiss_x.beta_m', tx.beta_m)}</dd>
           <dt>α_x</dt><dd>${num('beam.twiss_x.alpha', tx.alpha)}</dd>
-          <dt>β_y (m)</dt><dd>${num('beam.twiss_y.beta_m', ty.beta_m)}</dd>
+          <dt>β_y</dt><dd>${num('beam.twiss_y.beta_m', ty.beta_m)}</dd>
           <dt>α_y</dt><dd>${num('beam.twiss_y.alpha', ty.alpha)}</dd>
-          <dt>η_x (m)</dt><dd>${num('beam.twiss_x.dispersion_m', tx.dispersion_m, true)}</dd>
-          <dt>η_y (m)</dt><dd>${num('beam.twiss_y.dispersion_m', ty.dispersion_m, true)}</dd>
+          <dt>η_x</dt><dd>${num('beam.twiss_x.dispersion_m', tx.dispersion_m, true)}</dd>
+          <dt>η_y</dt><dd>${num('beam.twiss_y.dispersion_m', ty.dispersion_m, true)}</dd>
         </dl>
       </section>
       <section>
         <h4>Target <span class="req-optional">optional</span></h4>
         <dl>
-          <dt>β_x (m)</dt><dd>${num('target.beta_x_m', target.beta_x_m, true)}</dd>
+          <dt>β_x</dt><dd>${num('target.beta_x_m', target.beta_x_m, true)}</dd>
           <dt>α_x</dt><dd>${num('target.alpha_x', target.alpha_x, true)}</dd>
-          <dt>β_y (m)</dt><dd>${num('target.beta_y_m', target.beta_y_m, true)}</dd>
+          <dt>β_y</dt><dd>${num('target.beta_y_m', target.beta_y_m, true)}</dd>
           <dt>α_y</dt><dd>${num('target.alpha_y', target.alpha_y, true)}</dd>
-          <dt>η_x (m)</dt><dd>${num('target.dispersion_x_m', target.dispersion_x_m, true)}</dd>
-          <dt>η_y (m)</dt><dd>${num('target.dispersion_y_m', target.dispersion_y_m, true)}</dd>
+          <dt>η_x</dt><dd>${num('target.dispersion_x_m', target.dispersion_x_m, true)}</dd>
+          <dt>η_y</dt><dd>${num('target.dispersion_y_m', target.dispersion_y_m, true)}</dd>
         </dl>
       </section>
     </div>
@@ -398,6 +463,25 @@ function renderRequirements(reqs) {
       ${notesBox('notes.goal', notes.goal, 'Goal', 'What success looks like — e.g. "minimize ε_x growth" or "match β_x = 3 m". Leave Target empty if the goal is not a specific Twiss value.')}
     </div>
   `;
+  setupUnitDropdowns();
+}
+
+function setupUnitDropdowns() {
+  document.querySelectorAll('#requirements-body select[data-unit-for]').forEach(sel => {
+    sel.dataset.currentScale = sel.value;
+    sel.addEventListener('change', () => {
+      const newScale = parseFloat(sel.value);
+      const oldScale = parseFloat(sel.dataset.currentScale);
+      const input = document.querySelector(
+        `#requirements-body [data-path="${sel.dataset.unitFor}"]`,
+      );
+      if (input && input.value.trim() !== '') {
+        const v = parseFloat(input.value);
+        if (!Number.isNaN(v)) input.value = String(v * oldScale / newScale);
+      }
+      sel.dataset.currentScale = String(newScale);
+    });
+  });
 }
 
 const ELEMENT_CLASS = {
@@ -495,7 +579,11 @@ function collectEdits() {
     if (type === 'number') {
       const num = parseFloat(raw);
       if (Number.isNaN(num)) return;
-      setByPath(result, path, num);
+      const unitSel = document.querySelector(
+        `#requirements-body [data-unit-for="${path}"]`,
+      );
+      const scale = unitSel ? parseFloat(unitSel.value) : 1;
+      setByPath(result, path, num * scale);
     } else {
       setByPath(result, path, raw);
     }

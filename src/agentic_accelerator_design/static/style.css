@@ -185,6 +185,16 @@ textarea#prompt-input:read-only { background: var(--bg); cursor: not-allowed; }
 .req-grid select.opt { opacity: .45; background: var(--bg); }
 .req-grid input:focus,
 .req-grid select:focus { opacity: 1; outline: none; border-color: var(--blue); box-shadow: 0 0 0 2px var(--blue-lt); }
+.num-with-unit { display: flex; gap: 4px; align-items: stretch; }
+.num-with-unit input { flex: 1 1 0; min-width: 0; }
+.req-grid .unit-select {
+  flex: 0 0 auto;
+  width: auto;
+  font-size: 11px;
+  padding: 4px 4px;
+  color: var(--text-muted);
+  background: var(--bg);
+}
 .req-optional {
   font-size: 10px;
   font-weight: 500;
