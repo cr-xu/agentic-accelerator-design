@@ -28,7 +28,8 @@ def _valid_payload() -> dict:
             "emittance_y_normalized_m_rad": 1.0e-6,
         },
         "target": {"beta_x_m": 3.0, "beta_y_m": 3.0},
-        "lattice": {"type": "fodo"},
+        "objective": "match_target_twiss",
+        "notes": {"lattice": "fodo cell"},
     }
 
 
@@ -43,7 +44,23 @@ def test_parse_requirements_returns_validated_model():
     assert isinstance(reqs, ParsedRequirements)
     assert reqs.beam.energy_eV == 1.0e8
     assert reqs.target.beta_x_m == 3.0
-    assert reqs.lattice.type == "fodo"
+    assert reqs.notes.lattice == "fodo cell"
+
+
+def test_parse_requirements_target_is_optional():
+    payload = _valid_payload()
+    payload.pop("target")
+    payload["objective"] = "minimize horizontal emittance growth"
+    payload["notes"] = {"goal": "keep ε_x as small as possible at the exit"}
+
+    def fake_completion(**kwargs):
+        return {"choices": [{"message": {"content": json.dumps(payload)}}]}
+
+    reqs = parse_requirements("minimize ε_x", CONFIG, fake_completion)
+
+    assert reqs.target is None
+    assert reqs.objective == "minimize horizontal emittance growth"
+    assert reqs.notes.goal == "keep ε_x as small as possible at the exit"
 
 
 def test_parse_requirements_strips_markdown_fences():
@@ -88,8 +105,6 @@ def test_format_validation_error_uses_friendly_labels_and_phrases():
             "emittance_x_normalized_m_rad": 1e-6,
             "emittance_y_normalized_m_rad": 1e-6,
         },
-        "target": {},
-        "lattice": {},
     }
     with pytest.raises(ValidationError) as exc_info:
         ParsedRequirements.model_validate(bad)

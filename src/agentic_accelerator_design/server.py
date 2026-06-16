@@ -46,16 +46,10 @@ _FRIENDLY_LABELS = {
     "target.alpha_y": "Target · α_y",
     "target.dispersion_x_m": "Target · η_x",
     "target.dispersion_y_m": "Target · η_y",
-    "lattice.type": "Lattice · Type",
-    "lattice.total_length_m": "Lattice · Length",
-    "lattice.total_bend_angle_rad": "Lattice · Bend angle",
-    "lattice.max_quad_strength_1_per_m2": "Lattice · Max |k1|",
-    "lattice.needs_chromaticity_correction": "Lattice · Chromaticity correction",
-    "lattice.needs_dispersion_suppression": "Lattice · Dispersion suppression",
-    "lattice.needs_bunch_compression": "Lattice · Bunch compression",
-    "lattice.periodic": "Lattice · Periodic cell",
     "objective": "Objective",
-    "notes": "Notes",
+    "notes.beam": "Notes · Beam",
+    "notes.lattice": "Notes · Lattice",
+    "notes.goal": "Notes · Goal",
 }
 
 

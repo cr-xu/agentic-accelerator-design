@@ -15,8 +15,15 @@ CompletionClient = Callable[..., Any]
 _SYSTEM_PROMPT = (
     "You parse natural-language particle accelerator design requests into "
     "structured JSON conforming to the provided JSON Schema. Use reasonable "
-    "defaults for unspecified values. Return ONLY a JSON object — no markdown "
-    "fences, no commentary."
+    "defaults for unspecified values. The 'target' block is optional — omit "
+    "it (or set it to null) when the user does not name specific target Twiss "
+    "values. Put extra context that doesn't fit structured fields into the "
+    "three notes channels: 'notes.beam' for incoming-beam details, "
+    "'notes.lattice' for topology, available space, magnet inventory, or "
+    "mechanical constraints, and 'notes.goal' for what success looks like "
+    "(e.g. 'minimize horizontal emittance growth', 'maximize transmission'). "
+    "Set 'objective' to a short phrase summarizing the goal. Return ONLY a "
+    "JSON object — no markdown fences, no commentary."
 )
 
 

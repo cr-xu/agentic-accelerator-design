@@ -72,17 +72,12 @@ class TargetTwiss(BaseModel):
     dispersion_y_m: float | None = None
 
 
-class LatticeHint(BaseModel):
-    """Hints and constraints for the lattice topology to design."""
+class NotesBundle(BaseModel):
+    """Free-form prose channels the parser fills with what doesn't fit structured fields."""
 
-    type: str = "fodo"  # free string — fodo, triplet, achromat, etc.
-    total_length_m: PositiveFloat | None = None
-    total_bend_angle_rad: float | None = None
-    max_quad_strength_1_per_m2: PositiveFloat | None = None
-    needs_chromaticity_correction: bool = False
-    needs_dispersion_suppression: bool = False
-    needs_bunch_compression: bool = False
-    periodic: bool = False
+    beam: str | None = None
+    lattice: str | None = None
+    goal: str | None = None
 
 
 class ParsedRequirements(BaseModel):
@@ -90,10 +85,9 @@ class ParsedRequirements(BaseModel):
 
     summary: str
     beam: BeamInput
-    target: TargetTwiss
-    lattice: LatticeHint
-    objective: str = "match_target_twiss"
-    notes: str | None = None
+    target: TargetTwiss | None = None
+    objective: str | None = None
+    notes: NotesBundle = Field(default_factory=NotesBundle)
 
 
 class _ElementBase(BaseModel):

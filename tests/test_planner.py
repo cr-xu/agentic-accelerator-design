@@ -7,7 +7,7 @@ from agentic_accelerator_design.config import LLMRuntimeConfig
 from agentic_accelerator_design.models import (
     BeamInput,
     LatticeDesign,
-    LatticeHint,
+    NotesBundle,
     ParsedRequirements,
     TargetTwiss,
     TwissPlane,
@@ -34,7 +34,8 @@ def _requirements() -> ParsedRequirements:
             emittance_y_normalized_m_rad=1.0e-6,
         ),
         target=TargetTwiss(beta_x_m=3.0, beta_y_m=3.0),
-        lattice=LatticeHint(type="fodo", total_length_m=4.0),
+        objective="match_target_twiss",
+        notes=NotesBundle(lattice="fodo cell, total ~4 m"),
     )
 
 
