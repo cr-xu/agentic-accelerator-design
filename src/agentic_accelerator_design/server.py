@@ -70,7 +70,7 @@ def _format_validation_error(exc: ValidationError) -> str:
 STATIC_DIR = Path(__file__).parent / "static"
 
 app = FastAPI(title="Agentic Accelerator Design")
-app.state.runs = {}  # dict[run_id, Run]
+app.state.runs = {}
 
 _runs_dir: Path = Path("runs")
 

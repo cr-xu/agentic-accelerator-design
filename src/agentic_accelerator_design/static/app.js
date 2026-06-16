@@ -395,7 +395,6 @@ function renderRequirements(reqs) {
   const target = reqs.target || {};
   const notes = reqs.notes || {};
 
-  // Optional flag fades unfilled fields; user can still click in to edit.
   const num = (path, value, opt = false) => {
     const preset = FIELD_UNITS[path] ? UNIT_PRESETS[FIELD_UNITS[path]] : null;
     const isEmpty = value == null;

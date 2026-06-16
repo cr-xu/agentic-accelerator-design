@@ -51,7 +51,7 @@ class BeamInput(BaseModel):
     """Incoming beam definition captured from parsed design requirements."""
 
     particle: Literal["proton", "electron", "positron"] = "proton"
-    energy_eV: PositiveFloat  # total energy
+    energy_eV: PositiveFloat
     energy_spread: float = 0.0  # sigma_E / E, relative
     bunch_charge_C: float | None = None
     bunch_length_m: float | None = None
