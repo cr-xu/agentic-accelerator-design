@@ -195,16 +195,11 @@ textarea#prompt-input:read-only { background: var(--bg); cursor: not-allowed; }
   color: var(--text-muted);
   background: var(--bg);
 }
-.req-optional {
-  font-size: 10px;
-  font-weight: 500;
-  color: var(--text-muted);
-  text-transform: none;
-  letter-spacing: 0;
-  margin-left: 6px;
-  padding: 1px 6px;
-  background: var(--bg);
-  border-radius: 8px;
+.req-required {
+  color: var(--red);
+  font-weight: 600;
+  margin-left: 2px;
+  cursor: help;
 }
 .req-notes {
   margin-top: 12px;

@@ -375,6 +375,8 @@ const FIELD_UNITS = {
   'target.dispersion_y_m': 'beta',
 };
 
+const REQ = '<span class="req-required" title="required">*</span>';
+
 function pickUnit(valueSI, units) {
   if (valueSI == null || valueSI === 0) return units[0];
   const abs = Math.abs(valueSI);
@@ -426,27 +428,27 @@ function renderRequirements(reqs) {
         <h4>Beam</h4>
         <dl>
           <dt>Particle</dt><dd>${sel('beam.particle', beam.particle || 'proton', ['proton', 'electron', 'positron'])}</dd>
-          <dt>Energy</dt><dd>${num('beam.energy_eV', beam.energy_eV)}</dd>
+          <dt>Energy${REQ}</dt><dd>${num('beam.energy_eV', beam.energy_eV)}</dd>
           <dt>σ_E / E</dt><dd>${num('beam.energy_spread', beam.energy_spread, true)}</dd>
           <dt>Bunch charge</dt><dd>${num('beam.bunch_charge_C', beam.bunch_charge_C, true)}</dd>
           <dt>σ_z</dt><dd>${num('beam.bunch_length_m', beam.bunch_length_m, true)}</dd>
-          <dt>ε_x norm</dt><dd>${num('beam.emittance_x_normalized_m_rad', beam.emittance_x_normalized_m_rad)}</dd>
-          <dt>ε_y norm</dt><dd>${num('beam.emittance_y_normalized_m_rad', beam.emittance_y_normalized_m_rad)}</dd>
+          <dt>ε_x norm${REQ}</dt><dd>${num('beam.emittance_x_normalized_m_rad', beam.emittance_x_normalized_m_rad)}</dd>
+          <dt>ε_y norm${REQ}</dt><dd>${num('beam.emittance_y_normalized_m_rad', beam.emittance_y_normalized_m_rad)}</dd>
         </dl>
       </section>
       <section>
         <h4>Twiss (incoming)</h4>
         <dl>
-          <dt>β_x</dt><dd>${num('beam.twiss_x.beta_m', tx.beta_m)}</dd>
+          <dt>β_x${REQ}</dt><dd>${num('beam.twiss_x.beta_m', tx.beta_m)}</dd>
           <dt>α_x</dt><dd>${num('beam.twiss_x.alpha', tx.alpha)}</dd>
-          <dt>β_y</dt><dd>${num('beam.twiss_y.beta_m', ty.beta_m)}</dd>
+          <dt>β_y${REQ}</dt><dd>${num('beam.twiss_y.beta_m', ty.beta_m)}</dd>
           <dt>α_y</dt><dd>${num('beam.twiss_y.alpha', ty.alpha)}</dd>
           <dt>η_x</dt><dd>${num('beam.twiss_x.dispersion_m', tx.dispersion_m, true)}</dd>
           <dt>η_y</dt><dd>${num('beam.twiss_y.dispersion_m', ty.dispersion_m, true)}</dd>
         </dl>
       </section>
       <section>
-        <h4>Target <span class="req-optional">optional</span></h4>
+        <h4>Target</h4>
         <dl>
           <dt>β_x</dt><dd>${num('target.beta_x_m', target.beta_x_m, true)}</dd>
           <dt>α_x</dt><dd>${num('target.alpha_x', target.alpha_x, true)}</dd>
