@@ -2,6 +2,7 @@ const state = {
   runId: null,
   sseSource: null,
   lastPrompt: '',
+  lastLattice: null,
   mode: 'edit',
 };
 
@@ -11,7 +12,7 @@ const STEPS = [
 ];
 
 const SECTIONS = [
-  'sec-prompt', 'sec-requirements', 'sec-lattice',
+  'sec-prompt', 'sec-requirements', 'sec-lattice', 'sec-simulation',
   'sec-optimization', 'sec-results',
 ];
 
@@ -198,8 +199,10 @@ async function editParsed() {
   setRunning(false);
   hideThinking();
   hideSection('sec-lattice');
+  hideSection('sec-simulation');
   stepReset('step-confirm');
   stepReset('step-planner');
+  stepReset('step-sim');
   state.mode = 'edit';
   applyMode();
 }
@@ -301,7 +304,13 @@ function connectSSE(runId) {
   });
 
   src.addEventListener('lattice', e => {
-    renderLattice(JSON.parse(e.data));
+    const design = JSON.parse(e.data);
+    state.lastLattice = design;
+    renderLattice(design);
+  });
+
+  src.addEventListener('simulation', e => {
+    renderSimulation(JSON.parse(e.data));
   });
 
   src.addEventListener('restart', e => {
@@ -564,6 +573,241 @@ function renderLattice(design) {
       <tbody>${rows}</tbody>
     </table>
   `;
+}
+
+function fmtNum(v, digits = 4) {
+  if (v == null || !Number.isFinite(v)) return '—';
+  return v.toFixed(digits);
+}
+
+function fmtMm(vm, digits = 3) {
+  if (vm == null || !Number.isFinite(vm)) return '—';
+  return (vm * 1e3).toFixed(digits);
+}
+
+const TT = {
+  s:     'Longitudinal position along the lattice, from the entrance.',
+  betaX: 'Horizontal Twiss β — envelope amplitude in the x plane. Beam size σ_x = √(β_x · ε_x).',
+  alphaX:'Horizontal Twiss α — describes whether the x envelope is converging (positive) or diverging (negative). Zero at a waist.',
+  betaY: 'Vertical Twiss β — envelope amplitude in the y plane. Beam size σ_y = √(β_y · ε_y).',
+  alphaY:'Vertical Twiss α — describes whether the y envelope is converging (positive) or diverging (negative). Zero at a waist.',
+  sigX:  'Horizontal 1-sigma beam size (one standard deviation of the x distribution).',
+  sigY:  'Vertical 1-sigma beam size (one standard deviation of the y distribution).',
+};
+
+function renderSimulation(result) {
+  const body = document.getElementById('simulation-body');
+  const ok = result.status === 'ok';
+  const statusBadge = ok
+    ? '<span class="badge badge-success">Tracked</span>'
+    : '<span class="badge badge-failure">Failed</span>';
+  const elements = (state.lastLattice && state.lastLattice.elements) || [];
+
+  const errorBlock = result.error
+    ? `<div class="sim-error">${esc(result.error)}</div>`
+    : '';
+
+  body.innerHTML = `
+    <div class="sim-status">
+      ${statusBadge}
+      <span>${result.per_element.length - 1} elements · ${fmtNum(result.total_length_m, 3)} m</span>
+    </div>
+    ${errorBlock}
+    ${renderBetaPlot(result.per_element, elements)}
+    ${renderComparison(result.incoming, result.outgoing)}
+    <details class="sim-details">
+      <summary>Element-by-element snapshots</summary>
+      ${renderPerElementTable(result.per_element, elements)}
+    </details>
+  `;
+}
+
+function renderBetaPlot(points, elements) {
+  const samples = points
+    .map(p => ({ s: p.s_m, bx: p.beta_x_m, by: p.beta_y_m }))
+    .filter(s => Number.isFinite(s.s) && Number.isFinite(s.bx) && Number.isFinite(s.by));
+  if (samples.length < 2) return '';
+
+  const W = 800, H = 280;
+  const M = { top: 16, right: 16, bottom: 60, left: 52 };
+  const innerW = W - M.left - M.right;
+  const innerH = H - M.top - M.bottom;
+  const stripH = 20;
+  const stripY = H - stripH - 6;
+  const sAxisY = stripY - 16;
+
+  const sMin = samples[0].s;
+  const sMax = samples[samples.length - 1].s;
+  const sSpan = Math.max(1e-9, sMax - sMin);
+  const betaMax = Math.max(...samples.flatMap(p => [p.bx, p.by]));
+  const yTop = niceCeil(betaMax * 1.05);
+  const yScale = innerH / Math.max(1e-9, yTop);
+  const x = s => M.left + ((s - sMin) / sSpan) * innerW;
+  const y = b => M.top + innerH - b * yScale;
+
+  const polyX = samples.map(p => `${x(p.s).toFixed(1)},${y(p.bx).toFixed(1)}`).join(' ');
+  const polyY = samples.map(p => `${x(p.s).toFixed(1)},${y(p.by).toFixed(1)}`).join(' ');
+  const dotsX = samples.map(p =>
+    `<circle cx="${x(p.s).toFixed(1)}" cy="${y(p.bx).toFixed(1)}" r="2.5" class="sim-plot-dot-x"><title>s = ${p.s.toFixed(3)} m · β_x = ${p.bx.toFixed(3)} m</title></circle>`,
+  ).join('');
+  const dotsY = samples.map(p =>
+    `<circle cx="${x(p.s).toFixed(1)}" cy="${y(p.by).toFixed(1)}" r="2.5" class="sim-plot-dot-y"><title>s = ${p.s.toFixed(3)} m · β_y = ${p.by.toFixed(3)} m</title></circle>`,
+  ).join('');
+
+  const yTicks = niceTicks(0, yTop, 4);
+  const grid = yTicks.map(t =>
+    `<line x1="${M.left}" x2="${M.left + innerW}" y1="${y(t).toFixed(1)}" y2="${y(t).toFixed(1)}"/>`,
+  ).join('');
+  const yLabels = yTicks.map(t =>
+    `<text x="${M.left - 6}" y="${(y(t) + 3).toFixed(1)}" text-anchor="end">${formatTick(t)}</text>`,
+  ).join('');
+
+  const sTicks = niceTicks(sMin, sMax, 6);
+  const xLabels = sTicks.map(t =>
+    `<text x="${x(t).toFixed(1)}" y="${sAxisY}" text-anchor="middle">${formatTick(t)}</text>`,
+  ).join('');
+
+  let strip = '';
+  let sCursor = sMin;
+  for (const el of elements) {
+    const len = el.length_m || 0;
+    if (len <= 0) { continue; }
+    const ex1 = x(sCursor);
+    const ex2 = x(sCursor + len);
+    const w = Math.max(1, ex2 - ex1);
+    strip += `<rect x="${ex1.toFixed(1)}" y="${stripY}" width="${w.toFixed(1)}" height="${stripH}" class="${elementBlockClass(el)}"><title>${esc(el.name)} · ${ELEMENT_LABEL[el.kind] || el.kind} · ${len} m</title></rect>`;
+    sCursor += len;
+  }
+
+  const yAxisLabel = `<text class="sim-plot-axis-title" x="14" y="${(M.top + innerH / 2).toFixed(1)}" text-anchor="middle" transform="rotate(-90, 14, ${(M.top + innerH / 2).toFixed(1)})">β (m)</text>`;
+  const xAxisLabel = `<text class="sim-plot-axis-title" x="${(M.left + innerW / 2).toFixed(1)}" y="${H - 6}" text-anchor="middle">s (m)</text>`;
+
+  const legend = `
+    <g class="sim-plot-legend" transform="translate(${M.left + 8}, ${M.top + 4})">
+      <line x1="0" y1="6" x2="14" y2="6" class="sim-plot-betax"/>
+      <text x="20" y="9">β_x</text>
+      <line x1="48" y1="6" x2="62" y2="6" class="sim-plot-betay"/>
+      <text x="68" y="9">β_y</text>
+    </g>
+  `;
+
+  return `
+    <div class="sim-plot">
+      <svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Beta function along s">
+        <g class="sim-plot-grid">${grid}</g>
+        <g class="sim-plot-axis">${yLabels}${xLabels}${yAxisLabel}${xAxisLabel}</g>
+        <polyline class="sim-plot-betax" points="${polyX}"/>
+        <polyline class="sim-plot-betay" points="${polyY}"/>
+        ${dotsX}${dotsY}
+        <g class="sim-plot-strip">${strip}</g>
+        ${legend}
+      </svg>
+    </div>
+  `;
+}
+
+function renderComparison(incoming, outgoing) {
+  const rows = [
+    { label: 's',           unit: 'm',  get: p => p.s_m,       fmt: v => fmtNum(v, 3) },
+    { label: 'β<sub>x</sub>', unit: 'm',  get: p => p.beta_x_m,  fmt: v => fmtNum(v, 3), title: TT.betaX },
+    { label: 'α<sub>x</sub>', unit: '',   get: p => p.alpha_x,   fmt: v => fmtNum(v, 3), title: TT.alphaX },
+    { label: 'β<sub>y</sub>', unit: 'm',  get: p => p.beta_y_m,  fmt: v => fmtNum(v, 3), title: TT.betaY },
+    { label: 'α<sub>y</sub>', unit: '',   get: p => p.alpha_y,   fmt: v => fmtNum(v, 3), title: TT.alphaY },
+    { label: 'σ<sub>x</sub>', unit: 'mm', get: p => p.sigma_x_m, fmt: v => fmtMm(v, 3),  title: TT.sigX },
+    { label: 'σ<sub>y</sub>', unit: 'mm', get: p => p.sigma_y_m, fmt: v => fmtMm(v, 3),  title: TT.sigY },
+  ];
+  const body = rows.map(r => {
+    const a = r.get(incoming), b = r.get(outgoing);
+    const dv = Number.isFinite(a) && Number.isFinite(b) ? b - a : NaN;
+    const dStr = !Number.isFinite(dv) ? '—' : (dv >= 0 ? '+' : '') + r.fmt(dv);
+    const titleAttr = r.title ? ` title="${esc(r.title)}"` : '';
+    const unitCell = r.unit ? `<td class="sim-cmp-unit">${r.unit}</td>` : '<td></td>';
+    return `<tr>
+      <td class="sim-cmp-label"${titleAttr}>${r.label}</td>
+      ${unitCell}
+      <td>${r.fmt(a)}</td>
+      <td>${r.fmt(b)}</td>
+      <td class="sim-cmp-delta">${dStr}</td>
+    </tr>`;
+  }).join('');
+  return `
+    <table class="sim-compare">
+      <thead><tr><th></th><th></th><th>In</th><th>Out</th><th>Δ</th></tr></thead>
+      <tbody>${body}</tbody>
+    </table>
+  `;
+}
+
+function renderPerElementTable(points, elements) {
+  const labelForRow = (i) => {
+    if (i === 0) return '<span class="sim-row-label-muted">Entrance</span>';
+    const el = elements[i - 1];
+    if (!el) return '—';
+    const kind = ELEMENT_LABEL[el.kind] || el.kind;
+    return `<span class="lat-tag ${elementBlockClass(el)}">${kind}</span> <code>${esc(el.name)}</code>`;
+  };
+  const rows = points.map((pt, i) => `
+    <tr>
+      <td>${labelForRow(i)}</td>
+      <td>${fmtNum(pt.s_m, 3)}</td>
+      <td>${fmtNum(pt.beta_x_m)}</td>
+      <td>${fmtNum(pt.alpha_x)}</td>
+      <td>${fmtNum(pt.beta_y_m)}</td>
+      <td>${fmtNum(pt.alpha_y)}</td>
+      <td>${fmtMm(pt.sigma_x_m)}</td>
+      <td>${fmtMm(pt.sigma_y_m)}</td>
+    </tr>
+  `).join('');
+  return `
+    <table class="sim-table">
+      <thead><tr>
+        <th>Snapshot</th>
+        <th title="${TT.s}">s (m)</th>
+        <th title="${TT.betaX}">β<sub>x</sub> (m)</th>
+        <th title="${TT.alphaX}">α<sub>x</sub></th>
+        <th title="${TT.betaY}">β<sub>y</sub> (m)</th>
+        <th title="${TT.alphaY}">α<sub>y</sub></th>
+        <th title="${TT.sigX}">σ<sub>x</sub> (mm)</th>
+        <th title="${TT.sigY}">σ<sub>y</sub> (mm)</th>
+      </tr></thead>
+      <tbody>${rows}</tbody>
+    </table>
+  `;
+}
+
+function niceTicks(min, max, count) {
+  if (!Number.isFinite(min) || !Number.isFinite(max) || max <= min) return [min];
+  const step0 = (max - min) / Math.max(1, count);
+  const mag = Math.pow(10, Math.floor(Math.log10(step0)));
+  const norm = step0 / mag;
+  let step;
+  if (norm < 1.5)      step = 1 * mag;
+  else if (norm < 3)   step = 2 * mag;
+  else if (norm < 7)   step = 5 * mag;
+  else                 step = 10 * mag;
+  const start = Math.ceil(min / step) * step;
+  const ticks = [];
+  for (let t = start; t <= max + step * 1e-6; t += step) ticks.push(t);
+  return ticks;
+}
+
+function niceCeil(v) {
+  if (!Number.isFinite(v) || v <= 0) return 1;
+  const mag = Math.pow(10, Math.floor(Math.log10(v)));
+  const norm = v / mag;
+  if (norm <= 1) return 1 * mag;
+  if (norm <= 2) return 2 * mag;
+  if (norm <= 5) return 5 * mag;
+  return 10 * mag;
+}
+
+function formatTick(v) {
+  if (v === 0) return '0';
+  const abs = Math.abs(v);
+  if (abs >= 1000 || abs < 0.01) return v.toExponential(1);
+  if (abs >= 100) return v.toFixed(0);
+  if (abs >= 10)  return v.toFixed(1);
+  return v.toFixed(2);
 }
 
 function collectEdits() {

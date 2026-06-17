@@ -303,6 +303,7 @@ def _simulation_step(run: Run) -> None:
         run.push("step", {"step": "step-sim", "status": "done"})
     else:
         run.push("step", {"step": "step-sim", "status": "error"})
+    run.push("section", {"id": "sec-simulation"})
     run.push("simulation", result.model_dump(mode="json"))
 
 
