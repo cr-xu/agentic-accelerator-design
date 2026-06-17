@@ -80,6 +80,31 @@ class NotesBundle(BaseModel):
     goal: str | None = None
 
 
+class TwissPoint(BaseModel):
+    """Beam Twiss + envelope at one longitudinal position."""
+
+    s_m: float
+    beta_x_m: float
+    alpha_x: float
+    beta_y_m: float
+    alpha_y: float
+    sigma_x_m: float
+    sigma_y_m: float
+    energy_eV: float
+
+
+class SimulationResult(BaseModel):
+    """Outcome of tracking the incoming beam through a LatticeDesign."""
+
+    status: Literal["ok", "failed"]
+    incoming: TwissPoint
+    outgoing: TwissPoint
+    per_element: list[TwissPoint]
+    total_length_m: float
+    warnings: list[str] = Field(default_factory=list)
+    error: str | None = None
+
+
 class ParsedRequirements(BaseModel):
     """Natural-language design intent parsed into structured fields."""
 
