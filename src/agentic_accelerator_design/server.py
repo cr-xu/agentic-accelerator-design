@@ -19,9 +19,10 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ValidationError
 
 from .config import resolve_report_llm_config
-from .models import LatticeDesign, ParsedRequirements
+from .models import LatticeDesign, ParsedRequirements, SimulationResult
 from .parser import parse_requirements
 from .planner import design_lattice
+from .simulation import simulate_design
 
 _FRIENDLY_LABELS = {
     "summary": "Summary",
@@ -91,6 +92,7 @@ class Run:
         self.parsed_requirements: ParsedRequirements | None = None
         self.confirmed_requirements: ParsedRequirements | None = None
         self.lattice_design: LatticeDesign | None = None
+        self.simulation_result: SimulationResult | None = None
 
     def push(self, event: str, data: object | None = None) -> None:
         """Safe to call from any thread."""
@@ -254,6 +256,7 @@ def _run_pipeline(run: Run, prefilled: ParsedRequirements | None) -> None:
             run.push("section", {"id": "sec-requirements"})
             run.push("requirements", prefilled.model_dump(mode="json"))
             _design_step(run)
+            _simulation_step(run)
         run.push("done", {"run_id": run.run_id})
     except Exception as exc:
         run.push("error_msg", {"message": str(exc)})
@@ -288,6 +291,19 @@ def _design_step(run: Run) -> None:
     run.push("step", {"step": "step-planner", "status": "done"})
     run.push("section", {"id": "sec-lattice"})
     run.push("lattice", design.model_dump(mode="json"))
+
+
+def _simulation_step(run: Run) -> None:
+    assert run.confirmed_requirements is not None
+    assert run.lattice_design is not None
+    run.push("step", {"step": "step-sim", "status": "running"})
+    result = simulate_design(run.confirmed_requirements.beam, run.lattice_design)
+    run.simulation_result = result
+    if result.status == "ok":
+        run.push("step", {"step": "step-sim", "status": "done"})
+    else:
+        run.push("step", {"step": "step-sim", "status": "error"})
+    run.push("simulation", result.model_dump(mode="json"))
 
 
 # Static files are mounted last so they don't shadow API routes.
