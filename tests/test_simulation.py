@@ -27,12 +27,15 @@ from agentic_accelerator_design.simulation import (
     augment_lattice_units,
     beta_loss,
     build_simulation_spec,
+    corrector_field_integral_to_angle,
     field_to_bend_angle,
     gradient_to_k1,
     magnetic_rigidity_T_m,
     momentum_eV_over_c,
+    octupole_gradient_to_k3,
     sextupole_gradient_to_k2,
     simulate_design,
+    solenoid_field_to_k,
     total_energy_eV,
 )
 
@@ -252,6 +255,71 @@ def test_augment_lattice_fills_missing_normalized_for_dipole_emitted_physical():
     d = out.elements[0]
     assert d.field_T == 0.5
     assert d.bend_angle_rad == pytest.approx(expected_angle, rel=1e-12)
+
+
+def test_octupole_helper_matches_rigidity_division():
+    total = total_energy_eV("proton", 1.0e9)
+    bro = magnetic_rigidity_T_m(total, "proton")
+    assert octupole_gradient_to_k3(50.0, total, "proton") == pytest.approx(50.0 / bro)
+
+
+def test_solenoid_helper_uses_factor_of_two_in_denominator():
+    total = total_energy_eV("proton", 1.0e9)
+    bro = magnetic_rigidity_T_m(total, "proton")
+    assert solenoid_field_to_k(0.4, total, "proton") == pytest.approx(0.4 / (2.0 * bro))
+
+
+def test_corrector_helper_matches_dipole_angle_formula():
+    total = total_energy_eV("proton", 1.0e9)
+    bro = magnetic_rigidity_T_m(total, "proton")
+    assert corrector_field_integral_to_angle(0.01, total, "proton") == pytest.approx(
+        0.01 / bro
+    )
+
+
+def test_augment_lattice_fills_missing_physical_for_octupole_solenoid_corrector():
+    beam = _proton_beam()
+    total_e = total_energy_eV(beam.particle, beam.energy_eV)
+    rho = magnetic_rigidity_T_m(total_e, beam.particle)
+    lat = LatticeDesign(
+        name="t",
+        elements=[
+            Octupole(name="O1", length_m=0.1, k3_1_per_m4=50.0),
+            Solenoid(name="SOL", length_m=0.3, k_1_per_m=0.5),
+            HorizontalCorrector(name="HC", length_m=0.0, angle_rad=5.0e-5),
+        ],
+    )
+
+    out = augment_lattice_units(beam, lat)
+
+    assert out.elements[0].gradient3_T_per_m3 == pytest.approx(50.0 * rho)
+    assert out.elements[1].field_T == pytest.approx(0.5 * 2.0 * rho)
+    assert out.elements[2].field_integral_T_m == pytest.approx(5.0e-5 * rho)
+
+
+def test_augment_lattice_fills_missing_normalized_from_physical_for_new_kinds():
+    beam = _proton_beam()
+    total_e = total_energy_eV(beam.particle, beam.energy_eV)
+    lat = LatticeDesign(
+        name="t",
+        elements=[
+            Octupole(name="O1", length_m=0.1, gradient3_T_per_m3=20.0),
+            Solenoid(name="SOL", length_m=0.3, field_T=0.4),
+            VerticalCorrector(name="VC", length_m=0.0, field_integral_T_m=1.0e-4),
+        ],
+    )
+
+    out = augment_lattice_units(beam, lat)
+
+    assert out.elements[0].k3_1_per_m4 == pytest.approx(
+        octupole_gradient_to_k3(20.0, total_e, beam.particle)
+    )
+    assert out.elements[1].k_1_per_m == pytest.approx(
+        solenoid_field_to_k(0.4, total_e, beam.particle)
+    )
+    assert out.elements[2].angle_rad == pytest.approx(
+        corrector_field_integral_to_angle(1.0e-4, total_e, beam.particle)
+    )
 
 
 def test_augment_lattice_leaves_already_dual_populated_elements_alone():

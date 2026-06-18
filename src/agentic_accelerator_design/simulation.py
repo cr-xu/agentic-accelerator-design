@@ -193,8 +193,24 @@ def sextupole_gradient_to_k2(
     return gradient2_T_per_m2 / magnetic_rigidity_T_m(total_energy_eV, particle)
 
 
+def octupole_gradient_to_k3(
+    gradient3_T_per_m3: float, total_energy_eV: float, particle: str
+) -> float:
+    return gradient3_T_per_m3 / magnetic_rigidity_T_m(total_energy_eV, particle)
+
+
+def solenoid_field_to_k(field_T: float, total_energy_eV: float, particle: str) -> float:
+    return field_T / (2.0 * magnetic_rigidity_T_m(total_energy_eV, particle))
+
+
+def corrector_field_integral_to_angle(
+    field_integral_T_m: float, total_energy_eV: float, particle: str
+) -> float:
+    return field_integral_T_m / magnetic_rigidity_T_m(total_energy_eV, particle)
+
+
 def augment_lattice_units(beam: BeamInput, lattice: LatticeDesign) -> LatticeDesign:
-    """Return a copy of the lattice with both normalized and physical magnet strengths populated on every quad/sext/dipole."""
+    """Return a copy of the lattice with both normalized and physical magnet strengths populated on every quad/sext/oct/dipole/solenoid/corrector."""
     total_e = total_energy_eV(beam.particle, beam.energy_eV)
     rho = magnetic_rigidity_T_m(total_e, beam.particle)
     new_elements = []
@@ -230,6 +246,39 @@ def augment_lattice_units(beam: BeamInput, lattice: LatticeDesign) -> LatticeDes
                     update={
                         "bend_angle_rad": field_to_bend_angle(
                             el.field_T, length, total_e, beam.particle
+                        )
+                    }
+                )
+        elif el.kind == "octupole":
+            if el.k3_1_per_m4 is not None and el.gradient3_T_per_m3 is None:
+                el = el.model_copy(update={"gradient3_T_per_m3": el.k3_1_per_m4 * rho})
+            elif el.gradient3_T_per_m3 is not None and el.k3_1_per_m4 is None:
+                el = el.model_copy(
+                    update={
+                        "k3_1_per_m4": octupole_gradient_to_k3(
+                            el.gradient3_T_per_m3, total_e, beam.particle
+                        )
+                    }
+                )
+        elif el.kind == "solenoid":
+            if el.k_1_per_m is not None and el.field_T is None:
+                el = el.model_copy(update={"field_T": el.k_1_per_m * 2.0 * rho})
+            elif el.field_T is not None and el.k_1_per_m is None:
+                el = el.model_copy(
+                    update={
+                        "k_1_per_m": solenoid_field_to_k(
+                            el.field_T, total_e, beam.particle
+                        )
+                    }
+                )
+        elif el.kind in {"hcor", "vcor"}:
+            if el.angle_rad is not None and el.field_integral_T_m is None:
+                el = el.model_copy(update={"field_integral_T_m": el.angle_rad * rho})
+            elif el.field_integral_T_m is not None and el.angle_rad is None:
+                el = el.model_copy(
+                    update={
+                        "angle_rad": corrector_field_integral_to_angle(
+                            el.field_integral_T_m, total_e, beam.particle
                         )
                     }
                 )
@@ -377,7 +426,12 @@ def _build_cheetah_element(
             None,
         )
     if kind == "solenoid":
-        return cheetah.Solenoid(length=L, k=torch.tensor(el.k_1_per_m), name=name), None
+        k = (
+            el.k_1_per_m
+            if el.k_1_per_m is not None
+            else solenoid_field_to_k(el.field_T, total_energy_eV_, particle)
+        )
+        return cheetah.Solenoid(length=L, k=torch.tensor(k), name=name), None
     if kind == "cavity":
         return (
             cheetah.Cavity(
@@ -390,22 +444,30 @@ def _build_cheetah_element(
             None,
         )
     if kind == "hcor":
+        angle = _corrector_angle(el, total_energy_eV_, particle)
         return (
-            cheetah.HorizontalCorrector(
-                length=L, angle=torch.tensor(el.angle_rad), name=name
-            ),
+            cheetah.HorizontalCorrector(length=L, angle=torch.tensor(angle), name=name),
             None,
         )
     if kind == "vcor":
+        angle = _corrector_angle(el, total_energy_eV_, particle)
         return (
-            cheetah.VerticalCorrector(
-                length=L, angle=torch.tensor(el.angle_rad), name=name
-            ),
+            cheetah.VerticalCorrector(length=L, angle=torch.tensor(angle), name=name),
             None,
         )
     if kind in {"monitor", "marker"}:
         return cheetah.Drift(length=L, name=name), None
     raise ValueError(f"Unknown element kind: {kind!r}")
+
+
+def _corrector_angle(el, total_energy_eV_: float, particle: str) -> float:
+    if el.angle_rad is not None:
+        return el.angle_rad
+    if el.field_integral_T_m is not None:
+        return corrector_field_integral_to_angle(
+            el.field_integral_T_m, total_energy_eV_, particle
+        )
+    return 0.0
 
 
 def _twiss_point(beam: Any, s: float) -> TwissPoint:

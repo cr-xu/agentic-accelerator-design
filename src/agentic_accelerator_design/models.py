@@ -154,7 +154,16 @@ class Sextupole(_ElementBase):
 
 class Octupole(_ElementBase):
     kind: Literal["octupole"] = "octupole"
-    k3_1_per_m4: float
+    k3_1_per_m4: float | None = None
+    gradient3_T_per_m3: float | None = None
+
+    @model_validator(mode="after")
+    def needs_strength(self) -> "Octupole":
+        if self.k3_1_per_m4 is None and self.gradient3_T_per_m3 is None:
+            raise ValueError(
+                "Octupole needs either k3_1_per_m4 (normalized) or gradient3_T_per_m3 (physical)"
+            )
+        return self
 
 
 class Dipole(_ElementBase):
@@ -177,7 +186,16 @@ class Dipole(_ElementBase):
 
 class Solenoid(_ElementBase):
     kind: Literal["solenoid"] = "solenoid"
-    k_1_per_m: float
+    k_1_per_m: float | None = None
+    field_T: float | None = None
+
+    @model_validator(mode="after")
+    def needs_strength(self) -> "Solenoid":
+        if self.k_1_per_m is None and self.field_T is None:
+            raise ValueError(
+                "Solenoid needs either k_1_per_m (normalized) or field_T (physical axial B_z)"
+            )
+        return self
 
 
 class Cavity(_ElementBase):
@@ -189,12 +207,14 @@ class Cavity(_ElementBase):
 
 class HorizontalCorrector(_ElementBase):
     kind: Literal["hcor"] = "hcor"
-    angle_rad: float = 0.0
+    angle_rad: float | None = None
+    field_integral_T_m: float | None = None
 
 
 class VerticalCorrector(_ElementBase):
     kind: Literal["vcor"] = "vcor"
-    angle_rad: float = 0.0
+    angle_rad: float | None = None
+    field_integral_T_m: float | None = None
 
 
 class Monitor(_ElementBase):

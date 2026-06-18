@@ -545,7 +545,14 @@ function elementKeyParam(el) {
         k2 ? `k2 = ${k2} m⁻³`   : null,
       );
     }
-    case 'octupole':   return `k3 = ${el.k3_1_per_m4} m⁻⁴`;
+    case 'octupole': {
+      const k3 = fmtParam(el.k3_1_per_m4);
+      const g3 = fmtParam(el.gradient3_T_per_m3);
+      return bothOrEither(
+        g3 ? `G''' = ${g3} T/m³` : null,
+        k3 ? `k3 = ${k3} m⁻⁴`    : null,
+      );
+    }
     case 'dipole': {
       const ang = fmtParam(el.bend_angle_rad != null ? el.bend_angle_rad * 1000 : null);
       const b   = fmtParam(el.field_T);
@@ -554,10 +561,24 @@ function elementKeyParam(el) {
         ang ? `θ = ${ang} mrad`   : null,
       );
     }
-    case 'solenoid':   return `k = ${el.k_1_per_m} m⁻¹`;
+    case 'solenoid': {
+      const k = fmtParam(el.k_1_per_m);
+      const b = fmtParam(el.field_T);
+      return bothOrEither(
+        b ? `B_z = ${b} T`   : null,
+        k ? `k = ${k} m⁻¹`   : null,
+      );
+    }
     case 'cavity':     return `${(el.voltage_V / 1e6).toFixed(2)} MV @ ${(el.frequency_Hz / 1e6).toFixed(1)} MHz`;
     case 'hcor':
-    case 'vcor':       return `${(el.angle_rad * 1e6).toFixed(1)} μrad`;
+    case 'vcor': {
+      const angMicro = fmtParam(el.angle_rad != null ? el.angle_rad * 1e6 : null);
+      const bl       = fmtParam(el.field_integral_T_m);
+      return bothOrEither(
+        bl       ? `B·L = ${bl} T·m`   : null,
+        angMicro ? `${angMicro} μrad`  : null,
+      );
+    }
     default:           return '—';
   }
 }
