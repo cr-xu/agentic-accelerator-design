@@ -22,8 +22,14 @@ _SYSTEM_PROMPT = (
     "space, magnet inventory, and mechanical constraints. Each element is "
     "tagged with a 'kind' discriminator (drift, quadrupole, sextupole, "
     "octupole, dipole, solenoid, cavity, hcor, vcor, monitor, marker). "
-    "Use SI units. Return ONLY a JSON object — no markdown fences, no "
-    "commentary."
+    "Magnet strengths may be expressed in either normalized or physical "
+    "units — populate exactly one of each pair: "
+    "Quadrupole.k1_1_per_m2 OR Quadrupole.gradient_T_per_m; "
+    "Sextupole.k2_1_per_m3 OR Sextupole.gradient2_T_per_m2; "
+    "Dipole.bend_angle_rad OR Dipole.field_T. "
+    "Use the physical form when the user's prompt names a magnetic field or "
+    "gradient; otherwise emit the normalized form. Use SI units throughout. "
+    "Return ONLY a JSON object — no markdown fences, no commentary."
 )
 
 

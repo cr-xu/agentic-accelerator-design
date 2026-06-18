@@ -516,10 +516,19 @@ const ELEMENT_LABEL = {
 
 function elementKeyParam(el) {
   switch (el.kind) {
-    case 'quadrupole': return `k1 = ${el.k1_1_per_m2} m⁻²`;
-    case 'sextupole':  return `k2 = ${el.k2_1_per_m3} m⁻³`;
+    case 'quadrupole':
+      if (el.k1_1_per_m2 != null) return `k1 = ${el.k1_1_per_m2} m⁻²`;
+      if (el.gradient_T_per_m != null) return `G = ${el.gradient_T_per_m} T/m`;
+      return '—';
+    case 'sextupole':
+      if (el.k2_1_per_m3 != null) return `k2 = ${el.k2_1_per_m3} m⁻³`;
+      if (el.gradient2_T_per_m2 != null) return `G'' = ${el.gradient2_T_per_m2} T/m²`;
+      return '—';
     case 'octupole':   return `k3 = ${el.k3_1_per_m4} m⁻⁴`;
-    case 'dipole':     return `θ = ${(el.bend_angle_rad * 1000).toFixed(2)} mrad`;
+    case 'dipole':
+      if (el.bend_angle_rad != null) return `θ = ${(el.bend_angle_rad * 1000).toFixed(2)} mrad`;
+      if (el.field_T != null) return `B = ${el.field_T} T`;
+      return '—';
     case 'solenoid':   return `k = ${el.k_1_per_m} m⁻¹`;
     case 'cavity':     return `${(el.voltage_V / 1e6).toFixed(2)} MV @ ${(el.frequency_Hz / 1e6).toFixed(1)} MHz`;
     case 'hcor':
@@ -530,7 +539,8 @@ function elementKeyParam(el) {
 
 function elementBlockClass(el) {
   if (el.kind === 'quadrupole') {
-    return el.k1_1_per_m2 >= 0 ? 'lat-quad-f' : 'lat-quad-d';
+    const strength = el.k1_1_per_m2 ?? el.gradient_T_per_m;
+    return (strength != null && strength >= 0) ? 'lat-quad-f' : 'lat-quad-d';
   }
   return ELEMENT_CLASS[el.kind] || 'lat-drift';
 }

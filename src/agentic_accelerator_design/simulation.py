@@ -233,7 +233,7 @@ def simulate_design(beam: BeamInput, lattice: LatticeDesign) -> SimulationResult
     warnings: list[str] = []
     elements = []
     for el in lattice.elements:
-        ch_el, warn = _build_cheetah_element(el, cheetah, torch)
+        ch_el, warn = _build_cheetah_element(el, cheetah, torch, total_e, beam.particle)
         elements.append(ch_el)
         if warn:
             warnings.append(warn)
@@ -281,34 +281,49 @@ def simulate_design(beam: BeamInput, lattice: LatticeDesign) -> SimulationResult
     )
 
 
-def _build_cheetah_element(el, cheetah, torch) -> tuple[Any, str | None]:
+def _build_cheetah_element(
+    el, cheetah, torch, total_energy_eV_: float, particle: str
+) -> tuple[Any, str | None]:
     L = torch.tensor(el.length_m)
     name = el.name
     kind = el.kind
     if kind == "drift":
         return cheetah.Drift(length=L, name=name), None
     if kind == "quadrupole":
-        return (
-            cheetah.Quadrupole(length=L, k1=torch.tensor(el.k1_1_per_m2), name=name),
-            None,
+        k1 = (
+            el.k1_1_per_m2
+            if el.k1_1_per_m2 is not None
+            else gradient_to_k1(el.gradient_T_per_m, total_energy_eV_, particle)
         )
+        return cheetah.Quadrupole(length=L, k1=torch.tensor(k1), name=name), None
     if kind == "sextupole":
+        k2 = (
+            el.k2_1_per_m3
+            if el.k2_1_per_m3 is not None
+            else sextupole_gradient_to_k2(
+                el.gradient2_T_per_m2, total_energy_eV_, particle
+            )
+        )
         return (
             cheetah.Sextupole(
-                length=L,
-                k2=torch.tensor(el.k2_1_per_m3),
-                tracking_method="linear",
-                name=name,
+                length=L, k2=torch.tensor(k2), tracking_method="linear", name=name
             ),
             None,
         )
     if kind == "octupole":
         return cheetah.Drift(length=L, name=name), None
     if kind == "dipole":
+        angle = (
+            el.bend_angle_rad
+            if el.bend_angle_rad is not None
+            else field_to_bend_angle(
+                el.field_T, el.length_m, total_energy_eV_, particle
+            )
+        )
         return (
             cheetah.Dipole(
                 length=L,
-                angle=torch.tensor(el.bend_angle_rad),
+                angle=torch.tensor(angle),
                 dipole_e1=torch.tensor(el.edge_angle_in_rad),
                 dipole_e2=torch.tensor(el.edge_angle_out_rad),
                 gap=torch.tensor(el.gap_m),

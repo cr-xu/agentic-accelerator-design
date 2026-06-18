@@ -126,12 +126,30 @@ class Drift(_ElementBase):
 
 class Quadrupole(_ElementBase):
     kind: Literal["quadrupole"] = "quadrupole"
-    k1_1_per_m2: float
+    k1_1_per_m2: float | None = None
+    gradient_T_per_m: float | None = None
+
+    @model_validator(mode="after")
+    def needs_strength(self) -> "Quadrupole":
+        if self.k1_1_per_m2 is None and self.gradient_T_per_m is None:
+            raise ValueError(
+                "Quadrupole needs either k1_1_per_m2 (normalized) or gradient_T_per_m (physical)"
+            )
+        return self
 
 
 class Sextupole(_ElementBase):
     kind: Literal["sextupole"] = "sextupole"
-    k2_1_per_m3: float
+    k2_1_per_m3: float | None = None
+    gradient2_T_per_m2: float | None = None
+
+    @model_validator(mode="after")
+    def needs_strength(self) -> "Sextupole":
+        if self.k2_1_per_m3 is None and self.gradient2_T_per_m2 is None:
+            raise ValueError(
+                "Sextupole needs either k2_1_per_m3 (normalized) or gradient2_T_per_m2 (physical)"
+            )
+        return self
 
 
 class Octupole(_ElementBase):
@@ -141,11 +159,20 @@ class Octupole(_ElementBase):
 
 class Dipole(_ElementBase):
     kind: Literal["dipole"] = "dipole"
-    bend_angle_rad: float
+    bend_angle_rad: float | None = None
+    field_T: float | None = None
     edge_angle_in_rad: float = 0.0
     edge_angle_out_rad: float = 0.0
     gap_m: float = 0.0
     fringe_field_integral: float = 0.0
+
+    @model_validator(mode="after")
+    def needs_bend(self) -> "Dipole":
+        if self.bend_angle_rad is None and self.field_T is None:
+            raise ValueError(
+                "Dipole needs either bend_angle_rad (geometric) or field_T (physical)"
+            )
+        return self
 
 
 class Solenoid(_ElementBase):

@@ -174,6 +174,53 @@ def test_simulate_design_handles_all_element_kinds():
     assert len(result.per_element) == len(lattice.elements) + 1
 
 
+def test_simulate_design_accepts_physical_units_equivalent_to_normalized():
+    pytest.importorskip("cheetah")
+    beam = _proton_beam(beta=2.0)
+    total_e = total_energy_eV(beam.particle, beam.energy_eV)
+    gradient = 0.5
+    k1 = gradient_to_k1(gradient, total_e, beam.particle)
+
+    lat_normalized = LatticeDesign(
+        name="norm",
+        elements=[
+            Drift(name="D1", length_m=0.5),
+            Quadrupole(name="QF", length_m=0.3, k1_1_per_m2=k1),
+            Drift(name="D2", length_m=0.5),
+        ],
+    )
+    lat_physical = LatticeDesign(
+        name="phys",
+        elements=[
+            Drift(name="D1", length_m=0.5),
+            Quadrupole(name="QF", length_m=0.3, gradient_T_per_m=gradient),
+            Drift(name="D2", length_m=0.5),
+        ],
+    )
+
+    r1 = simulate_design(beam, lat_normalized)
+    r2 = simulate_design(beam, lat_physical)
+
+    assert r1.status == "ok" and r2.status == "ok"
+    assert r1.outgoing.beta_x_m == pytest.approx(r2.outgoing.beta_x_m, rel=1e-9)
+    assert r1.outgoing.beta_y_m == pytest.approx(r2.outgoing.beta_y_m, rel=1e-9)
+
+
+def test_quadrupole_validator_rejects_missing_strength():
+    with pytest.raises(Exception):
+        Quadrupole(name="QF", length_m=0.3)
+
+
+def test_dipole_validator_rejects_missing_bend():
+    with pytest.raises(Exception):
+        Dipole(name="B1", length_m=0.5)
+
+
+def test_sextupole_validator_rejects_missing_strength():
+    with pytest.raises(Exception):
+        Sextupole(name="S1", length_m=0.1)
+
+
 def test_simulate_design_detects_diverged_beam():
     pytest.importorskip("cheetah")
     lattice = LatticeDesign(
