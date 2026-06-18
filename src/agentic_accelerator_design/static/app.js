@@ -629,12 +629,12 @@ function renderBetaPlot(points, elements) {
   if (samples.length < 2) return '';
 
   const W = 800, H = 280;
-  const M = { top: 16, right: 16, bottom: 60, left: 52 };
+  const M = { top: 16, right: 16, bottom: 72, left: 56 };
   const innerW = W - M.left - M.right;
   const innerH = H - M.top - M.bottom;
-  const stripH = 20;
-  const stripY = H - stripH - 6;
-  const sAxisY = stripY - 16;
+  const stripH = 18;
+  const stripY = H - 44;
+  const sAxisY = stripY - 4;
 
   const sMin = samples[0].s;
   const sMax = samples[samples.length - 1].s;
@@ -679,7 +679,7 @@ function renderBetaPlot(points, elements) {
     sCursor += len;
   }
 
-  const yAxisLabel = `<text class="sim-plot-axis-title" x="14" y="${(M.top + innerH / 2).toFixed(1)}" text-anchor="middle" transform="rotate(-90, 14, ${(M.top + innerH / 2).toFixed(1)})">β (m)</text>`;
+  const yAxisLabel = `<text class="sim-plot-axis-title" x="16" y="${(M.top + innerH / 2).toFixed(1)}" text-anchor="middle" transform="rotate(-90, 16, ${(M.top + innerH / 2).toFixed(1)})">β (m)</text>`;
   const xAxisLabel = `<text class="sim-plot-axis-title" x="${(M.left + innerW / 2).toFixed(1)}" y="${H - 6}" text-anchor="middle">s (m)</text>`;
 
   const legend = `
@@ -695,7 +695,8 @@ function renderBetaPlot(points, elements) {
     <div class="sim-plot">
       <svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Beta function along s">
         <g class="sim-plot-grid">${grid}</g>
-        <g class="sim-plot-axis">${yLabels}${xLabels}${yAxisLabel}${xAxisLabel}</g>
+        <g class="sim-plot-axis">${yLabels}${xLabels}</g>
+        ${yAxisLabel}${xAxisLabel}
         <polyline class="sim-plot-betax" points="${polyX}"/>
         <polyline class="sim-plot-betay" points="${polyY}"/>
         ${dotsX}${dotsY}
@@ -820,7 +821,7 @@ function collectEdits() {
       return;
     }
     const raw = el.value.trim();
-    if (raw === '') return;  // omit empty fields so Pydantic uses schema defaults
+    if (raw === '') return;
     if (type === 'number') {
       const num = parseFloat(raw);
       if (Number.isNaN(num)) return;
