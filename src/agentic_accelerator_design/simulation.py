@@ -23,6 +23,14 @@ REST_MASS_eV = {
     "positron": 0.51099895e6,
 }
 
+CHARGE_NUMBER = {
+    "proton": 1,
+    "electron": -1,
+    "positron": 1,
+}
+
+_C_GeV_per_T_m = 0.299792458
+
 
 class MissingDependencyError(RuntimeError):
     """Raised when a runtime dependency has not been installed."""
@@ -145,6 +153,44 @@ def total_energy_eV(particle: str, kinetic_eV: float) -> float:
     if rest is None:
         raise ValueError(f"Unknown particle species: {particle!r}")
     return kinetic_eV + rest
+
+
+def momentum_eV_over_c(total_energy_eV: float, particle: str) -> float:
+    rest = REST_MASS_eV.get(particle)
+    if rest is None:
+        raise ValueError(f"Unknown particle species: {particle!r}")
+    p2 = total_energy_eV * total_energy_eV - rest * rest
+    if p2 <= 0:
+        raise ValueError(
+            f"Total energy {total_energy_eV} eV is at or below rest mass for {particle}"
+        )
+    return math.sqrt(p2)
+
+
+def magnetic_rigidity_T_m(total_energy_eV: float, particle: str) -> float:
+    q = CHARGE_NUMBER.get(particle)
+    if q is None:
+        raise ValueError(f"Unknown particle species: {particle!r}")
+    p_GeV = momentum_eV_over_c(total_energy_eV, particle) / 1.0e9
+    return p_GeV / (_C_GeV_per_T_m * abs(q))
+
+
+def gradient_to_k1(
+    gradient_T_per_m: float, total_energy_eV: float, particle: str
+) -> float:
+    return gradient_T_per_m / magnetic_rigidity_T_m(total_energy_eV, particle)
+
+
+def field_to_bend_angle(
+    field_T: float, length_m: float, total_energy_eV: float, particle: str
+) -> float:
+    return field_T * length_m / magnetic_rigidity_T_m(total_energy_eV, particle)
+
+
+def sextupole_gradient_to_k2(
+    gradient2_T_per_m2: float, total_energy_eV: float, particle: str
+) -> float:
+    return gradient2_T_per_m2 / magnetic_rigidity_T_m(total_energy_eV, particle)
 
 
 def simulate_design(beam: BeamInput, lattice: LatticeDesign) -> SimulationResult:

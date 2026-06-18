@@ -26,6 +26,11 @@ from agentic_accelerator_design.simulation import (
     FodoSimulation,
     beta_loss,
     build_simulation_spec,
+    field_to_bend_angle,
+    gradient_to_k1,
+    magnetic_rigidity_T_m,
+    momentum_eV_over_c,
+    sextupole_gradient_to_k2,
     simulate_design,
     total_energy_eV,
 )
@@ -85,6 +90,50 @@ def test_total_energy_adds_species_rest_mass():
 def test_total_energy_rejects_unknown_species():
     with pytest.raises(ValueError):
         total_energy_eV("muon", 1.0e8)
+
+
+def test_momentum_rejects_total_at_or_below_rest_mass():
+    rest = REST_MASS_eV["proton"]
+    with pytest.raises(ValueError):
+        momentum_eV_over_c(rest, "proton")
+
+
+def test_momentum_for_relativistic_proton():
+    total = total_energy_eV("proton", 1.0e8)
+    p = momentum_eV_over_c(total, "proton")
+    expected = math.sqrt(total * total - REST_MASS_eV["proton"] ** 2)
+    assert p == pytest.approx(expected, rel=1e-12)
+
+
+def test_rigidity_matches_textbook_for_1gev_per_c_proton():
+    rest = REST_MASS_eV["proton"]
+    total = math.sqrt(rest * rest + 1.0e9 * 1.0e9)
+    bro = magnetic_rigidity_T_m(total, "proton")
+    assert bro == pytest.approx(1.0 / 0.299792458, rel=1e-9)
+
+
+def test_gradient_to_k1_falls_with_higher_energy():
+    low = total_energy_eV("proton", 1.0e8)
+    high = total_energy_eV("proton", 1.0e10)
+    k1_low = gradient_to_k1(1.0, low, "proton")
+    k1_high = gradient_to_k1(1.0, high, "proton")
+    assert k1_low > k1_high > 0
+
+
+def test_field_to_bend_angle_round_trips_through_rigidity():
+    total = total_energy_eV("proton", 1.0e9)
+    bro = magnetic_rigidity_T_m(total, "proton")
+    angle = field_to_bend_angle(
+        field_T=1.5, length_m=0.4, total_energy_eV=total, particle="proton"
+    )
+    assert angle == pytest.approx(1.5 * 0.4 / bro, rel=1e-12)
+
+
+def test_sextupole_conversion_uses_same_rigidity_as_quad():
+    total = total_energy_eV("proton", 1.0e9)
+    bro = magnetic_rigidity_T_m(total, "proton")
+    k2 = sextupole_gradient_to_k2(10.0, total, "proton")
+    assert k2 == pytest.approx(10.0 / bro, rel=1e-12)
 
 
 def test_simulate_design_drift_only_grows_beta_quadratically():
