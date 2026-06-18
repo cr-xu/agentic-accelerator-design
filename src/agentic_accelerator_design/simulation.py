@@ -193,6 +193,50 @@ def sextupole_gradient_to_k2(
     return gradient2_T_per_m2 / magnetic_rigidity_T_m(total_energy_eV, particle)
 
 
+def augment_lattice_units(beam: BeamInput, lattice: LatticeDesign) -> LatticeDesign:
+    """Return a copy of the lattice with both normalized and physical magnet strengths populated on every quad/sext/dipole."""
+    total_e = total_energy_eV(beam.particle, beam.energy_eV)
+    rho = magnetic_rigidity_T_m(total_e, beam.particle)
+    new_elements = []
+    for el in lattice.elements:
+        if el.kind == "quadrupole":
+            if el.k1_1_per_m2 is not None and el.gradient_T_per_m is None:
+                el = el.model_copy(update={"gradient_T_per_m": el.k1_1_per_m2 * rho})
+            elif el.gradient_T_per_m is not None and el.k1_1_per_m2 is None:
+                el = el.model_copy(
+                    update={
+                        "k1_1_per_m2": gradient_to_k1(
+                            el.gradient_T_per_m, total_e, beam.particle
+                        )
+                    }
+                )
+        elif el.kind == "sextupole":
+            if el.k2_1_per_m3 is not None and el.gradient2_T_per_m2 is None:
+                el = el.model_copy(update={"gradient2_T_per_m2": el.k2_1_per_m3 * rho})
+            elif el.gradient2_T_per_m2 is not None and el.k2_1_per_m3 is None:
+                el = el.model_copy(
+                    update={
+                        "k2_1_per_m3": sextupole_gradient_to_k2(
+                            el.gradient2_T_per_m2, total_e, beam.particle
+                        )
+                    }
+                )
+        elif el.kind == "dipole":
+            length = el.length_m
+            if el.bend_angle_rad is not None and el.field_T is None and length > 0:
+                el = el.model_copy(update={"field_T": el.bend_angle_rad * rho / length})
+            elif el.field_T is not None and el.bend_angle_rad is None:
+                el = el.model_copy(
+                    update={
+                        "bend_angle_rad": field_to_bend_angle(
+                            el.field_T, length, total_e, beam.particle
+                        )
+                    }
+                )
+        new_elements.append(el)
+    return lattice.model_copy(update={"elements": new_elements})
+
+
 def simulate_design(beam: BeamInput, lattice: LatticeDesign) -> SimulationResult:
     """Track BeamInput through the LatticeDesign and return Twiss at every element boundary."""
     try:

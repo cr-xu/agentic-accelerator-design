@@ -514,21 +514,46 @@ const ELEMENT_LABEL = {
   hcor: 'H-cor', vcor: 'V-cor', monitor: 'BPM', marker: 'Marker',
 };
 
+function fmtParam(v) {
+  if (v == null || !Number.isFinite(v)) return null;
+  if (v === 0) return '0';
+  const a = Math.abs(v);
+  if (a < 0.01 || a >= 10000) return v.toExponential(2);
+  return Number(v.toPrecision(4)).toString();
+}
+
+function bothOrEither(physical, normalized) {
+  const parts = [normalized, physical].filter(Boolean);
+  return parts.length ? parts.join(' · ') : '—';
+}
+
 function elementKeyParam(el) {
   switch (el.kind) {
-    case 'quadrupole':
-      if (el.k1_1_per_m2 != null) return `k1 = ${el.k1_1_per_m2} m⁻²`;
-      if (el.gradient_T_per_m != null) return `G = ${el.gradient_T_per_m} T/m`;
-      return '—';
-    case 'sextupole':
-      if (el.k2_1_per_m3 != null) return `k2 = ${el.k2_1_per_m3} m⁻³`;
-      if (el.gradient2_T_per_m2 != null) return `G'' = ${el.gradient2_T_per_m2} T/m²`;
-      return '—';
+    case 'quadrupole': {
+      const k1 = fmtParam(el.k1_1_per_m2);
+      const g = fmtParam(el.gradient_T_per_m);
+      return bothOrEither(
+        g  ? `G = ${g} T/m`  : null,
+        k1 ? `k1 = ${k1} m⁻²` : null,
+      );
+    }
+    case 'sextupole': {
+      const k2 = fmtParam(el.k2_1_per_m3);
+      const g2 = fmtParam(el.gradient2_T_per_m2);
+      return bothOrEither(
+        g2 ? `G'' = ${g2} T/m²` : null,
+        k2 ? `k2 = ${k2} m⁻³`   : null,
+      );
+    }
     case 'octupole':   return `k3 = ${el.k3_1_per_m4} m⁻⁴`;
-    case 'dipole':
-      if (el.bend_angle_rad != null) return `θ = ${(el.bend_angle_rad * 1000).toFixed(2)} mrad`;
-      if (el.field_T != null) return `B = ${el.field_T} T`;
-      return '—';
+    case 'dipole': {
+      const ang = fmtParam(el.bend_angle_rad != null ? el.bend_angle_rad * 1000 : null);
+      const b   = fmtParam(el.field_T);
+      return bothOrEither(
+        b   ? `B = ${b} T`        : null,
+        ang ? `θ = ${ang} mrad`   : null,
+      );
+    }
     case 'solenoid':   return `k = ${el.k_1_per_m} m⁻¹`;
     case 'cavity':     return `${(el.voltage_V / 1e6).toFixed(2)} MV @ ${(el.frequency_Hz / 1e6).toFixed(1)} MHz`;
     case 'hcor':

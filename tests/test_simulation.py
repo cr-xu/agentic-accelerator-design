@@ -24,6 +24,7 @@ from agentic_accelerator_design.models import (
 from agentic_accelerator_design.simulation import (
     REST_MASS_eV,
     FodoSimulation,
+    augment_lattice_units,
     beta_loss,
     build_simulation_spec,
     field_to_bend_angle,
@@ -219,6 +220,54 @@ def test_dipole_validator_rejects_missing_bend():
 def test_sextupole_validator_rejects_missing_strength():
     with pytest.raises(Exception):
         Sextupole(name="S1", length_m=0.1)
+
+
+def test_augment_lattice_fills_missing_physical_for_quad_emitted_normalized():
+    beam = _proton_beam()
+    total_e = total_energy_eV(beam.particle, beam.energy_eV)
+    rho = magnetic_rigidity_T_m(total_e, beam.particle)
+    lat = LatticeDesign(
+        name="t",
+        elements=[Quadrupole(name="QF", length_m=0.3, k1_1_per_m2=0.7)],
+    )
+
+    out = augment_lattice_units(beam, lat)
+
+    q = out.elements[0]
+    assert q.k1_1_per_m2 == 0.7
+    assert q.gradient_T_per_m == pytest.approx(0.7 * rho, rel=1e-12)
+
+
+def test_augment_lattice_fills_missing_normalized_for_dipole_emitted_physical():
+    beam = _proton_beam()
+    total_e = total_energy_eV(beam.particle, beam.energy_eV)
+    expected_angle = field_to_bend_angle(0.5, 0.4, total_e, beam.particle)
+    lat = LatticeDesign(
+        name="t",
+        elements=[Dipole(name="B1", length_m=0.4, field_T=0.5)],
+    )
+
+    out = augment_lattice_units(beam, lat)
+
+    d = out.elements[0]
+    assert d.field_T == 0.5
+    assert d.bend_angle_rad == pytest.approx(expected_angle, rel=1e-12)
+
+
+def test_augment_lattice_leaves_already_dual_populated_elements_alone():
+    beam = _proton_beam()
+    lat = LatticeDesign(
+        name="t",
+        elements=[
+            Quadrupole(name="QF", length_m=0.3, k1_1_per_m2=0.7, gradient_T_per_m=1.0),
+        ],
+    )
+
+    out = augment_lattice_units(beam, lat)
+
+    q = out.elements[0]
+    assert q.k1_1_per_m2 == 0.7
+    assert q.gradient_T_per_m == 1.0
 
 
 def test_simulate_design_detects_diverged_beam():

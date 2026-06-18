@@ -22,7 +22,7 @@ from .config import resolve_report_llm_config
 from .models import LatticeDesign, ParsedRequirements, SimulationResult
 from .parser import parse_requirements
 from .planner import design_lattice
-from .simulation import simulate_design
+from .simulation import augment_lattice_units, simulate_design
 
 _FRIENDLY_LABELS = {
     "summary": "Summary",
@@ -287,6 +287,7 @@ def _design_step(run: Run) -> None:
         design = design_lattice(run.confirmed_requirements, config)
     finally:
         run.push("thinking", {"active": False})
+    design = augment_lattice_units(run.confirmed_requirements.beam, design)
     run.lattice_design = design
     run.push("step", {"step": "step-planner", "status": "done"})
     run.push("section", {"id": "sec-lattice"})
