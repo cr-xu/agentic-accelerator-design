@@ -285,15 +285,22 @@ function resetUI() {
   stepRunning('step-prompt');
 }
 
-function onPipelineEnd() {
+function onPipelineEnd({ unlockPrompt = true } = {}) {
   if (state.sseSource) {
     state.sseSource.close();
     state.sseSource = null;
   }
   state.runId = null;
-  setRunning(false);
-  setPromptLocked(false);
   hideThinking();
+  if (unlockPrompt) {
+    setRunning(false);
+    setPromptLocked(false);
+  } else {
+    document.getElementById('btn-run').disabled = true;
+    document.getElementById('btn-stop').disabled = true;
+    document.getElementById('btn-example').classList.add('hidden');
+    document.getElementById('btn-edit').classList.add('hidden');
+  }
 }
 
 function connectSSE(runId) {
@@ -386,7 +393,7 @@ function connectSSE(runId) {
       state.mode = 'done';
       applyMode();
     }
-    onPipelineEnd();
+    onPipelineEnd({ unlockPrompt: false });
   });
 
   src.onerror = () => {
