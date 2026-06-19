@@ -4,6 +4,8 @@ const state = {
   lastPrompt: '',
   lastLattice: null,
   mode: 'edit',
+  optimizationProblem: null,
+  optimizationIterations: [],
 };
 
 const STEPS = [
@@ -200,9 +202,13 @@ async function editParsed() {
   hideThinking();
   hideSection('sec-lattice');
   hideSection('sec-simulation');
+  hideSection('sec-optimization');
   stepReset('step-confirm');
   stepReset('step-planner');
   stepReset('step-sim');
+  stepReset('step-optimizer');
+  state.optimizationProblem = null;
+  state.optimizationIterations = [];
   state.mode = 'edit';
   applyMode();
 }
@@ -255,6 +261,8 @@ function resetUI() {
   clearError();
   hideThinking();
   state.mode = 'edit';
+  state.optimizationProblem = null;
+  state.optimizationIterations = [];
   applyMode();
   STEPS.forEach(stepReset);
   SECTIONS.forEach(s => s === 'sec-prompt' ? showSection(s) : hideSection(s));
@@ -311,6 +319,25 @@ function connectSSE(runId) {
 
   src.addEventListener('simulation', e => {
     renderSimulation(JSON.parse(e.data));
+  });
+
+  src.addEventListener('optimization_problem', e => {
+    state.optimizationProblem = JSON.parse(e.data);
+    state.optimizationIterations = [];
+    renderOptimization({ status: 'running' });
+  });
+
+  src.addEventListener('optimization_iter', e => {
+    state.optimizationIterations.push(JSON.parse(e.data));
+    renderOptimization({ status: 'running' });
+  });
+
+  src.addEventListener('optimization', e => {
+    renderOptimization({ status: 'final', result: JSON.parse(e.data) });
+  });
+
+  src.addEventListener('optimization_skipped', e => {
+    renderOptimizationSkipped(JSON.parse(e.data).reason);
   });
 
   src.addEventListener('restart', e => {
@@ -830,6 +857,182 @@ function renderPerElementTable(points, elements) {
       <tbody>${rows}</tbody>
     </table>
   `;
+}
+
+function renderOptimization({ status, result }) {
+  const body = document.getElementById('optimization-body');
+  const problem = state.optimizationProblem;
+  const iterations = state.optimizationIterations;
+  const final = status === 'final' ? result : null;
+  const ok = final ? final.status === 'ok' : false;
+  const total = final ? final.total_iterations : (iterations[iterations.length - 1]?.total ?? null);
+  const bestLoss = final ? final.best_loss : (iterations[iterations.length - 1]?.best_loss ?? null);
+  const bestParams = final ? final.best_params : (iterations[iterations.length - 1]?.best_params ?? null);
+  const initialLoss = iterations[0]?.loss ?? final?.initial_loss ?? null;
+
+  const badge = final
+    ? (ok
+        ? '<span class="badge badge-success">Converged</span>'
+        : '<span class="badge badge-failure">Failed</span>')
+    : '<span class="badge badge-running">Running</span>';
+
+  const progress = total && iterations.length
+    ? `<span class="opt-progress">${iterations.length} / ${total} evaluations</span>`
+    : '';
+
+  const errorBlock = final && final.error
+    ? `<div class="sim-error">${esc(final.error)}</div>`
+    : '';
+
+  const objective = problem
+    ? `<p class="opt-objective"><strong>Objective:</strong> ${esc(problem.objective_description)}</p>`
+    : '';
+
+  body.innerHTML = `
+    <div class="sim-status">${badge}${progress}</div>
+    ${objective}
+    ${errorBlock}
+    ${renderLossChart(iterations, initialLoss, bestLoss)}
+    ${renderOptimizationSummary(initialLoss, bestLoss, iterations.length)}
+    ${renderVariableTable(problem, bestParams)}
+  `;
+}
+
+function renderOptimizationSkipped(reason) {
+  const body = document.getElementById('optimization-body');
+  body.innerHTML = `
+    <div class="sim-status">
+      <span class="badge badge-failure">Skipped</span>
+      <span>${esc(reason || 'Nothing to optimize in this lattice.')}</span>
+    </div>
+  `;
+  showSection('sec-optimization');
+}
+
+function renderLossChart(iterations, initialLoss, bestLoss) {
+  const samples = iterations
+    .map(it => ({ i: it.i, loss: it.loss, best: it.best_loss }))
+    .filter(p => Number.isFinite(p.i) && Number.isFinite(p.loss));
+  if (samples.length < 1) {
+    return '<div class="opt-chart-empty">Waiting for first evaluation…</div>';
+  }
+
+  const W = 800, H = 240;
+  const M = { top: 16, right: 16, bottom: 44, left: 56 };
+  const innerW = W - M.left - M.right;
+  const innerH = H - M.top - M.bottom;
+
+  const iMax = Math.max(samples[samples.length - 1].i, 1);
+  const losses = samples.flatMap(s => [s.loss, s.best].filter(Number.isFinite));
+  const lossMax = niceCeil(Math.max(...losses) * 1.05);
+  const lossMin = 0;
+  const x = i => M.left + (i / iMax) * innerW;
+  const y = l => M.top + innerH - ((l - lossMin) / Math.max(1e-12, lossMax - lossMin)) * innerH;
+
+  const lossPoly = samples.map(p => `${x(p.i).toFixed(1)},${y(p.loss).toFixed(1)}`).join(' ');
+  const bestSeries = samples.filter(p => Number.isFinite(p.best));
+  const bestPoly = bestSeries.map(p => `${x(p.i).toFixed(1)},${y(p.best).toFixed(1)}`).join(' ');
+
+  const lossDots = samples.map(p =>
+    `<circle cx="${x(p.i).toFixed(1)}" cy="${y(p.loss).toFixed(1)}" r="2.5" class="opt-plot-dot"><title>iter ${p.i} · loss = ${p.loss.toExponential(3)}</title></circle>`,
+  ).join('');
+
+  const yTicks = niceTicks(lossMin, lossMax, 4);
+  const grid = yTicks.map(t =>
+    `<line x1="${M.left}" x2="${M.left + innerW}" y1="${y(t).toFixed(1)}" y2="${y(t).toFixed(1)}"/>`,
+  ).join('');
+  const yLabels = yTicks.map(t =>
+    `<text x="${M.left - 6}" y="${(y(t) + 3).toFixed(1)}" text-anchor="end">${formatTick(t)}</text>`,
+  ).join('');
+
+  const xTicks = niceTicks(0, iMax, Math.min(8, iMax + 1));
+  const xLabels = xTicks.map(t =>
+    `<text x="${x(t).toFixed(1)}" y="${(H - 24).toFixed(1)}" text-anchor="middle">${Math.round(t)}</text>`,
+  ).join('');
+
+  const initialMarker = Number.isFinite(initialLoss)
+    ? `<line x1="${M.left}" x2="${M.left + innerW}" y1="${y(initialLoss).toFixed(1)}" y2="${y(initialLoss).toFixed(1)}" class="opt-plot-initial"><title>Planner's initial loss = ${initialLoss.toExponential(3)}</title></line>`
+    : '';
+
+  const yAxisLabel = `<text class="sim-plot-axis-title" x="16" y="${(M.top + innerH / 2).toFixed(1)}" text-anchor="middle" transform="rotate(-90, 16, ${(M.top + innerH / 2).toFixed(1)})">loss</text>`;
+  const xAxisLabel = `<text class="sim-plot-axis-title" x="${(M.left + innerW / 2).toFixed(1)}" y="${H - 4}" text-anchor="middle">iteration</text>`;
+
+  const legend = `
+    <g class="sim-plot-legend" transform="translate(${M.left + 8}, ${M.top + 4})">
+      <line x1="0" y1="6" x2="14" y2="6" class="opt-plot-loss"/>
+      <text x="20" y="9">per iter</text>
+      <line x1="74" y1="6" x2="88" y2="6" class="opt-plot-best"/>
+      <text x="94" y="9">best so far</text>
+      <line x1="160" y1="6" x2="174" y2="6" class="opt-plot-initial"/>
+      <text x="180" y="9">initial</text>
+    </g>
+  `;
+
+  return `
+    <div class="sim-plot">
+      <svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Optimization loss vs iteration">
+        <g class="sim-plot-grid">${grid}</g>
+        <g class="sim-plot-axis">${yLabels}${xLabels}</g>
+        ${yAxisLabel}${xAxisLabel}
+        ${initialMarker}
+        <polyline class="opt-plot-loss" points="${lossPoly}"/>
+        ${bestPoly ? `<polyline class="opt-plot-best" points="${bestPoly}"/>` : ''}
+        ${lossDots}
+        ${legend}
+      </svg>
+    </div>
+  `;
+}
+
+function renderOptimizationSummary(initialLoss, bestLoss, evals) {
+  if (initialLoss == null && bestLoss == null) return '';
+  const improvement = Number.isFinite(initialLoss) && Number.isFinite(bestLoss) && initialLoss > 0
+    ? (1 - bestLoss / initialLoss) * 100
+    : null;
+  const cells = [
+    { label: 'Evaluations', value: String(evals) },
+    { label: 'Initial loss', value: fmtLoss(initialLoss) },
+    { label: 'Best loss',    value: fmtLoss(bestLoss) },
+    { label: 'Improvement',  value: improvement == null ? '—' : `${improvement.toFixed(1)} %` },
+  ];
+  return `
+    <div class="opt-summary">
+      ${cells.map(c => `<div class="opt-summary-cell"><div class="opt-summary-label">${c.label}</div><div class="opt-summary-value">${c.value}</div></div>`).join('')}
+    </div>
+  `;
+}
+
+function renderVariableTable(problem, bestParams) {
+  if (!problem) return '';
+  const names = Object.keys(problem.variables);
+  if (!names.length) return '';
+  const rows = names.map(name => {
+    const v = problem.variables[name];
+    const best = bestParams ? bestParams[name] : null;
+    return `<tr>
+      <td><code>${esc(name)}</code></td>
+      <td>${fmtParam(v.initial)}</td>
+      <td>${best == null ? '—' : fmtParam(best)}</td>
+      <td>[${fmtParam(v.lower)}, ${fmtParam(v.upper)}]</td>
+    </tr>`;
+  }).join('');
+  return `
+    <details class="sim-details" open>
+      <summary>Tuned variables (${names.length})</summary>
+      <table class="opt-vars">
+        <thead><tr><th>Variable</th><th>Initial</th><th>Best</th><th>Bounds</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </details>
+  `;
+}
+
+function fmtLoss(v) {
+  if (v == null || !Number.isFinite(v)) return '—';
+  if (v === 0) return '0';
+  const a = Math.abs(v);
+  if (a < 0.001 || a >= 1000) return v.toExponential(3);
+  return v.toPrecision(4);
 }
 
 function niceTicks(min, max, count) {

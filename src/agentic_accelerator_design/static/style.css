@@ -427,6 +427,85 @@ circle.sim-plot-dot-y { fill: var(--red); }
 .sim-table td:first-child { text-align: left; }
 .sim-table tbody tr:last-child td { border-bottom: none; }
 
+/* ── Optimization card ───────────────────────────────────────────────────── */
+.opt-progress { font-variant-numeric: tabular-nums; }
+.opt-objective {
+  margin: 0 0 12px;
+  font-size: 13px;
+  color: var(--text);
+}
+.opt-objective strong { color: var(--text-muted); font-weight: 600; margin-right: 6px; }
+
+polyline.opt-plot-loss { stroke: var(--text-muted); stroke-width: 1; fill: none; opacity: .55; }
+polyline.opt-plot-best { stroke: var(--blue); stroke-width: 2; fill: none; }
+line.opt-plot-loss     { stroke: var(--text-muted); stroke-width: 1; opacity: .55; }
+line.opt-plot-best     { stroke: var(--blue); stroke-width: 2; }
+line.opt-plot-initial  { stroke: var(--red); stroke-width: 1; stroke-dasharray: 4 3; opacity: .7; }
+circle.opt-plot-dot    { fill: var(--text-muted); opacity: .55; }
+.opt-chart-empty {
+  padding: 30px;
+  text-align: center;
+  color: var(--text-muted);
+  font-size: 13px;
+  background: var(--surface);
+  border: 1px dashed var(--border);
+  border-radius: var(--radius);
+  margin-bottom: 14px;
+}
+
+.opt-summary {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 1px;
+  background: var(--border);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  margin: 14px 0;
+  overflow: hidden;
+}
+.opt-summary-cell {
+  background: var(--surface);
+  padding: 10px 12px;
+}
+.opt-summary-label {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: .04em;
+  color: var(--text-muted);
+  margin-bottom: 2px;
+}
+.opt-summary-value {
+  font-size: 15px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+
+.opt-vars {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.opt-vars th {
+  text-align: right;
+  padding: 6px 10px;
+  font-weight: 600;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: .04em;
+  color: var(--text-muted);
+  border-bottom: 1px solid var(--border);
+}
+.opt-vars th:first-child { text-align: left; }
+.opt-vars td {
+  text-align: right;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--bg);
+}
+.opt-vars td:first-child { text-align: left; }
+.opt-vars tbody tr:last-child td { border-bottom: none; }
+.opt-vars code { font-family: ui-monospace, monospace; font-size: 12px; }
+
 /* ── Error banner ───────────────────────────────────────────────────────── */
 .error-banner {
   background: var(--red-lt);

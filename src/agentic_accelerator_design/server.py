@@ -322,18 +322,18 @@ def _optimization_step(run: Run) -> None:
     assert run.confirmed_requirements is not None
     assert run.lattice_design is not None
     if run.simulation_result is None or run.simulation_result.status != "ok":
-        run.push("step", {"step": "step-opt", "status": "skipped"})
+        run.push("step", {"step": "step-optimizer", "status": "skipped"})
         return
     try:
         problem = build_optimization_problem(
             run.lattice_design, run.confirmed_requirements
         )
     except ValueError as exc:
-        run.push("step", {"step": "step-opt", "status": "skipped"})
+        run.push("step", {"step": "step-optimizer", "status": "skipped"})
         run.push("optimization_skipped", {"reason": str(exc)})
         return
     run.optimization_problem = problem
-    run.push("step", {"step": "step-opt", "status": "running"})
+    run.push("step", {"step": "step-optimizer", "status": "running"})
     run.push("section", {"id": "sec-optimization"})
     run.push("optimization_problem", problem.model_dump(mode="json"))
 
@@ -350,9 +350,9 @@ def _optimization_step(run: Run) -> None:
     )
     run.optimization_result = result
     if result.status == "ok":
-        run.push("step", {"step": "step-opt", "status": "done"})
+        run.push("step", {"step": "step-optimizer", "status": "done"})
     else:
-        run.push("step", {"step": "step-opt", "status": "error"})
+        run.push("step", {"step": "step-optimizer", "status": "error"})
     run.push("optimization", result.model_dump(mode="json"))
 
 
