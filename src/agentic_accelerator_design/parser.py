@@ -22,8 +22,12 @@ _SYSTEM_PROMPT = (
     "'notes.lattice' for topology, available space, magnet inventory, or "
     "mechanical constraints, and 'notes.goal' for what success looks like "
     "(e.g. 'minimize horizontal emittance growth', 'maximize transmission'). "
-    "Set 'objective' to a short phrase summarizing the goal. Return ONLY a "
-    "JSON object — no markdown fences, no commentary."
+    "Set 'objective' to a short phrase summarizing the goal. If the user "
+    "names a count of optimization trials / evaluations / iterations / loops "
+    "(e.g. 'run 50 trials', '30 iterations', 'optimize for 100 evaluations'), "
+    "set 'optimization_budget' to that integer; otherwise leave it null and "
+    "the system will choose. Return ONLY a JSON object — no markdown fences, "
+    "no commentary."
 )
 
 

@@ -1,0 +1,122 @@
+import asyncio
+import threading
+
+import pytest
+
+from agentic_accelerator_design.models import (
+    BeamInput,
+    Drift,
+    LatticeDesign,
+    NotesBundle,
+    ParsedRequirements,
+    Quadrupole,
+    SimulationResult,
+    TargetTwiss,
+    TwissPlane,
+    TwissPoint,
+)
+from agentic_accelerator_design.server import Run, _budget_step
+
+
+def _twiss(beta: float = 10.0) -> TwissPoint:
+    return TwissPoint(
+        s_m=0.0, beta_x_m=beta, alpha_x=0.0, beta_y_m=beta, alpha_y=0.0,
+        sigma_x_m=0.0, sigma_y_m=0.0, energy_eV=1.0e9,
+    )
+
+
+def _make_run(
+    parsed_budget: int | None = None,
+    sim_status: str = "ok",
+) -> Run:
+    loop = asyncio.new_event_loop()
+    threading.Thread(target=loop.run_forever, daemon=True).start()
+    run = Run(run_id="r", loop=loop, prompt="x")
+    run.confirmed_requirements = ParsedRequirements(
+        summary="x",
+        beam=BeamInput(
+            particle="electron", energy_eV=1.0e9,
+            twiss_x=TwissPlane(beta_m=10.0), twiss_y=TwissPlane(beta_m=10.0),
+            emittance_x_normalized_m_rad=1.0e-6,
+            emittance_y_normalized_m_rad=1.0e-6,
+        ),
+        target=TargetTwiss(beta_x_m=3.0, beta_y_m=3.0),
+        notes=NotesBundle(),
+        optimization_budget=parsed_budget,
+    )
+    run.lattice_design = LatticeDesign(
+        name="L",
+        elements=[
+            Quadrupole(name="QF", length_m=0.2, k1_1_per_m2=1.0),
+            Quadrupole(name="QD", length_m=0.2, k1_1_per_m2=-1.0),
+        ],
+    )
+    run.simulation_result = SimulationResult(
+        status=sim_status,
+        incoming=_twiss(), outgoing=_twiss(), per_element=[_twiss()],
+        total_length_m=0.4,
+    )
+    return run
+
+
+def test_budget_step_waits_then_resumes_with_user_value():
+    run = _make_run()
+    result_holder: dict = {}
+
+    def worker():
+        result_holder["proceed"] = _budget_step(run)
+
+    t = threading.Thread(target=worker)
+    t.start()
+
+    assert not t.join(timeout=0.3) and t.is_alive()
+    run.budget_value = 42
+    run.budget_event.set()
+    t.join(timeout=2.0)
+    assert not t.is_alive()
+    assert result_holder["proceed"] is True
+    assert run.budget_value == 42
+
+
+def test_budget_step_falls_back_to_suggested_when_user_signals_without_value():
+    run = _make_run()
+
+    def worker():
+        _budget_step(run)
+
+    t = threading.Thread(target=worker)
+    t.start()
+    run.budget_event.set()
+    t.join(timeout=2.0)
+    assert not t.is_alive()
+    assert run.budget_value == 20
+
+
+def test_budget_step_returns_false_when_stop_event_fires():
+    run = _make_run()
+    result_holder: dict = {}
+
+    def worker():
+        result_holder["proceed"] = _budget_step(run)
+
+    t = threading.Thread(target=worker)
+    t.start()
+    run.stop_event.set()
+    t.join(timeout=2.0)
+    assert not t.is_alive()
+    assert result_holder["proceed"] is False
+
+
+def test_budget_step_skips_when_simulation_failed():
+    run = _make_run(sim_status="failed")
+
+    assert _budget_step(run) is False
+
+
+def test_budget_step_skips_when_no_tunable_quads():
+    run = _make_run()
+    run.lattice_design = LatticeDesign(
+        name="L", elements=[Drift(name="D1", length_m=1.0)]
+    )
+
+    assert _budget_step(run) is False

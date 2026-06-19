@@ -10,12 +10,12 @@ const state = {
 
 const STEPS = [
   'step-prompt', 'step-parser', 'step-confirm',
-  'step-planner', 'step-sim', 'step-optimizer', 'step-reporter',
+  'step-planner', 'step-sim', 'step-budget', 'step-optimizer', 'step-reporter',
 ];
 
 const SECTIONS = [
   'sec-prompt', 'sec-requirements', 'sec-lattice', 'sec-simulation',
-  'sec-optimization', 'sec-results',
+  'sec-opt-budget', 'sec-optimization', 'sec-results',
 ];
 
 function showSection(id) {
@@ -202,10 +202,12 @@ async function editParsed() {
   hideThinking();
   hideSection('sec-lattice');
   hideSection('sec-simulation');
+  hideSection('sec-opt-budget');
   hideSection('sec-optimization');
   stepReset('step-confirm');
   stepReset('step-planner');
   stepReset('step-sim');
+  stepReset('step-budget');
   stepReset('step-optimizer');
   state.optimizationProblem = null;
   state.optimizationIterations = [];
@@ -319,6 +321,18 @@ function connectSSE(runId) {
 
   src.addEventListener('simulation', e => {
     renderSimulation(JSON.parse(e.data));
+  });
+
+  src.addEventListener('budget_pending', e => {
+    renderBudgetCard(JSON.parse(e.data));
+  });
+
+  src.addEventListener('budget_set', e => {
+    const data = JSON.parse(e.data);
+    const card = document.getElementById('budget-body');
+    if (card) {
+      card.innerHTML = `<div class="opt-budget-locked">Optimization budget set to <strong>${data.budget}</strong> evaluations.</div>`;
+    }
   });
 
   src.addEventListener('optimization_problem', e => {
@@ -857,6 +871,58 @@ function renderPerElementTable(points, elements) {
       <tbody>${rows}</tbody>
     </table>
   `;
+}
+
+function renderBudgetCard({ suggested, parsed_from_prompt, num_variables, objective_description }) {
+  const body = document.getElementById('budget-body');
+  const fromPrompt = parsed_from_prompt != null;
+  const source = fromPrompt
+    ? `You asked for <strong>${parsed_from_prompt}</strong> evaluations in the prompt.`
+    : `AI suggests <strong>${suggested}</strong> evaluations for ${num_variables} tunable variable${num_variables === 1 ? '' : 's'}.`;
+
+  body.innerHTML = `
+    <p class="opt-budget-source">${source}</p>
+    <p class="opt-budget-objective"><strong>Objective:</strong> ${esc(objective_description)}</p>
+    <div class="opt-budget-form">
+      <label for="budget-input">Evaluations</label>
+      <input id="budget-input" type="number" min="2" max="500" step="1" value="${suggested}">
+      <button class="btn btn-primary" id="btn-start-opt">▶ Start Optimization</button>
+    </div>
+    <p class="opt-budget-hint">Roughly 20% will be random seed points and 80% Bayesian. More evaluations → tighter convergence but longer runtime.</p>
+  `;
+  document.getElementById('btn-start-opt').addEventListener('click', submitBudget);
+  document.getElementById('budget-input').focus();
+  document.getElementById('budget-input').addEventListener('keydown', e => {
+    if (e.key === 'Enter') submitBudget();
+  });
+}
+
+async function submitBudget() {
+  const input = document.getElementById('budget-input');
+  const btn = document.getElementById('btn-start-opt');
+  if (!input || !btn || !state.runId) return;
+  const budget = parseInt(input.value, 10);
+  if (!Number.isFinite(budget) || budget < 2 || budget > 500) {
+    showError('Budget must be an integer between 2 and 500.');
+    return;
+  }
+  btn.disabled = true;
+  input.disabled = true;
+  try {
+    const res = await fetch('/api/set_budget', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ run_id: state.runId, budget }),
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body.detail || `Set budget failed (HTTP ${res.status})`);
+    }
+  } catch (e) {
+    showError(e.message || 'Failed to set budget.');
+    btn.disabled = false;
+    input.disabled = false;
+  }
 }
 
 function renderOptimization({ status, result }) {

@@ -116,6 +116,20 @@ def _default_bounds(initial: float) -> tuple[float, float]:
     return (-2.0 * magnitude, 2.0 * magnitude)
 
 
+def suggest_budget(problem: OptimizationProblem) -> int:
+    """Default total evaluation count when the user didn't specify one."""
+    n = len(problem.variables)
+    return max(20, min(100, 10 * n))
+
+
+def split_budget(total: int) -> tuple[int, int]:
+    """Split a total budget into (random_evaluations, bayes_evaluations)."""
+    total = max(2, total)
+    random = max(2, total // 5)
+    bayes = max(1, total - random)
+    return random, bayes
+
+
 def _has_any_target(target: TargetTwiss) -> bool:
     return any(
         getattr(target, f) is not None

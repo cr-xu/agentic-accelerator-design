@@ -25,6 +25,8 @@ from agentic_accelerator_design.optimization import (
     evaluate_loss,
     problem_to_xopt_vocs,
     run_optimization,
+    split_budget,
+    suggest_budget,
 )
 from agentic_accelerator_design.simulation import build_simulation_spec
 
@@ -370,3 +372,42 @@ def test_run_optimization_stop_event_breaks_bayes_loop():
     )
 
     assert result.total_iterations < 1 + 2 + 20
+
+
+def test_suggest_budget_scales_with_variable_count():
+    one_quad = LatticeDesign(
+        name="L", elements=[Quadrupole(name="Q1", length_m=0.2, k1_1_per_m2=1.0)]
+    )
+    many_quads = LatticeDesign(
+        name="L",
+        elements=[
+            Quadrupole(name=f"Q{i}", length_m=0.2, k1_1_per_m2=1.0) for i in range(15)
+        ],
+    )
+
+    assert suggest_budget(build_optimization_problem(one_quad, _requirements())) == 20
+    assert suggest_budget(build_optimization_problem(_two_quad_lattice(), _requirements())) == 20
+    assert suggest_budget(build_optimization_problem(many_quads, _requirements())) == 100
+
+
+def test_split_budget_reserves_a_fraction_for_random_seeding():
+    assert split_budget(20) == (4, 16)
+    assert split_budget(50) == (10, 40)
+    assert split_budget(2) == (2, 1)
+
+
+def test_parsed_requirements_accepts_optimization_budget():
+    reqs = ParsedRequirements(
+        summary="x",
+        beam=_beam(),
+        optimization_budget=42,
+    )
+
+    assert reqs.optimization_budget == 42
+
+
+def test_parsed_requirements_rejects_nonsense_budget():
+    with pytest.raises(ValueError):
+        ParsedRequirements(summary="x", beam=_beam(), optimization_budget=0)
+    with pytest.raises(ValueError):
+        ParsedRequirements(summary="x", beam=_beam(), optimization_budget=1000)

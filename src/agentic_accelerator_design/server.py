@@ -26,7 +26,12 @@ from .models import (
     ParsedRequirements,
     SimulationResult,
 )
-from .optimization import build_optimization_problem, run_optimization
+from .optimization import (
+    build_optimization_problem,
+    run_optimization,
+    split_budget,
+    suggest_budget,
+)
 from .parser import parse_requirements
 from .planner import design_lattice
 from .simulation import augment_lattice_units, simulate_design
@@ -102,6 +107,8 @@ class Run:
         self.simulation_result: SimulationResult | None = None
         self.optimization_problem: OptimizationProblem | None = None
         self.optimization_result: OptimizationResult | None = None
+        self.budget_event = threading.Event()
+        self.budget_value: int | None = None
 
     def push(self, event: str, data: object | None = None) -> None:
         """Safe to call from any thread."""
@@ -150,6 +157,11 @@ class StartRequest(BaseModel):
 
 class RunIdRequest(BaseModel):
     run_id: str
+
+
+class BudgetRequest(BaseModel):
+    run_id: str
+    budget: int
 
 
 def _get_run(run_id: str) -> Run:
@@ -214,8 +226,21 @@ async def api_start(req: StartRequest):
 async def api_stop(req: RunIdRequest):
     run = _get_run(req.run_id)
     run.stop_event.set()
+    run.budget_event.set()
     run.push("restart", {"prompt": run.prompt})
     run.close()
+    return {"ok": True}
+
+
+@app.post("/api/set_budget")
+async def api_set_budget(req: BudgetRequest):
+    run = _get_run(req.run_id)
+    if not (1 <= req.budget <= 500):
+        raise HTTPException(
+            status_code=400, detail="Budget must be between 1 and 500."
+        )
+    run.budget_value = req.budget
+    run.budget_event.set()
     return {"ok": True}
 
 
@@ -266,7 +291,8 @@ def _run_pipeline(run: Run, prefilled: ParsedRequirements | None) -> None:
             run.push("requirements", prefilled.model_dump(mode="json"))
             _design_step(run)
             _simulation_step(run)
-            _optimization_step(run)
+            if _budget_step(run):
+                _optimization_step(run)
         run.push("done", {"run_id": run.run_id})
     except Exception as exc:
         run.push("error_msg", {"message": str(exc)})
@@ -318,21 +344,57 @@ def _simulation_step(run: Run) -> None:
     run.push("simulation", result.model_dump(mode="json"))
 
 
-def _optimization_step(run: Run) -> None:
+def _budget_step(run: Run) -> bool:
+    """Pause for the user to set an optimization budget. Returns True if the worker should continue to _optimization_step."""
     assert run.confirmed_requirements is not None
     assert run.lattice_design is not None
     if run.simulation_result is None or run.simulation_result.status != "ok":
+        run.push("step", {"step": "step-budget", "status": "skipped"})
         run.push("step", {"step": "step-optimizer", "status": "skipped"})
-        return
+        return False
     try:
         problem = build_optimization_problem(
             run.lattice_design, run.confirmed_requirements
         )
     except ValueError as exc:
+        run.push("step", {"step": "step-budget", "status": "skipped"})
         run.push("step", {"step": "step-optimizer", "status": "skipped"})
         run.push("optimization_skipped", {"reason": str(exc)})
-        return
+        return False
     run.optimization_problem = problem
+    parsed = run.confirmed_requirements.optimization_budget
+    suggested = parsed if parsed is not None else suggest_budget(problem)
+    run.push("step", {"step": "step-budget", "status": "running"})
+    run.push("section", {"id": "sec-opt-budget"})
+    run.push(
+        "budget_pending",
+        {
+            "suggested": suggested,
+            "parsed_from_prompt": parsed,
+            "num_variables": len(problem.variables),
+            "objective_description": problem.objective_description,
+        },
+    )
+    while not run.stop_event.is_set():
+        if run.budget_event.wait(timeout=0.5):
+            break
+    if run.stop_event.is_set():
+        run.push("step", {"step": "step-budget", "status": "error"})
+        return False
+    if run.budget_value is None:
+        run.budget_value = suggested
+    run.push("step", {"step": "step-budget", "status": "done"})
+    run.push("budget_set", {"budget": run.budget_value})
+    return True
+
+
+def _optimization_step(run: Run) -> None:
+    assert run.confirmed_requirements is not None
+    assert run.lattice_design is not None
+    assert run.optimization_problem is not None
+    assert run.budget_value is not None
+    problem = run.optimization_problem
+    random_n, bayes_n = split_budget(run.budget_value)
     run.push("step", {"step": "step-optimizer", "status": "running"})
     run.push("section", {"id": "sec-optimization"})
     run.push("optimization_problem", problem.model_dump(mode="json"))
@@ -346,6 +408,8 @@ def _optimization_step(run: Run) -> None:
         lattice=run.lattice_design,
         requirements=run.confirmed_requirements,
         on_iteration=on_iteration,
+        random_evaluations=random_n,
+        bayes_evaluations=bayes_n,
         stop_event=run.stop_event,
     )
     run.optimization_result = result

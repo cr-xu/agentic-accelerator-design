@@ -427,6 +427,51 @@ circle.sim-plot-dot-y { fill: var(--red); }
 .sim-table td:first-child { text-align: left; }
 .sim-table tbody tr:last-child td { border-bottom: none; }
 
+/* ── Budget card ─────────────────────────────────────────────────────────── */
+.opt-budget-source {
+  margin: 0 0 6px;
+  font-size: 14px;
+  color: var(--text);
+}
+.opt-budget-objective {
+  margin: 0 0 14px;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+.opt-budget-objective strong { color: var(--text-muted); font-weight: 600; margin-right: 6px; }
+.opt-budget-form {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+.opt-budget-form label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: .04em;
+}
+.opt-budget-form input {
+  width: 110px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  font-variant-numeric: tabular-nums;
+}
+.opt-budget-hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.opt-budget-locked {
+  padding: 10px 14px;
+  background: var(--green-lt);
+  color: var(--green);
+  border-radius: var(--radius);
+  font-size: 13px;
+}
+
 /* ── Optimization card ───────────────────────────────────────────────────── */
 .opt-progress { font-variant-numeric: tabular-nums; }
 .opt-objective {

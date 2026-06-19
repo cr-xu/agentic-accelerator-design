@@ -47,6 +47,29 @@ def test_parse_requirements_returns_validated_model():
     assert reqs.notes.lattice == "fodo cell"
 
 
+def test_parse_requirements_threads_optimization_budget():
+    payload = _valid_payload()
+    payload["optimization_budget"] = 50
+
+    def fake_completion(**kwargs):
+        return {"choices": [{"message": {"content": json.dumps(payload)}}]}
+
+    reqs = parse_requirements("run 50 trials", CONFIG, fake_completion)
+
+    assert reqs.optimization_budget == 50
+
+
+def test_parse_requirements_budget_defaults_to_none():
+    payload = _valid_payload()
+
+    def fake_completion(**kwargs):
+        return {"choices": [{"message": {"content": json.dumps(payload)}}]}
+
+    reqs = parse_requirements("anything", CONFIG, fake_completion)
+
+    assert reqs.optimization_budget is None
+
+
 def test_parse_requirements_target_is_optional():
     payload = _valid_payload()
     payload.pop("target")
