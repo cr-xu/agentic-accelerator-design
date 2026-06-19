@@ -390,10 +390,14 @@ def test_suggest_budget_scales_with_variable_count():
     assert suggest_budget(build_optimization_problem(many_quads, _requirements())) == 100
 
 
-def test_split_budget_reserves_a_fraction_for_random_seeding():
-    assert split_budget(20) == (4, 16)
-    assert split_budget(50) == (10, 40)
-    assert split_budget(2) == (2, 1)
+def test_split_budget_reserves_one_for_initial_so_total_matches_budget():
+    for total in [4, 20, 40, 50, 100]:
+        random, bayes = split_budget(total)
+        assert 1 + random + bayes == total, f"{total} → 1+{random}+{bayes}"
+
+    assert split_budget(20) == (3, 16)
+    assert split_budget(40) == (7, 32)
+    assert split_budget(4) == (2, 1)
 
 
 def test_parsed_requirements_accepts_optimization_budget():
@@ -407,7 +411,6 @@ def test_parsed_requirements_accepts_optimization_budget():
 
 
 def test_parsed_requirements_rejects_nonsense_budget():
-    with pytest.raises(ValueError):
-        ParsedRequirements(summary="x", beam=_beam(), optimization_budget=0)
-    with pytest.raises(ValueError):
-        ParsedRequirements(summary="x", beam=_beam(), optimization_budget=1000)
+    for bad in [0, 3, 1000]:
+        with pytest.raises(ValueError):
+            ParsedRequirements(summary="x", beam=_beam(), optimization_budget=bad)

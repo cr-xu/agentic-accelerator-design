@@ -113,7 +113,7 @@ class ParsedRequirements(BaseModel):
     target: TargetTwiss | None = None
     objective: str | None = None
     notes: NotesBundle = Field(default_factory=NotesBundle)
-    optimization_budget: int | None = Field(default=None, ge=1, le=500)
+    optimization_budget: int | None = Field(default=None, ge=4, le=500)
 
 
 class _ElementBase(BaseModel):

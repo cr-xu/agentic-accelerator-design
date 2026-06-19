@@ -25,7 +25,7 @@ _SYSTEM_PROMPT = (
     "Set 'objective' to a short phrase summarizing the goal. If the user "
     "names a count of optimization trials / evaluations / iterations / loops "
     "(e.g. 'run 50 trials', '30 iterations', 'optimize for 100 evaluations'), "
-    "set 'optimization_budget' to that integer; otherwise leave it null and "
+    "set 'optimization_budget' to that integer (minimum 4); otherwise leave it null and "
     "the system will choose. Return ONLY a JSON object — no markdown fences, "
     "no commentary."
 )

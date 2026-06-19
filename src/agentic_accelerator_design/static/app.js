@@ -895,7 +895,7 @@ function renderBudgetCard({ suggested, parsed_from_prompt, num_variables, object
     <p class="opt-budget-objective"><strong>Objective:</strong> ${esc(objective_description)}</p>
     <div class="opt-budget-form">
       <label for="budget-input">Evaluations</label>
-      <input id="budget-input" type="number" min="2" max="500" step="1" value="${suggested}">
+      <input id="budget-input" type="number" min="4" max="500" step="1" value="${suggested}">
       <button class="btn btn-primary" id="btn-start-opt">▶ Start Optimization</button>
     </div>
     <p class="opt-budget-hint">Roughly 20% will be random seed points and 80% Bayesian. More evaluations → tighter convergence but longer runtime.</p>
@@ -912,8 +912,8 @@ async function submitBudget() {
   const btn = document.getElementById('btn-start-opt');
   if (!input || !btn || !state.runId) return;
   const budget = parseInt(input.value, 10);
-  if (!Number.isFinite(budget) || budget < 2 || budget > 500) {
-    showError('Budget must be an integer between 2 and 500.');
+  if (!Number.isFinite(budget) || budget < 4 || budget > 500) {
+    showError('Budget must be an integer between 4 and 500.');
     return;
   }
   btn.disabled = true;

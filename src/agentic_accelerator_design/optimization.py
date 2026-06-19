@@ -123,10 +123,11 @@ def suggest_budget(problem: OptimizationProblem) -> int:
 
 
 def split_budget(total: int) -> tuple[int, int]:
-    """Split a total budget into (random_evaluations, bayes_evaluations)."""
-    total = max(2, total)
-    random = max(2, total // 5)
-    bayes = max(1, total - random)
+    """Split a total budget into (random_evaluations, bayes_evaluations). Reserves 1 for the planner's initial point so 1 + random + bayes == total."""
+    total = max(4, total)
+    remaining = total - 1
+    random = max(2, remaining // 5)
+    bayes = max(1, remaining - random)
     return random, bayes
 
 
