@@ -15,7 +15,8 @@ from agentic_accelerator_design.models import (
     TwissPlane,
     TwissPoint,
 )
-from agentic_accelerator_design.server import Run, _budget_step
+from agentic_accelerator_design.models import OptimizationResult
+from agentic_accelerator_design.server import Run, _budget_step, _emit_best_solution
 
 
 def _twiss(beta: float = 10.0) -> TwissPoint:
@@ -120,3 +121,26 @@ def test_budget_step_skips_when_no_tunable_quads():
     )
 
     assert _budget_step(run) is False
+
+
+def test_emit_best_solution_re_simulates_with_tuned_params():
+    run = _make_run()
+    result = OptimizationResult(
+        status="ok",
+        initial_loss=10.0,
+        best_loss=1.0,
+        best_params={"QF.k1_1_per_m2": 1.5, "QD.k1_1_per_m2": -1.5},
+        iterations=[],
+        total_iterations=0,
+    )
+
+    _emit_best_solution(run, result)
+
+    assert run.tuned_lattice is not None
+    qf = next(e for e in run.tuned_lattice.elements if e.name == "QF")
+    qd = next(e for e in run.tuned_lattice.elements if e.name == "QD")
+    assert qf.k1_1_per_m2 == 1.5
+    assert qd.k1_1_per_m2 == -1.5
+    assert qf.gradient_T_per_m is not None
+    assert run.tuned_simulation is not None
+    assert run.tuned_simulation.status == "ok"

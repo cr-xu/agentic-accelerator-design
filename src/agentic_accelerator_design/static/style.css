@@ -427,6 +427,16 @@ circle.sim-plot-dot-y { fill: var(--red); }
 .sim-table td:first-child { text-align: left; }
 .sim-table tbody tr:last-child td { border-bottom: none; }
 
+/* ── Best Solution overlay plot ──────────────────────────────────────────── */
+polyline.sim-plot-betax.best-initial,
+line.sim-plot-betax.best-initial    { stroke: var(--blue); stroke-width: 1.25; opacity: .35; stroke-dasharray: 4 3; }
+polyline.sim-plot-betay.best-initial,
+line.sim-plot-betay.best-initial    { stroke: var(--red);  stroke-width: 1.25; opacity: .35; stroke-dasharray: 4 3; }
+polyline.sim-plot-betax.best-tuned,
+line.sim-plot-betax.best-tuned      { stroke: var(--blue); stroke-width: 2; }
+polyline.sim-plot-betay.best-tuned,
+line.sim-plot-betay.best-tuned      { stroke: var(--red);  stroke-width: 2; }
+
 /* ── Budget card ─────────────────────────────────────────────────────────── */
 .opt-budget-source {
   margin: 0 0 6px;

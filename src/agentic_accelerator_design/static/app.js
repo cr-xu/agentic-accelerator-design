@@ -3,6 +3,7 @@ const state = {
   sseSource: null,
   lastPrompt: '',
   lastLattice: null,
+  lastSimulation: null,
   mode: 'edit',
   optimizationProblem: null,
   optimizationIterations: [],
@@ -15,7 +16,7 @@ const STEPS = [
 
 const SECTIONS = [
   'sec-prompt', 'sec-requirements', 'sec-lattice', 'sec-simulation',
-  'sec-opt-budget', 'sec-optimization', 'sec-results',
+  'sec-opt-budget', 'sec-optimization', 'sec-best-solution', 'sec-results',
 ];
 
 function showSection(id) {
@@ -204,6 +205,7 @@ async function editParsed() {
   hideSection('sec-simulation');
   hideSection('sec-opt-budget');
   hideSection('sec-optimization');
+  hideSection('sec-best-solution');
   stepReset('step-confirm');
   stepReset('step-planner');
   stepReset('step-sim');
@@ -211,6 +213,7 @@ async function editParsed() {
   stepReset('step-optimizer');
   state.optimizationProblem = null;
   state.optimizationIterations = [];
+  state.lastSimulation = null;
   state.mode = 'edit';
   applyMode();
 }
@@ -265,6 +268,7 @@ function resetUI() {
   state.mode = 'edit';
   state.optimizationProblem = null;
   state.optimizationIterations = [];
+  state.lastSimulation = null;
   applyMode();
   STEPS.forEach(stepReset);
   SECTIONS.forEach(s => s === 'sec-prompt' ? showSection(s) : hideSection(s));
@@ -320,7 +324,13 @@ function connectSSE(runId) {
   });
 
   src.addEventListener('simulation', e => {
-    renderSimulation(JSON.parse(e.data));
+    const sim = JSON.parse(e.data);
+    state.lastSimulation = sim;
+    renderSimulation(sim);
+  });
+
+  src.addEventListener('best_solution', e => {
+    renderBestSolution(JSON.parse(e.data));
   });
 
   src.addEventListener('budget_pending', e => {
@@ -1087,6 +1097,187 @@ function renderVariableTable(problem, bestParams) {
       <summary>Tuned variables (${names.length})</summary>
       <table class="opt-vars">
         <thead><tr><th>Variable</th><th>Initial</th><th>Best</th><th>Bounds</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </details>
+  `;
+}
+
+function renderBestSolution({ tuned_lattice, tuned_simulation, initial_loss, best_loss, best_params }) {
+  const body = document.getElementById('best-solution-body');
+  const ok = tuned_simulation.status === 'ok';
+  const improvement = (Number.isFinite(initial_loss) && Number.isFinite(best_loss) && initial_loss > 0)
+    ? (1 - best_loss / initial_loss) * 100
+    : null;
+  const statusBadge = ok
+    ? '<span class="badge badge-success">Re-simulated</span>'
+    : '<span class="badge badge-failure">Re-sim failed</span>';
+  const improvementText = improvement == null ? '' : ` · ${improvement.toFixed(1)}% loss reduction`;
+
+  const elements = tuned_lattice.elements || [];
+  const overlay = state.lastSimulation
+    ? renderOverlayBetaPlot(state.lastSimulation.per_element, tuned_simulation.per_element, elements)
+    : renderBetaPlot(tuned_simulation.per_element, elements);
+
+  const compare = state.lastSimulation
+    ? renderBestOutgoingCompare(state.lastSimulation.outgoing, tuned_simulation.outgoing)
+    : '';
+
+  const errorBlock = tuned_simulation.error
+    ? `<div class="sim-error">${esc(tuned_simulation.error)}</div>`
+    : '';
+
+  body.innerHTML = `
+    <div class="sim-status">${statusBadge}<span>Loss ${fmtLoss(initial_loss)} → ${fmtLoss(best_loss)}${improvementText}</span></div>
+    ${errorBlock}
+    ${overlay}
+    ${compare}
+    ${renderBestParamsTable(best_params, state.optimizationProblem)}
+  `;
+}
+
+function renderOverlayBetaPlot(initialPoints, tunedPoints, elements) {
+  const toSamples = pts => pts
+    .map(p => ({ s: p.s_m, bx: p.beta_x_m, by: p.beta_y_m }))
+    .filter(s => Number.isFinite(s.s) && Number.isFinite(s.bx) && Number.isFinite(s.by));
+  const initSamples = toSamples(initialPoints);
+  const tunedSamples = toSamples(tunedPoints);
+  if (tunedSamples.length < 2) return '';
+
+  const W = 800, H = 280;
+  const M = { top: 16, right: 16, bottom: 72, left: 56 };
+  const innerW = W - M.left - M.right;
+  const innerH = H - M.top - M.bottom;
+  const stripH = 18;
+  const stripY = H - 44;
+  const sAxisY = stripY - 4;
+
+  const allSamples = initSamples.concat(tunedSamples);
+  const sMin = Math.min(...allSamples.map(p => p.s));
+  const sMax = Math.max(...allSamples.map(p => p.s));
+  const sSpan = Math.max(1e-9, sMax - sMin);
+  const betaMax = Math.max(...allSamples.flatMap(p => [p.bx, p.by]));
+  const yTop = niceCeil(betaMax * 1.05);
+  const yScale = innerH / Math.max(1e-9, yTop);
+  const x = s => M.left + ((s - sMin) / sSpan) * innerW;
+  const y = b => M.top + innerH - b * yScale;
+
+  const poly = (samples, key) =>
+    samples.map(p => `${x(p.s).toFixed(1)},${y(p[key]).toFixed(1)}`).join(' ');
+
+  const yTicks = niceTicks(0, yTop, 4);
+  const grid = yTicks.map(t =>
+    `<line x1="${M.left}" x2="${M.left + innerW}" y1="${y(t).toFixed(1)}" y2="${y(t).toFixed(1)}"/>`,
+  ).join('');
+  const yLabels = yTicks.map(t =>
+    `<text x="${M.left - 6}" y="${(y(t) + 3).toFixed(1)}" text-anchor="end">${formatTick(t)}</text>`,
+  ).join('');
+  const sTicks = niceTicks(sMin, sMax, 6);
+  const xLabels = sTicks.map(t =>
+    `<text x="${x(t).toFixed(1)}" y="${sAxisY}" text-anchor="middle">${formatTick(t)}</text>`,
+  ).join('');
+
+  let strip = '';
+  let sCursor = sMin;
+  for (const el of elements) {
+    const len = el.length_m || 0;
+    if (len <= 0) continue;
+    const ex1 = x(sCursor);
+    const ex2 = x(sCursor + len);
+    const w = Math.max(1, ex2 - ex1);
+    strip += `<rect x="${ex1.toFixed(1)}" y="${stripY}" width="${w.toFixed(1)}" height="${stripH}" class="${elementBlockClass(el)}"><title>${esc(el.name)} · ${ELEMENT_LABEL[el.kind] || el.kind} · ${len} m</title></rect>`;
+    sCursor += len;
+  }
+
+  const yAxisLabel = `<text class="sim-plot-axis-title" x="16" y="${(M.top + innerH / 2).toFixed(1)}" text-anchor="middle" transform="rotate(-90, 16, ${(M.top + innerH / 2).toFixed(1)})">β (m)</text>`;
+  const xAxisLabel = `<text class="sim-plot-axis-title" x="${(M.left + innerW / 2).toFixed(1)}" y="${H - 6}" text-anchor="middle">s (m)</text>`;
+
+  const legend = `
+    <g class="sim-plot-legend" transform="translate(${M.left + 8}, ${M.top + 4})">
+      <line x1="0" y1="6" x2="14" y2="6" class="sim-plot-betax best-tuned"/>
+      <text x="20" y="9">β_x tuned</text>
+      <line x1="80" y1="6" x2="94" y2="6" class="sim-plot-betay best-tuned"/>
+      <text x="100" y="9">β_y tuned</text>
+      <line x1="160" y1="6" x2="174" y2="6" class="sim-plot-betax best-initial"/>
+      <text x="180" y="9">β_x initial</text>
+      <line x1="244" y1="6" x2="258" y2="6" class="sim-plot-betay best-initial"/>
+      <text x="264" y="9">β_y initial</text>
+    </g>
+  `;
+
+  const initialLines = initSamples.length >= 2
+    ? `<polyline class="sim-plot-betax best-initial" points="${poly(initSamples, 'bx')}"/>
+       <polyline class="sim-plot-betay best-initial" points="${poly(initSamples, 'by')}"/>`
+    : '';
+
+  return `
+    <div class="sim-plot">
+      <svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Tuned vs initial β functions">
+        <g class="sim-plot-grid">${grid}</g>
+        <g class="sim-plot-axis">${yLabels}${xLabels}</g>
+        ${yAxisLabel}${xAxisLabel}
+        ${initialLines}
+        <polyline class="sim-plot-betax best-tuned" points="${poly(tunedSamples, 'bx')}"/>
+        <polyline class="sim-plot-betay best-tuned" points="${poly(tunedSamples, 'by')}"/>
+        <g class="sim-plot-strip">${strip}</g>
+        ${legend}
+      </svg>
+    </div>
+  `;
+}
+
+function renderBestOutgoingCompare(initialOut, tunedOut) {
+  const rows = [
+    { label: 'β<sub>x</sub>', unit: 'm',  get: p => p.beta_x_m,  fmt: v => fmtNum(v, 3) },
+    { label: 'α<sub>x</sub>', unit: '',   get: p => p.alpha_x,   fmt: v => fmtNum(v, 3) },
+    { label: 'β<sub>y</sub>', unit: 'm',  get: p => p.beta_y_m,  fmt: v => fmtNum(v, 3) },
+    { label: 'α<sub>y</sub>', unit: '',   get: p => p.alpha_y,   fmt: v => fmtNum(v, 3) },
+    { label: 'σ<sub>x</sub>', unit: 'mm', get: p => p.sigma_x_m, fmt: v => fmtMm(v, 3) },
+    { label: 'σ<sub>y</sub>', unit: 'mm', get: p => p.sigma_y_m, fmt: v => fmtMm(v, 3) },
+  ];
+  const body = rows.map(r => {
+    const a = r.get(initialOut), b = r.get(tunedOut);
+    const dv = Number.isFinite(a) && Number.isFinite(b) ? b - a : NaN;
+    const dStr = !Number.isFinite(dv) ? '—' : (dv >= 0 ? '+' : '') + r.fmt(dv);
+    const unitCell = r.unit ? `<td class="sim-cmp-unit">${r.unit}</td>` : '<td></td>';
+    return `<tr>
+      <td class="sim-cmp-label">${r.label}</td>
+      ${unitCell}
+      <td>${r.fmt(a)}</td>
+      <td>${r.fmt(b)}</td>
+      <td class="sim-cmp-delta">${dStr}</td>
+    </tr>`;
+  }).join('');
+  return `
+    <table class="sim-compare">
+      <thead><tr><th></th><th></th><th>Initial Out</th><th>Tuned Out</th><th>Δ</th></tr></thead>
+      <tbody>${body}</tbody>
+    </table>
+  `;
+}
+
+function renderBestParamsTable(bestParams, problem) {
+  const names = Object.keys(bestParams || {});
+  if (!names.length) return '';
+  const rows = names.map(name => {
+    const initial = problem?.variables?.[name]?.initial;
+    const best = bestParams[name];
+    const dv = Number.isFinite(initial) && Number.isFinite(best) ? best - initial : null;
+    const dPct = (dv != null && initial !== 0)
+      ? `${dv >= 0 ? '+' : ''}${(dv / Math.abs(initial) * 100).toFixed(1)}%`
+      : '—';
+    return `<tr>
+      <td><code>${esc(name)}</code></td>
+      <td>${fmtParam(initial)}</td>
+      <td>${fmtParam(best)}</td>
+      <td class="sim-cmp-delta">${dPct}</td>
+    </tr>`;
+  }).join('');
+  return `
+    <details class="sim-details" open>
+      <summary>Tuned parameters</summary>
+      <table class="opt-vars">
+        <thead><tr><th>Variable</th><th>Initial</th><th>Best</th><th>Δ</th></tr></thead>
         <tbody>${rows}</tbody>
       </table>
     </details>

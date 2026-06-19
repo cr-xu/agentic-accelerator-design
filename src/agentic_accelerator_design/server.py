@@ -27,6 +27,7 @@ from .models import (
     SimulationResult,
 )
 from .optimization import (
+    apply_parameters,
     build_optimization_problem,
     run_optimization,
     split_budget,
@@ -109,6 +110,8 @@ class Run:
         self.optimization_result: OptimizationResult | None = None
         self.budget_event = threading.Event()
         self.budget_value: int | None = None
+        self.tuned_lattice: LatticeDesign | None = None
+        self.tuned_simulation: SimulationResult | None = None
 
     def push(self, event: str, data: object | None = None) -> None:
         """Safe to call from any thread."""
@@ -418,6 +421,29 @@ def _optimization_step(run: Run) -> None:
     else:
         run.push("step", {"step": "step-optimizer", "status": "error"})
     run.push("optimization", result.model_dump(mode="json"))
+    if result.status == "ok" and result.best_params:
+        _emit_best_solution(run, result)
+
+
+def _emit_best_solution(run: Run, result: OptimizationResult) -> None:
+    assert run.lattice_design is not None
+    assert run.confirmed_requirements is not None
+    tuned = apply_parameters(run.lattice_design, result.best_params)
+    tuned = augment_lattice_units(run.confirmed_requirements.beam, tuned)
+    tuned_sim = simulate_design(run.confirmed_requirements.beam, tuned)
+    run.tuned_lattice = tuned
+    run.tuned_simulation = tuned_sim
+    run.push("section", {"id": "sec-best-solution"})
+    run.push(
+        "best_solution",
+        {
+            "tuned_lattice": tuned.model_dump(mode="json"),
+            "tuned_simulation": tuned_sim.model_dump(mode="json"),
+            "initial_loss": result.initial_loss,
+            "best_loss": result.best_loss,
+            "best_params": result.best_params,
+        },
+    )
 
 
 # Static files are mounted last so they don't shadow API routes.
