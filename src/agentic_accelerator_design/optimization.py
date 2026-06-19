@@ -2,11 +2,133 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 
-from .models import DesignRequest, EvaluationResult, OptimizationSpec, ResultRecord
+from .models import (
+    DesignRequest,
+    DesignVariable,
+    EvaluationResult,
+    LatticeDesign,
+    OptimizationProblem,
+    OptimizationSpec,
+    ParsedRequirements,
+    ResultRecord,
+    SimulationResult,
+    TargetTwiss,
+)
 from .simulation import FodoSimulation, MissingDependencyError
+
+
+def build_optimization_problem(
+    lattice: LatticeDesign, requirements: ParsedRequirements
+) -> OptimizationProblem:
+    """Pick every quadrupole's k1 as a tunable variable; derive the loss from `target` or fall back."""
+    variables: dict[str, DesignVariable] = {}
+    for el in lattice.elements:
+        if el.kind != "quadrupole":
+            continue
+        initial = float(el.k1_1_per_m2) if el.k1_1_per_m2 is not None else 0.0
+        lower, upper = _default_bounds(initial)
+        variables[f"{el.name}.k1_1_per_m2"] = DesignVariable(
+            initial=initial, lower=lower, upper=upper
+        )
+    if not variables:
+        raise ValueError(
+            "Lattice has no tunable quadrupoles — nothing to optimize."
+        )
+    if requirements.target is not None and _has_any_target(requirements.target):
+        objective = "target_twiss_match"
+        description = _describe_target_match(requirements.target)
+    else:
+        objective = "minimize_final_beta_sum"
+        description = "Minimize β_x + β_y at the lattice exit (no target Twiss given)."
+    return OptimizationProblem(
+        variables=variables,
+        objective=objective,
+        objective_description=description,
+    )
+
+
+def apply_parameters(
+    lattice: LatticeDesign, params: Mapping[str, float]
+) -> LatticeDesign:
+    """Return a copy of the lattice with the named `.k1_1_per_m2` values overwritten."""
+    new_elements = []
+    for el in lattice.elements:
+        if el.kind == "quadrupole":
+            key = f"{el.name}.k1_1_per_m2"
+            if key in params:
+                el = el.model_copy(
+                    update={
+                        "k1_1_per_m2": float(params[key]),
+                        "gradient_T_per_m": None,
+                    }
+                )
+        new_elements.append(el)
+    return lattice.model_copy(update={"elements": new_elements})
+
+
+def evaluate_loss(
+    result: SimulationResult,
+    problem: OptimizationProblem,
+    requirements: ParsedRequirements,
+) -> float:
+    """Returns +inf when tracking failed or diverged."""
+    if result.status != "ok":
+        return float("inf")
+    out = result.outgoing
+    if problem.objective == "target_twiss_match":
+        target = requirements.target
+        if target is None:
+            return 0.0
+        terms = []
+        if target.beta_x_m is not None:
+            terms.append(((out.beta_x_m - target.beta_x_m) / target.beta_x_m) ** 2)
+        if target.beta_y_m is not None:
+            terms.append(((out.beta_y_m - target.beta_y_m) / target.beta_y_m) ** 2)
+        if target.alpha_x is not None:
+            terms.append((out.alpha_x - target.alpha_x) ** 2)
+        if target.alpha_y is not None:
+            terms.append((out.alpha_y - target.alpha_y) ** 2)
+        return sum(terms)
+    if problem.objective == "minimize_final_beta_sum":
+        return float(out.beta_x_m + out.beta_y_m)
+    raise ValueError(f"Unknown objective {problem.objective!r}")
+
+
+def problem_to_xopt_vocs(problem: OptimizationProblem) -> dict[str, Any]:
+    return {
+        "variables": {
+            name: [v.lower, v.upper] for name, v in problem.variables.items()
+        },
+        "objectives": {"loss": "MINIMIZE"},
+    }
+
+
+def _default_bounds(initial: float) -> tuple[float, float]:
+    magnitude = max(abs(initial), 1.0)
+    return (-2.0 * magnitude, 2.0 * magnitude)
+
+
+def _has_any_target(target: TargetTwiss) -> bool:
+    return any(
+        getattr(target, f) is not None
+        for f in ("beta_x_m", "beta_y_m", "alpha_x", "alpha_y")
+    )
+
+
+def _describe_target_match(target: TargetTwiss) -> str:
+    parts = []
+    if target.beta_x_m is not None:
+        parts.append(f"β_x → {target.beta_x_m:g} m")
+    if target.beta_y_m is not None:
+        parts.append(f"β_y → {target.beta_y_m:g} m")
+    if target.alpha_x is not None:
+        parts.append(f"α_x → {target.alpha_x:g}")
+    if target.alpha_y is not None:
+        parts.append(f"α_y → {target.alpha_y:g}")
+    return "Match target Twiss: " + ", ".join(parts) + "."
 
 
 def build_optimization_spec(request: DesignRequest) -> OptimizationSpec:

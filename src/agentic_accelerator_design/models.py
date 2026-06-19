@@ -253,6 +253,18 @@ class LatticeDesign(BaseModel):
         return sum(e.length_m for e in self.elements)
 
 
+class OptimizationProblem(BaseModel):
+    """Search-space + objective derived from a LatticeDesign and ParsedRequirements."""
+
+    variables: dict[str, "DesignVariable"]
+    objective: Literal["target_twiss_match", "minimize_final_beta_sum"]
+    objective_description: str
+
+    @property
+    def initial_point(self) -> dict[str, float]:
+        return {name: v.initial for name, v in self.variables.items()}
+
+
 class FodoTemplate(BaseModel):
     """Fixed FODO lattice geometry for the first demo."""
 
