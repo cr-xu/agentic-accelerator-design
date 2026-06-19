@@ -265,6 +265,27 @@ class OptimizationProblem(BaseModel):
         return {name: v.initial for name, v in self.variables.items()}
 
 
+class OptimizationIteration(BaseModel):
+    """One evaluated point in the Xopt loop; loss is None when infeasible."""
+
+    i: int
+    params: dict[str, float]
+    loss: float | None
+    is_best_so_far: bool
+
+
+class OptimizationResult(BaseModel):
+    """Outcome of running Xopt over an OptimizationProblem."""
+
+    status: Literal["ok", "failed"]
+    initial_loss: float | None
+    best_loss: float | None
+    best_params: dict[str, float]
+    iterations: list[OptimizationIteration]
+    total_iterations: int
+    error: str | None = None
+
+
 class FodoTemplate(BaseModel):
     """Fixed FODO lattice geometry for the first demo."""
 

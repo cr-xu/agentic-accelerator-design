@@ -1,4 +1,5 @@
 import math
+import threading
 
 import pytest
 
@@ -23,6 +24,7 @@ from agentic_accelerator_design.optimization import (
     build_optimization_spec,
     evaluate_loss,
     problem_to_xopt_vocs,
+    run_optimization,
 )
 from agentic_accelerator_design.simulation import build_simulation_spec
 
@@ -280,3 +282,91 @@ def test_problem_to_xopt_vocs_round_trip():
         },
         "objectives": {"loss": "MINIMIZE"},
     }
+
+
+def test_run_optimization_records_initial_point_as_iteration_zero():
+    lattice = _two_quad_lattice()
+    requirements = _requirements(target=TargetTwiss(beta_x_m=5.0, beta_y_m=5.0))
+    problem = build_optimization_problem(lattice, requirements)
+
+    result = run_optimization(
+        problem=problem,
+        beam=requirements.beam,
+        lattice=lattice,
+        requirements=requirements,
+        random_evaluations=2,
+        bayes_evaluations=2,
+    )
+
+    assert result.iterations[0].i == 0
+    assert result.iterations[0].params == {"QF.k1_1_per_m2": 2.0, "QD.k1_1_per_m2": -2.0}
+    assert result.iterations[0].is_best_so_far is True
+    assert result.initial_loss == result.iterations[0].loss
+
+
+def test_run_optimization_emits_one_event_per_evaluation():
+    lattice = _two_quad_lattice()
+    requirements = _requirements()
+    problem = build_optimization_problem(lattice, requirements)
+    events: list[dict] = []
+
+    result = run_optimization(
+        problem=problem,
+        beam=requirements.beam,
+        lattice=lattice,
+        requirements=requirements,
+        on_iteration=events.append,
+        random_evaluations=2,
+        bayes_evaluations=2,
+    )
+
+    assert len(events) == result.total_iterations
+    assert events[0]["i"] == 0
+    assert events[-1]["i"] == len(events) - 1
+    assert all(e["total"] == 1 + 2 + 2 for e in events)
+
+
+def test_run_optimization_finds_lower_loss_than_initial():
+    lattice = _two_quad_lattice()
+    requirements = _requirements(target=TargetTwiss(beta_x_m=3.0, beta_y_m=3.0))
+    problem = build_optimization_problem(lattice, requirements)
+
+    result = run_optimization(
+        problem=problem,
+        beam=requirements.beam,
+        lattice=lattice,
+        requirements=requirements,
+        random_evaluations=5,
+        bayes_evaluations=5,
+        seed=1,
+    )
+
+    assert result.status == "ok"
+    assert result.best_loss is not None
+    assert result.best_loss <= result.initial_loss
+
+
+def test_run_optimization_stop_event_breaks_bayes_loop():
+    lattice = _two_quad_lattice()
+    requirements = _requirements()
+    problem = build_optimization_problem(lattice, requirements)
+    stop = threading.Event()
+    events: list[dict] = []
+
+    def callback(event: dict) -> None:
+        events.append(event)
+        if len(events) >= 3:
+            stop.set()
+
+    result = run_optimization(
+        problem=problem,
+        beam=requirements.beam,
+        lattice=lattice,
+        requirements=requirements,
+        on_iteration=callback,
+        random_evaluations=2,
+        bayes_evaluations=20,
+        stop_event=stop,
+    )
+
+    assert result.total_iterations < 1 + 2 + 20

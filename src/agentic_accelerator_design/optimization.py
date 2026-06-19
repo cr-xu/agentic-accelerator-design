@@ -2,22 +2,27 @@
 
 from __future__ import annotations
 
+import math
+import threading
 from collections.abc import Callable, Mapping
 from typing import Any
 
 from .models import (
+    BeamInput,
     DesignRequest,
     DesignVariable,
     EvaluationResult,
     LatticeDesign,
+    OptimizationIteration,
     OptimizationProblem,
+    OptimizationResult,
     OptimizationSpec,
     ParsedRequirements,
     ResultRecord,
     SimulationResult,
     TargetTwiss,
 )
-from .simulation import FodoSimulation, MissingDependencyError
+from .simulation import FodoSimulation, MissingDependencyError, simulate_design
 
 
 def build_optimization_problem(
@@ -129,6 +134,141 @@ def _describe_target_match(target: TargetTwiss) -> str:
     if target.alpha_y is not None:
         parts.append(f"α_y → {target.alpha_y:g}")
     return "Match target Twiss: " + ", ".join(parts) + "."
+
+
+def run_optimization(
+    problem: OptimizationProblem,
+    beam: BeamInput,
+    lattice: LatticeDesign,
+    requirements: ParsedRequirements,
+    on_iteration: Callable[[dict[str, Any]], None] | None = None,
+    random_evaluations: int = 5,
+    bayes_evaluations: int = 20,
+    seed: int = 42,
+    stop_event: threading.Event | None = None,
+) -> OptimizationResult:
+    """Run Xopt over `problem`; iteration 0 is always the planner's initial design."""
+    state: dict[str, Any] = {
+        "i": 0,
+        "best_loss": float("inf"),
+        "best_params": dict(problem.initial_point),
+        "iterations": [],
+        "initial_loss": None,
+    }
+    total = 1 + random_evaluations + bayes_evaluations
+
+    def record(params: dict[str, float], loss: float) -> None:
+        i = state["i"]
+        is_best = loss < state["best_loss"]
+        if is_best:
+            state["best_loss"] = loss
+            state["best_params"] = dict(params)
+        if state["initial_loss"] is None:
+            state["initial_loss"] = loss
+        sanitized_loss = _sanitize_loss(loss)
+        state["iterations"].append(
+            OptimizationIteration(
+                i=i, params=dict(params), loss=sanitized_loss, is_best_so_far=is_best
+            )
+        )
+        state["i"] += 1
+        if on_iteration is not None:
+            on_iteration(
+                {
+                    "i": i,
+                    "loss": sanitized_loss,
+                    "best_loss": _sanitize_loss(state["best_loss"]),
+                    "params": dict(params),
+                    "best_params": dict(state["best_params"]),
+                    "is_best": is_best,
+                    "total": total,
+                }
+            )
+
+    def evaluate_at(params: dict[str, float]) -> float:
+        tuned = apply_parameters(lattice, params)
+        sim = simulate_design(beam, tuned)
+        return evaluate_loss(sim, problem, requirements)
+
+    initial_params = {k: float(v) for k, v in problem.initial_point.items()}
+    record(initial_params, evaluate_at(initial_params))
+
+    import torch
+
+    saved_dtype = torch.get_default_dtype()
+    try:
+        try:
+            from xopt import VOCS, Evaluator, Xopt
+
+            try:
+                from xopt.generators.bayesian import ExpectedImprovementGenerator
+            except ImportError:
+                from xopt.generators.bayesian.expected_improvement import (
+                    ExpectedImprovementGenerator,
+                )
+        except ImportError as exc:  # pragma: no cover - depends on uv sync.
+            raise MissingDependencyError(
+                "Optimization requires `xopt`; run `uv sync`."
+            ) from exc
+
+        def evaluator_fn(inputs: Mapping[str, Any]) -> dict[str, float]:
+            if stop_event is not None and stop_event.is_set():
+                return {"loss": float("inf")}
+            params = {k: float(v) for k, v in inputs.items()}
+            loss = evaluate_at(params)
+            record(params, loss)
+            return {"loss": float(loss) if math.isfinite(loss) else 1.0e30}
+
+        vocs = VOCS(**problem_to_xopt_vocs(problem))
+        generator = ExpectedImprovementGenerator(vocs=vocs)
+        evaluator_obj = Evaluator(function=evaluator_fn)
+        xopt = Xopt(generator=generator, evaluator=evaluator_obj, vocs=vocs)
+        _seed_generator(generator, seed)
+
+        try:
+            xopt.random_evaluate(random_evaluations)
+            for _ in range(bayes_evaluations):
+                if stop_event is not None and stop_event.is_set():
+                    break
+                xopt.step()
+        except Exception as exc:
+            return OptimizationResult(
+                status="failed",
+                initial_loss=_sanitize_loss(state["initial_loss"]),
+                best_loss=_sanitize_loss(state["best_loss"]),
+                best_params=state["best_params"],
+                iterations=state["iterations"],
+                total_iterations=len(state["iterations"]),
+                error=f"Xopt error: {exc}",
+            )
+    finally:
+        torch.set_default_dtype(saved_dtype)
+
+    if not math.isfinite(state["best_loss"]):
+        return OptimizationResult(
+            status="failed",
+            initial_loss=_sanitize_loss(state["initial_loss"]),
+            best_loss=None,
+            best_params=state["best_params"],
+            iterations=state["iterations"],
+            total_iterations=len(state["iterations"]),
+            error="Every evaluated point was infeasible.",
+        )
+
+    return OptimizationResult(
+        status="ok",
+        initial_loss=_sanitize_loss(state["initial_loss"]),
+        best_loss=_sanitize_loss(state["best_loss"]),
+        best_params=state["best_params"],
+        iterations=state["iterations"],
+        total_iterations=len(state["iterations"]),
+    )
+
+
+def _sanitize_loss(loss: float | None) -> float | None:
+    if loss is None:
+        return None
+    return float(loss) if math.isfinite(loss) else None
 
 
 def build_optimization_spec(request: DesignRequest) -> OptimizationSpec:
