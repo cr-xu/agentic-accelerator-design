@@ -72,8 +72,10 @@ header {
   display: flex;
   align-items: center;
   white-space: nowrap;
-  transition: color .2s, border-color .2s;
+  cursor: pointer;
+  transition: color .2s, border-color .2s, background .15s;
 }
+.pipe-step:hover { background: var(--bg); color: var(--text); }
 .pipe-step.running { color: var(--blue); border-color: var(--blue); }
 .pipe-step.done    { color: var(--green); border-color: var(--green); }
 .pipe-step.error   { color: var(--red); border-color: var(--red); }

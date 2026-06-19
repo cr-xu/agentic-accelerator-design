@@ -289,7 +289,6 @@ def _run_pipeline(run: Run, prefilled: ParsedRequirements | None) -> None:
             run.parsed_requirements = prefilled
             run.confirmed_requirements = prefilled
             run.push("step", {"step": "step-parser", "status": "done"})
-            run.push("step", {"step": "step-confirm", "status": "done"})
             run.push("section", {"id": "sec-requirements"})
             run.push("requirements", prefilled.model_dump(mode="json"))
             _design_step(run)
@@ -428,6 +427,7 @@ def _optimization_step(run: Run) -> None:
 def _emit_best_solution(run: Run, result: OptimizationResult) -> None:
     assert run.lattice_design is not None
     assert run.confirmed_requirements is not None
+    run.push("step", {"step": "step-best", "status": "running"})
     tuned = apply_parameters(run.lattice_design, result.best_params)
     tuned = augment_lattice_units(run.confirmed_requirements.beam, tuned)
     tuned_sim = simulate_design(run.confirmed_requirements.beam, tuned)
@@ -444,6 +444,8 @@ def _emit_best_solution(run: Run, result: OptimizationResult) -> None:
             "best_params": result.best_params,
         },
     )
+    status = "done" if tuned_sim.status == "ok" else "error"
+    run.push("step", {"step": "step-best", "status": status})
 
 
 # Static files are mounted last so they don't shadow API routes.

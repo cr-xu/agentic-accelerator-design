@@ -10,9 +10,20 @@ const state = {
 };
 
 const STEPS = [
-  'step-prompt', 'step-parser', 'step-confirm',
-  'step-planner', 'step-sim', 'step-budget', 'step-optimizer', 'step-reporter',
+  'step-prompt', 'step-parser',
+  'step-planner', 'step-sim', 'step-budget', 'step-optimizer', 'step-best', 'step-reporter',
 ];
+
+const STEP_TO_SECTION = {
+  'step-prompt':    'sec-prompt',
+  'step-parser':    'sec-requirements',
+  'step-planner':   'sec-lattice',
+  'step-sim':       'sec-simulation',
+  'step-budget':    'sec-opt-budget',
+  'step-optimizer': 'sec-optimization',
+  'step-best':      'sec-best-solution',
+  'step-reporter':  'sec-results',
+};
 
 const SECTIONS = [
   'sec-prompt', 'sec-requirements', 'sec-lattice', 'sec-simulation',
@@ -206,11 +217,11 @@ async function editParsed() {
   hideSection('sec-opt-budget');
   hideSection('sec-optimization');
   hideSection('sec-best-solution');
-  stepReset('step-confirm');
   stepReset('step-planner');
   stepReset('step-sim');
   stepReset('step-budget');
   stepReset('step-optimizer');
+  stepReset('step-best');
   state.optimizationProblem = null;
   state.optimizationIterations = [];
   state.lastSimulation = null;
@@ -224,7 +235,6 @@ async function confirmRun() {
   applyMode();
   setRunning(true);
   stepDone('step-parser');
-  stepRunning('step-confirm');
 
   try {
     const res = await fetch('/api/start', {
@@ -296,10 +306,6 @@ function connectSSE(runId) {
     if (status === 'running') stepRunning(step);
     else if (status === 'done') stepDone(step);
     else if (status === 'error') stepError(step);
-    if (step === 'step-confirm' && status === 'done') {
-      state.mode = 'run';
-      applyMode();
-    }
   });
 
   src.addEventListener('thinking', e => {
@@ -1399,6 +1405,18 @@ document.getElementById('btn-example').addEventListener('click', () => {
   const choices = EXAMPLE_PROMPTS.filter(p => p !== current);
   const prompt = choices[Math.floor(Math.random() * choices.length)];
   document.getElementById('prompt-input').value = prompt;
+});
+
+function scrollToSection(secId) {
+  const sec = document.getElementById(secId);
+  if (!sec || !sec.classList.contains('visible')) return;
+  sec.scrollIntoView({ behavior: 'smooth', block: 'center' });
+}
+
+STEPS.forEach(stepId => {
+  const el = document.getElementById(stepId);
+  if (!el) return;
+  el.addEventListener('click', () => scrollToSection(STEP_TO_SECTION[stepId]));
 });
 
 document.getElementById('btn-past-runs').addEventListener('click', toggleRunsPanel);
