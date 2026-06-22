@@ -434,21 +434,85 @@ circle.sim-plot-dot-y { fill: var(--red); }
 .sim-table tbody tr:last-child td { border-bottom: none; }
 
 /* ── Results / Report ────────────────────────────────────────────────────── */
-.report-name {
-  font-size: 18px;
-  font-weight: 600;
-  color: var(--text);
-  margin-bottom: 12px;
-  padding-bottom: 8px;
+.report-hero {
+  display: flex; align-items: center; gap: 12px;
+  padding-bottom: 14px;
+  margin-bottom: 16px;
   border-bottom: 1px solid var(--border);
 }
-.report-body h2 { font-size: 16px; margin: 14px 0 6px; }
-.report-body h3 { font-size: 14px; margin: 12px 0 4px; color: var(--text); }
-.report-body h4 { font-size: 13px; margin: 10px 0 4px; color: var(--text-muted); text-transform: uppercase; letter-spacing: .04em; }
-.report-body p  { margin: 0 0 10px; font-size: 14px; line-height: 1.55; }
-.report-body ul { margin: 0 0 10px 20px; }
-.report-body li { margin-bottom: 4px; font-size: 14px; line-height: 1.55; }
-.report-body code { font-family: ui-monospace, monospace; font-size: 13px; background: var(--bg); padding: 1px 4px; border-radius: 3px; }
+.report-hero-name { font-size: 18px; font-weight: 600; color: var(--text); flex: 1; }
+.report-pill {
+  font-size: 12px; font-weight: 600;
+  padding: 3px 10px; border-radius: 999px;
+  white-space: nowrap;
+}
+.report-pill-ok      { background: var(--green-lt); color: var(--green); }
+.report-pill-partial { background: var(--blue-lt);  color: var(--blue); }
+
+.report-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 10px;
+  margin-bottom: 18px;
+}
+.report-stat {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+  text-align: center;
+}
+.report-stat-accent {
+  background: var(--green-lt);
+  border-color: var(--green);
+}
+.report-stat-accent .report-stat-value { color: var(--green); }
+.report-stat-value { font-size: 20px; font-weight: 600; color: var(--text); font-variant-numeric: tabular-nums; }
+.report-stat-label { font-size: 11px; color: var(--text-muted); text-transform: uppercase; letter-spacing: .04em; margin-top: 4px; }
+
+.report-section-title {
+  font-size: 12px; font-weight: 600;
+  color: var(--text-muted); text-transform: uppercase; letter-spacing: .04em;
+  margin: 18px 0 8px;
+  cursor: pointer;
+}
+.report-details > .report-section-title::after { content: ' ▾'; font-size: 10px; }
+.report-details:not([open]) > .report-section-title::after { content: ' ▸'; }
+.report-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+  margin-bottom: 8px;
+}
+.report-table th {
+  text-align: left;
+  font-weight: 500;
+  color: var(--text-muted);
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+}
+.report-table td {
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--bg);
+  font-variant-numeric: tabular-nums;
+}
+.report-table td:first-child { color: var(--text-muted); }
+.report-table tbody tr:last-child td { border-bottom: none; }
+.report-table code { font-family: ui-monospace, monospace; font-size: 12px; background: var(--bg); padding: 1px 5px; border-radius: 3px; }
+
+.report-narrative {
+  margin-top: 18px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+}
+.report-narrative h2 { font-size: 16px; margin: 14px 0 6px; }
+.report-narrative h3 { font-size: 14px; margin: 14px 0 6px; color: var(--text); font-weight: 600; }
+.report-narrative h4 { font-size: 13px; margin: 10px 0 4px; color: var(--text-muted); text-transform: uppercase; letter-spacing: .04em; }
+.report-narrative p  { margin: 0 0 10px; font-size: 14px; line-height: 1.6; color: var(--text); }
+.report-narrative ul { margin: 0 0 10px 20px; }
+.report-narrative li { margin-bottom: 4px; font-size: 14px; line-height: 1.6; }
+.report-narrative code { font-family: ui-monospace, monospace; font-size: 13px; background: var(--bg); padding: 1px 4px; border-radius: 3px; }
 
 /* ── Best Solution overlay plot ──────────────────────────────────────────── */
 polyline.sim-plot-betax.best-initial,

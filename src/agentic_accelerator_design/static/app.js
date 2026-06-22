@@ -4,6 +4,8 @@ const state = {
   lastPrompt: '',
   lastLattice: null,
   lastSimulation: null,
+  lastBestSolution: null,
+  lastRequirements: null,
   mode: 'edit',
   optimizationProblem: null,
   optimizationIterations: [],
@@ -188,6 +190,8 @@ function hydrateFromRun(data) {
   state.optimizationIterations = [];
   state.lastLattice = null;
   state.lastSimulation = null;
+  state.lastBestSolution = null;
+  state.lastRequirements = null;
 
   const a = data.artifacts || {};
   if (!a.requirements) {
@@ -200,6 +204,7 @@ function hydrateFromRun(data) {
   showSection('sec-prompt');
   stepDone('step-prompt');
 
+  state.lastRequirements = a.requirements;
   renderRequirements(a.requirements);
   showSection('sec-requirements');
   stepDone('step-parser');
@@ -228,6 +233,7 @@ function hydrateFromRun(data) {
   }
 
   if (a.best_solution) {
+    state.lastBestSolution = a.best_solution;
     renderBestSolution(a.best_solution);
     showSection('sec-best-solution');
     stepDone('step-best');
@@ -325,6 +331,7 @@ async function editParsed() {
   state.optimizationProblem = null;
   state.optimizationIterations = [];
   state.lastSimulation = null;
+  state.lastBestSolution = null;
   state.mode = 'edit';
   applyMode();
 }
@@ -379,6 +386,8 @@ function resetUI() {
   state.optimizationProblem = null;
   state.optimizationIterations = [];
   state.lastSimulation = null;
+  state.lastBestSolution = null;
+  state.lastRequirements = null;
   applyMode();
   STEPS.forEach(stepReset);
   SECTIONS.forEach(s => s === 'sec-prompt' ? showSection(s) : hideSection(s));
@@ -432,7 +441,9 @@ function connectSSE(runId) {
   });
 
   src.addEventListener('requirements', e => {
-    renderRequirements(JSON.parse(e.data));
+    const reqs = JSON.parse(e.data);
+    state.lastRequirements = reqs;
+    renderRequirements(reqs);
     setPromptLocked(false);
     applyMode();
     document.getElementById('btn-edit').classList.add('hidden');
@@ -451,7 +462,9 @@ function connectSSE(runId) {
   });
 
   src.addEventListener('best_solution', e => {
-    renderBestSolution(JSON.parse(e.data));
+    const best = JSON.parse(e.data);
+    state.lastBestSolution = best;
+    renderBestSolution(best);
   });
 
   src.addEventListener('report', e => {
@@ -1418,9 +1431,90 @@ function renderBestParamsTable(bestParams, problem) {
 
 function renderReport({ name, report }) {
   const body = document.getElementById('results-body');
+  const best = state.lastBestSolution;
+  const target = state.lastRequirements?.target;
+
+  const initial = best?.initial_loss;
+  const bestLoss = best?.best_loss;
+  const reductionPct = (Number.isFinite(initial) && Number.isFinite(bestLoss) && initial > 0)
+    ? (1 - bestLoss / initial) * 100
+    : null;
+  const iterations = state.optimizationIterations?.length || null;
+  const status = best?.tuned_simulation?.status === 'ok' ? 'success' : (best ? 'partial' : 'none');
+
   body.innerHTML = `
-    <div class="report-name">${esc(name || 'Run')}</div>
-    <div class="report-body">${mdToHtml(report || '')}</div>
+    <div class="report-hero">
+      <div class="report-hero-name">${esc(name || 'Run')}</div>
+      ${reportStatusPill(status)}
+    </div>
+    ${renderReportStats(initial, bestLoss, reductionPct, iterations)}
+    ${renderReportBetaCompare(target, best?.tuned_simulation?.outgoing)}
+    ${renderReportTunedParams(best?.best_params, state.optimizationProblem)}
+    <div class="report-narrative">${mdToHtml(report || '')}</div>
+  `;
+}
+
+function reportStatusPill(status) {
+  if (status === 'success') return '<span class="report-pill report-pill-ok">✓ Success</span>';
+  if (status === 'partial') return '<span class="report-pill report-pill-partial">Partial</span>';
+  return '';
+}
+
+function renderReportStats(initial, best, reductionPct, iterations) {
+  const items = [];
+  if (Number.isFinite(initial))      items.push({ label: 'Initial loss', value: fmtLoss(initial) });
+  if (Number.isFinite(best))         items.push({ label: 'Best loss', value: fmtLoss(best), accent: true });
+  if (Number.isFinite(reductionPct)) items.push({ label: 'Reduction', value: `${reductionPct.toFixed(1)}%` });
+  if (iterations)                    items.push({ label: 'Iterations', value: String(iterations) });
+  if (!items.length) return '';
+  return `<div class="report-stats">${items.map(s =>
+    `<div class="report-stat${s.accent ? ' report-stat-accent' : ''}">
+       <div class="report-stat-value">${esc(s.value)}</div>
+       <div class="report-stat-label">${esc(s.label)}</div>
+     </div>`
+  ).join('')}</div>`;
+}
+
+function renderReportBetaCompare(target, achieved) {
+  if (!target || !achieved) return '';
+  const rows = [];
+  const row = (label, t, a) => {
+    if (t == null && a == null) return;
+    const tStr = t == null ? '—' : `${(+t).toFixed(2)} m`;
+    const aStr = a == null ? '—' : `${(+a).toFixed(2)} m`;
+    rows.push(`<tr><td>${label}</td><td>${tStr}</td><td>${aStr}</td></tr>`);
+  };
+  row('β<sub>x</sub>', target.beta_x_m, achieved.beta_x_m);
+  row('β<sub>y</sub>', target.beta_y_m, achieved.beta_y_m);
+  if (!rows.length) return '';
+  return `
+    <div class="report-section-title">Twiss match</div>
+    <table class="report-table">
+      <thead><tr><th>Plane</th><th>Target</th><th>Achieved</th></tr></thead>
+      <tbody>${rows.join('')}</tbody>
+    </table>
+  `;
+}
+
+function renderReportTunedParams(params, problem) {
+  if (!params || !Object.keys(params).length) return '';
+  const initials = problem?.variables || {};
+  const rows = Object.entries(params).map(([name, value]) => {
+    const init = initials[name]?.initial;
+    return `<tr>
+      <td><code>${esc(name)}</code></td>
+      <td>${Number.isFinite(init) ? (+init).toFixed(4) : '—'}</td>
+      <td>${Number.isFinite(value) ? (+value).toFixed(4) : '—'}</td>
+    </tr>`;
+  }).join('');
+  return `
+    <details class="report-details" open>
+      <summary class="report-section-title">Tuned parameters</summary>
+      <table class="report-table">
+        <thead><tr><th>Variable</th><th>Initial</th><th>Best</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </details>
   `;
 }
 
