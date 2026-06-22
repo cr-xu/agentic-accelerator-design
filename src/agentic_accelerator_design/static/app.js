@@ -58,17 +58,27 @@ const THINKING_VERBS = [
   'Crunching', 'Tracking beams', 'Tuning quads', 'Solving Twiss',
 ];
 
+const STEP_TO_BODY = {
+  'step-parser':   'requirements-body',
+  'step-planner':  'lattice-diagram',
+  'step-reporter': 'results-body',
+};
+
 let _thinkingInterval = null;
 
-function showThinking() {
-  document.querySelectorAll('.thinking-indicator').forEach(el => el.classList.remove('hidden'));
+function showThinkingFor(step) {
+  const sectionId = STEP_TO_SECTION[step];
+  const bodyId = STEP_TO_BODY[step];
+  if (!sectionId || !bodyId) return;
+  showSection(sectionId);
+  document.getElementById(bodyId).innerHTML =
+    `<div class="thinking-placeholder"><span class="spinner"></span> <span class="thinking-word">Thinking</span>…</div>`;
   _cycleThinkingWord();
-  if (_thinkingInterval) clearInterval(_thinkingInterval);
-  _thinkingInterval = setInterval(_cycleThinkingWord, 2500);
+  if (!_thinkingInterval) _thinkingInterval = setInterval(_cycleThinkingWord, 2500);
 }
 
-function hideThinking() {
-  document.querySelectorAll('.thinking-indicator').forEach(el => el.classList.add('hidden'));
+function clearThinkingPlaceholders() {
+  document.querySelectorAll('.thinking-placeholder').forEach(el => el.remove());
   if (_thinkingInterval) {
     clearInterval(_thinkingInterval);
     _thinkingInterval = null;
@@ -286,7 +296,7 @@ async function editParsed() {
     });
   }
   setRunning(false);
-  hideThinking();
+  clearThinkingPlaceholders();
   hideSection('sec-lattice');
   hideSection('sec-simulation');
   hideSection('sec-opt-budget');
@@ -351,7 +361,7 @@ function resetUI() {
   setRunning(false);
   setPromptLocked(false);
   clearError();
-  hideThinking();
+  clearThinkingPlaceholders();
   state.mode = 'edit';
   state.optimizationProblem = null;
   state.optimizationIterations = [];
@@ -368,7 +378,7 @@ function onPipelineEnd({ unlockPrompt = true } = {}) {
     state.sseSource = null;
   }
   state.runId = null;
-  hideThinking();
+  clearThinkingPlaceholders();
   if (unlockPrompt) {
     setRunning(false);
     setPromptLocked(false);
@@ -383,7 +393,7 @@ function lockPromptAsCompleted() {
   document.getElementById('btn-stop').disabled = true;
   document.getElementById('btn-example').classList.add('hidden');
   document.getElementById('btn-edit').classList.add('hidden');
-  hideThinking();
+  clearThinkingPlaceholders();
 }
 
 function connectSSE(runId) {
@@ -399,7 +409,9 @@ function connectSSE(runId) {
   });
 
   src.addEventListener('thinking', e => {
-    JSON.parse(e.data).active ? showThinking() : hideThinking();
+    const { active, step } = JSON.parse(e.data);
+    if (active) showThinkingFor(step);
+    else clearThinkingPlaceholders();
   });
 
   src.addEventListener('section', e => {

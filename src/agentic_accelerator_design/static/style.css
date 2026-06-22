@@ -131,7 +131,11 @@ textarea#prompt-input:read-only { background: var(--bg); cursor: not-allowed; }
 .prompt-actions { display: flex; align-items: center; gap: 12px; margin-top: 10px; }
 .prompt-example { font-size: 12px; color: var(--text-muted); cursor: pointer; text-decoration: underline; }
 .prompt-example:hover { color: var(--blue); }
-.thinking-indicator { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--text-muted); }
+.thinking-placeholder {
+  display: flex; align-items: center; gap: 8px;
+  font-size: 13px; color: var(--text-muted);
+  padding: 4px 0;
+}
 
 /* ── Sections ───────────────────────────────────────────────────────────── */
 .section { display: none; }
