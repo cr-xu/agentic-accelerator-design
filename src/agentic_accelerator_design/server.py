@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime as _dt
+import hashlib
 import json
 import threading
 import uuid
@@ -15,7 +16,7 @@ from pathlib import Path
 
 import uvicorn
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ValidationError
 from starlette.types import Scope
@@ -565,6 +566,23 @@ class _NoCacheStatic(StaticFiles):
         response = await super().get_response(path, scope)
         response.headers["Cache-Control"] = "no-cache"
         return response
+
+
+def _asset_version() -> str:
+    h = hashlib.sha256()
+    for name in ("app.js", "style.css"):
+        h.update((STATIC_DIR / name).read_bytes())
+    return h.hexdigest()[:12]
+
+
+@app.get("/", response_class=HTMLResponse)
+@app.get("/index.html", response_class=HTMLResponse)
+def index():
+    """Serve index.html with a hash-versioned ?v= on asset URLs so a stale cached HTML can't keep pulling a stale app.js."""
+    html = (STATIC_DIR / "index.html").read_text()
+    v = _asset_version()
+    html = html.replace('"/app.js"', f'"/app.js?v={v}"').replace('"/style.css"', f'"/style.css?v={v}"')
+    return HTMLResponse(content=html, headers={"Cache-Control": "no-cache"})
 
 
 app.mount("/", _NoCacheStatic(directory=STATIC_DIR, html=True), name="static")
