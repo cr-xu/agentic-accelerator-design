@@ -380,12 +380,12 @@ def _finalize_run(run: Run, error: str | None) -> None:
 
 def _parse_step(run: Run) -> None:
     run.push("step", {"step": "step-parser", "status": "running"})
-    run.push("thinking", {"active": True})
+    run.push("thinking", {"active": True, "step": "step-parser"})
     try:
         config = resolve_report_llm_config()
         requirements = parse_requirements(run.prompt, config)
     finally:
-        run.push("thinking", {"active": False})
+        run.push("thinking", {"active": False, "step": "step-parser"})
     run.parsed_requirements = requirements
     _save_artifact(run, "requirements.json", requirements.model_dump(mode="json"))
     run.push("step", {"step": "step-parser", "status": "done"})
@@ -396,12 +396,12 @@ def _parse_step(run: Run) -> None:
 def _design_step(run: Run) -> None:
     assert run.confirmed_requirements is not None
     run.push("step", {"step": "step-planner", "status": "running"})
-    run.push("thinking", {"active": True})
+    run.push("thinking", {"active": True, "step": "step-planner"})
     try:
         config = resolve_report_llm_config()
         design = design_lattice(run.confirmed_requirements, config)
     finally:
-        run.push("thinking", {"active": False})
+        run.push("thinking", {"active": False, "step": "step-planner"})
     design = augment_lattice_units(run.confirmed_requirements.beam, design)
     run.lattice_design = design
     _save_artifact(run, "lattice.json", design.model_dump(mode="json"))
@@ -533,7 +533,7 @@ def _report_step(run: Run) -> None:
         run.push("step", {"step": "step-reporter", "status": "skipped"})
         return
     run.push("step", {"step": "step-reporter", "status": "running"})
-    run.push("thinking", {"active": True})
+    run.push("thinking", {"active": True, "step": "step-reporter"})
     try:
         config = resolve_report_llm_config()
         output = generate_report(
@@ -545,12 +545,11 @@ def _report_step(run: Run) -> None:
             config=config,
         )
     except Exception as exc:
-        run.push("thinking", {"active": False})
         run.push("step", {"step": "step-reporter", "status": "error"})
         run.push("report_error", {"message": str(exc)})
         return
     finally:
-        run.push("thinking", {"active": False})
+        run.push("thinking", {"active": False, "step": "step-reporter"})
     run.report_name = output.name
     _save_artifact(run, "report.json", output.model_dump(mode="json"))
     _save_artifact(run, "report.md", output.report)
