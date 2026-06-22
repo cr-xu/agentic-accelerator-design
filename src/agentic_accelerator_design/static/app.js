@@ -146,9 +146,84 @@ async function loadRun(runId) {
     if (!res.ok) throw new Error();
     const data = await res.json();
     toggleRunsPanel();
-    console.log('Loaded run:', data);
+    hydrateFromRun(data);
   } catch {
     showError('Could not load run.');
+  }
+}
+
+function hydrateFromRun(data) {
+  if (state.sseSource) {
+    state.sseSource.close();
+    state.sseSource = null;
+  }
+  state.runId = null;
+  clearError();
+  STEPS.forEach(stepReset);
+  SECTIONS.forEach(s => hideSection(s));
+  state.optimizationProblem = null;
+  state.optimizationIterations = [];
+  state.lastLattice = null;
+  state.lastSimulation = null;
+
+  const a = data.artifacts || {};
+  if (!a.requirements) {
+    showError('This run is from an older version and cannot be re-displayed.');
+    return;
+  }
+
+  state.lastPrompt = data.prompt || (typeof a.prompt === 'string' ? a.prompt : '');
+  document.getElementById('prompt-input').value = state.lastPrompt;
+  showSection('sec-prompt');
+  stepDone('step-prompt');
+
+  renderRequirements(a.requirements);
+  showSection('sec-requirements');
+  stepDone('step-parser');
+
+  if (a.lattice) {
+    state.lastLattice = a.lattice;
+    renderLattice(a.lattice);
+    showSection('sec-lattice');
+    stepDone('step-planner');
+  }
+
+  if (a.simulation) {
+    state.lastSimulation = a.simulation;
+    renderSimulation(a.simulation);
+    showSection('sec-simulation');
+    stepDone('step-sim');
+  }
+
+  if (a.optimization) {
+    if (a.optimization_problem) state.optimizationProblem = a.optimization_problem;
+    state.optimizationIterations = a.optimization.iterations || [];
+    renderOptimization({ status: 'final', result: a.optimization });
+    showSection('sec-optimization');
+    stepDone('step-budget');
+    stepDone('step-optimizer');
+  }
+
+  if (a.best_solution) {
+    renderBestSolution(a.best_solution);
+    showSection('sec-best-solution');
+    stepDone('step-best');
+  }
+
+  if (a.report) {
+    renderReport(a.report);
+    showSection('sec-results');
+    stepDone('step-reporter');
+  }
+
+  lockPromptAsCompleted();
+  state.mode = 'done';
+  applyMode();
+
+  const scrollTarget = ['sec-results', 'sec-best-solution', 'sec-optimization', 'sec-simulation', 'sec-lattice', 'sec-requirements']
+    .find(id => document.getElementById(id).classList.contains('visible'));
+  if (scrollTarget) {
+    document.getElementById(scrollTarget).scrollIntoView({ behavior: 'smooth', block: 'center' });
   }
 }
 
@@ -298,11 +373,17 @@ function onPipelineEnd({ unlockPrompt = true } = {}) {
     setRunning(false);
     setPromptLocked(false);
   } else {
-    document.getElementById('btn-run').disabled = true;
-    document.getElementById('btn-stop').disabled = true;
-    document.getElementById('btn-example').classList.add('hidden');
-    document.getElementById('btn-edit').classList.add('hidden');
+    lockPromptAsCompleted();
   }
+}
+
+function lockPromptAsCompleted() {
+  setPromptLocked(true);
+  document.getElementById('btn-run').disabled = true;
+  document.getElementById('btn-stop').disabled = true;
+  document.getElementById('btn-example').classList.add('hidden');
+  document.getElementById('btn-edit').classList.add('hidden');
+  hideThinking();
 }
 
 function connectSSE(runId) {

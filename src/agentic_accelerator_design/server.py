@@ -344,6 +344,8 @@ def _finalize_run(run: Run, error: str | None) -> None:
         artifacts["lattice"] = "lattice.json"
     if run.simulation_result is not None:
         artifacts["simulation"] = "simulation.json"
+    if run.optimization_problem is not None:
+        artifacts["optimization_problem"] = "optimization_problem.json"
     if run.optimization_result is not None:
         artifacts["optimization"] = "optimization.json"
     if run.tuned_lattice is not None:
@@ -440,6 +442,7 @@ def _budget_step(run: Run) -> bool:
         run.push("optimization_skipped", {"reason": str(exc)})
         return False
     run.optimization_problem = problem
+    _save_artifact(run, "optimization_problem.json", problem.model_dump(mode="json"))
     parsed = run.confirmed_requirements.optimization_budget
     suggested = parsed if parsed is not None else suggest_budget(problem)
     run.push("step", {"step": "step-budget", "status": "running"})
