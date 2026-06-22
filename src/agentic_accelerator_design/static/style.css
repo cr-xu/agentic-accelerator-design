@@ -429,6 +429,23 @@ circle.sim-plot-dot-y { fill: var(--red); }
 .sim-table td:first-child { text-align: left; }
 .sim-table tbody tr:last-child td { border-bottom: none; }
 
+/* ── Results / Report ────────────────────────────────────────────────────── */
+.report-name {
+  font-size: 18px;
+  font-weight: 600;
+  color: var(--text);
+  margin-bottom: 12px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+}
+.report-body h2 { font-size: 16px; margin: 14px 0 6px; }
+.report-body h3 { font-size: 14px; margin: 12px 0 4px; color: var(--text); }
+.report-body h4 { font-size: 13px; margin: 10px 0 4px; color: var(--text-muted); text-transform: uppercase; letter-spacing: .04em; }
+.report-body p  { margin: 0 0 10px; font-size: 14px; line-height: 1.55; }
+.report-body ul { margin: 0 0 10px 20px; }
+.report-body li { margin-bottom: 4px; font-size: 14px; line-height: 1.55; }
+.report-body code { font-family: ui-monospace, monospace; font-size: 13px; background: var(--bg); padding: 1px 4px; border-radius: 3px; }
+
 /* ── Best Solution overlay plot ──────────────────────────────────────────── */
 polyline.sim-plot-betax.best-initial,
 line.sim-plot-betax.best-initial    { stroke: var(--blue); stroke-width: 1.25; opacity: .35; stroke-dasharray: 4 3; }

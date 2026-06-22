@@ -36,6 +36,7 @@ from .optimization import (
 )
 from .parser import parse_requirements
 from .planner import design_lattice
+from .reporter import generate_report
 from .simulation import augment_lattice_units, simulate_design
 
 _FRIENDLY_LABELS = {
@@ -113,6 +114,7 @@ class Run:
         self.budget_value: int | None = None
         self.tuned_lattice: LatticeDesign | None = None
         self.tuned_simulation: SimulationResult | None = None
+        self.report_name: str | None = None
 
     def push(self, event: str, data: object | None = None) -> None:
         """Safe to call from any thread."""
@@ -310,6 +312,7 @@ def _run_pipeline(run: Run, prefilled: ParsedRequirements | None) -> None:
             _simulation_step(run)
             if _budget_step(run):
                 _optimization_step(run)
+            _report_step(run)
         run.push("done", {"run_id": run.run_id})
     except Exception as exc:
         error = str(exc)
@@ -345,6 +348,9 @@ def _finalize_run(run: Run, error: str | None) -> None:
         artifacts["optimization"] = "optimization.json"
     if run.tuned_lattice is not None:
         artifacts["best_solution"] = "best_solution.json"
+    if (_runs_dir / run.run_id / "report.json").exists():
+        artifacts["report"] = "report.json"
+        artifacts["report_md"] = "report.md"
 
     if error is not None:
         status = "failed"
@@ -358,7 +364,7 @@ def _finalize_run(run: Run, error: str | None) -> None:
     best_loss = run.optimization_result.best_loss if run.optimization_result else None
     summary = {
         "id": run.run_id,
-        "name": run.run_id,
+        "name": run.report_name or run.run_id,
         "status": status,
         "best_loss": best_loss,
         "date": _dt.datetime.now().isoformat(timespec="seconds"),
@@ -516,6 +522,37 @@ def _emit_best_solution(run: Run, result: OptimizationResult) -> None:
     run.push("best_solution", best_payload)
     status = "done" if tuned_sim.status == "ok" else "error"
     run.push("step", {"step": "step-best", "status": status})
+
+
+def _report_step(run: Run) -> None:
+    if run.confirmed_requirements is None or run.lattice_design is None or run.simulation_result is None:
+        run.push("step", {"step": "step-reporter", "status": "skipped"})
+        return
+    run.push("step", {"step": "step-reporter", "status": "running"})
+    run.push("thinking", {"active": True})
+    try:
+        config = resolve_report_llm_config()
+        output = generate_report(
+            requirements=run.confirmed_requirements,
+            lattice=run.lattice_design,
+            simulation=run.simulation_result,
+            optimization=run.optimization_result,
+            tuned_simulation=run.tuned_simulation,
+            config=config,
+        )
+    except Exception as exc:
+        run.push("thinking", {"active": False})
+        run.push("step", {"step": "step-reporter", "status": "error"})
+        run.push("report_error", {"message": str(exc)})
+        return
+    finally:
+        run.push("thinking", {"active": False})
+    run.report_name = output.name
+    _save_artifact(run, "report.json", output.model_dump(mode="json"))
+    _save_artifact(run, "report.md", output.report)
+    run.push("step", {"step": "step-reporter", "status": "done"})
+    run.push("section", {"id": "sec-results"})
+    run.push("report", output.model_dump(mode="json"))
 
 
 # Static files are mounted last so they don't shadow API routes.

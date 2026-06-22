@@ -1,4 +1,4 @@
-"""Validated data models for the v1 demo workflow."""
+"""Validated data models for the dashboard pipeline."""
 
 from typing import Annotated, Any, Literal, Union
 
@@ -285,6 +285,13 @@ class OptimizationResult(BaseModel):
     iterations: list[OptimizationIteration]
     total_iterations: int
     error: str | None = None
+
+
+class ReportOutput(BaseModel):
+    """LLM-generated run summary: a short name for the Past Runs list and a Markdown report for the Results card."""
+
+    name: str = Field(min_length=1, max_length=80)
+    report: str
 
 
 class FodoTemplate(BaseModel):

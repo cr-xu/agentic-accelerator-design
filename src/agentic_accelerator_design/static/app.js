@@ -217,11 +217,13 @@ async function editParsed() {
   hideSection('sec-opt-budget');
   hideSection('sec-optimization');
   hideSection('sec-best-solution');
+  hideSection('sec-results');
   stepReset('step-planner');
   stepReset('step-sim');
   stepReset('step-budget');
   stepReset('step-optimizer');
   stepReset('step-best');
+  stepReset('step-reporter');
   state.optimizationProblem = null;
   state.optimizationIterations = [];
   state.lastSimulation = null;
@@ -344,6 +346,17 @@ function connectSSE(runId) {
 
   src.addEventListener('best_solution', e => {
     renderBestSolution(JSON.parse(e.data));
+  });
+
+  src.addEventListener('report', e => {
+    renderReport(JSON.parse(e.data));
+  });
+
+  src.addEventListener('report_error', e => {
+    const body = document.getElementById('results-body');
+    if (body) {
+      body.innerHTML = `<div class="sim-error">Report generation failed: ${esc(JSON.parse(e.data).message)}</div>`;
+    }
   });
 
   src.addEventListener('budget_pending', e => {
@@ -1295,6 +1308,42 @@ function renderBestParamsTable(bestParams, problem) {
       </table>
     </details>
   `;
+}
+
+function renderReport({ name, report }) {
+  const body = document.getElementById('results-body');
+  body.innerHTML = `
+    <div class="report-name">${esc(name || 'Run')}</div>
+    <div class="report-body">${mdToHtml(report || '')}</div>
+  `;
+}
+
+function mdToHtml(md) {
+  const lines = String(md).split(/\r?\n/);
+  const out = [];
+  let inList = false;
+  const closeList = () => { if (inList) { out.push('</ul>'); inList = false; } };
+  const inline = s => esc(s)
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/`([^`]+)`/g, '<code>$1</code>');
+
+  for (const raw of lines) {
+    const line = raw.trimEnd();
+    if (!line) { closeList(); continue; }
+    let m;
+    if ((m = /^###\s+(.+)$/.exec(line))) { closeList(); out.push(`<h4>${inline(m[1])}</h4>`); continue; }
+    if ((m = /^##\s+(.+)$/.exec(line)))  { closeList(); out.push(`<h3>${inline(m[1])}</h3>`); continue; }
+    if ((m = /^#\s+(.+)$/.exec(line)))   { closeList(); out.push(`<h2>${inline(m[1])}</h2>`); continue; }
+    if ((m = /^[-*]\s+(.+)$/.exec(line))) {
+      if (!inList) { out.push('<ul>'); inList = true; }
+      out.push(`<li>${inline(m[1])}</li>`);
+      continue;
+    }
+    closeList();
+    out.push(`<p>${inline(line)}</p>`);
+  }
+  closeList();
+  return out.join('\n');
 }
 
 function fmtLoss(v) {
