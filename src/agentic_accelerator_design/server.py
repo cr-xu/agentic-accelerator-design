@@ -18,6 +18,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ValidationError
+from starlette.types import Scope
 
 from .config import resolve_report_llm_config
 from .models import (
@@ -558,8 +559,16 @@ def _report_step(run: Run) -> None:
     run.push("report", output.model_dump(mode="json"))
 
 
-# Static files are mounted last so they don't shadow API routes.
-app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="static")
+class _NoCacheStatic(StaticFiles):
+    """Force revalidation so a cached app.js doesn't silently drop new SSE event handlers."""
+
+    async def get_response(self, path: str, scope: Scope):
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
+app.mount("/", _NoCacheStatic(directory=STATIC_DIR, html=True), name="static")
 
 
 def run_server(
