@@ -22,12 +22,18 @@
   <div class="runs-panel-inner">
     <div class="runs-panel-header">
       <span class="runs-panel-title">Past Runs</span>
-      <button class="runs-close" id="btn-close-runs">✕</button>
+      <div class="runs-panel-actions">
+        <button class="btn btn-outline" id="btn-select-runs" type="button">Select</button>
+        <button class="btn btn-danger hidden" id="btn-delete-runs" type="button" disabled>Delete</button>
+        <button class="btn btn-outline hidden" id="btn-cancel-select" type="button">Cancel</button>
+        <button class="runs-close" id="btn-close-runs">✕</button>
+      </div>
     </div>
     <div class="runs-table-wrap">
       <table class="runs-table">
         <thead>
           <tr>
+            <th class="run-select"><input type="checkbox" id="runs-select-all" aria-label="Select all runs"></th>
             <th>Name</th>
             <th>Status</th>
             <th>Best Loss</th>
@@ -35,7 +41,7 @@
           </tr>
         </thead>
         <tbody id="runs-table-body">
-          <tr><td colspan="4" class="runs-empty">No past runs found.</td></tr>
+          <tr><td colspan="5" class="runs-empty">No past runs found.</td></tr>
         </tbody>
       </table>
     </div>

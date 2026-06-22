@@ -9,6 +9,8 @@ import asyncio
 import datetime as _dt
 import hashlib
 import json
+import re
+import shutil
 import threading
 import uuid
 from collections.abc import AsyncIterator
@@ -172,6 +174,13 @@ class BudgetRequest(BaseModel):
     budget: int
 
 
+class DeleteRunsRequest(BaseModel):
+    run_ids: list[str]
+
+
+_RUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
 def _get_run(run_id: str) -> Run:
     runs: dict[str, Run] = app.state.runs
     if run_id not in runs:
@@ -244,9 +253,7 @@ async def api_stop(req: RunIdRequest):
 async def api_set_budget(req: BudgetRequest):
     run = _get_run(req.run_id)
     if not (1 <= req.budget <= 500):
-        raise HTTPException(
-            status_code=400, detail="Budget must be between 1 and 500."
-        )
+        raise HTTPException(status_code=400, detail="Budget must be between 1 and 500.")
     run.budget_value = req.budget
     run.budget_event.set()
     return {"ok": True}
@@ -275,6 +282,34 @@ async def api_runs():
         )
     summaries.sort(key=lambda r: r.get("date") or "", reverse=True)
     return summaries
+
+
+@app.post("/api/runs/delete")
+async def api_runs_delete(req: DeleteRunsRequest):
+    runs_root = _runs_dir.resolve()
+    deleted: list[str] = []
+    failed: list[dict[str, str]] = []
+    for run_id in req.run_ids:
+        if not _RUN_ID_RE.match(run_id):
+            failed.append({"id": run_id, "error": "invalid id"})
+            continue
+        run_dir = (_runs_dir / run_id).resolve()
+        try:
+            run_dir.relative_to(runs_root)
+        except ValueError:
+            failed.append({"id": run_id, "error": "outside runs dir"})
+            continue
+        if not run_dir.is_dir():
+            failed.append({"id": run_id, "error": "not found"})
+            continue
+        try:
+            shutil.rmtree(run_dir)
+        except OSError as exc:
+            failed.append({"id": run_id, "error": str(exc)})
+            continue
+        deleted.append(run_id)
+        app.state.runs.pop(run_id, None)
+    return {"deleted": deleted, "failed": failed}
 
 
 @app.get("/api/run/{run_id}")
@@ -531,7 +566,11 @@ def _emit_best_solution(run: Run, result: OptimizationResult) -> None:
 
 
 def _report_step(run: Run) -> None:
-    if run.confirmed_requirements is None or run.lattice_design is None or run.simulation_result is None:
+    if (
+        run.confirmed_requirements is None
+        or run.lattice_design is None
+        or run.simulation_result is None
+    ):
         run.push("step", {"step": "step-reporter", "status": "skipped"})
         return
     run.push("step", {"step": "step-reporter", "status": "running"})
@@ -582,7 +621,9 @@ def index():
     """Serve index.html with a hash-versioned ?v= on asset URLs so a stale cached HTML can't keep pulling a stale app.js."""
     html = (STATIC_DIR / "index.html").read_text()
     v = _asset_version()
-    html = html.replace('"/app.js"', f'"/app.js?v={v}"').replace('"/style.css"', f'"/style.css?v={v}"')
+    html = html.replace('"/app.js"', f'"/app.js?v={v}"').replace(
+        '"/style.css"', f'"/style.css?v={v}"'
+    )
     return HTMLResponse(content=html, headers={"Cache-Control": "no-cache"})
 
 

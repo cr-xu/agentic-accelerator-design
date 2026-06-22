@@ -112,11 +112,38 @@ function setPromptLocked(locked) {
   document.getElementById('prompt-input').readOnly = locked;
 }
 
+const selectedRunIds = new Set();
+let selectionMode = false;
+
 function toggleRunsPanel() {
   const panel = document.getElementById('runs-panel');
   const opening = panel.classList.contains('hidden');
   panel.classList.toggle('hidden');
   if (opening) fetchRuns();
+  else exitSelectionMode();
+}
+
+function enterSelectionMode() {
+  selectionMode = true;
+  document.getElementById('runs-panel').classList.add('selecting');
+  document.getElementById('btn-select-runs').classList.add('hidden');
+  document.getElementById('btn-delete-runs').classList.remove('hidden');
+  document.getElementById('btn-cancel-select').classList.remove('hidden');
+  updateRunsSelectionUI();
+}
+
+function exitSelectionMode() {
+  selectionMode = false;
+  selectedRunIds.clear();
+  document.getElementById('runs-panel').classList.remove('selecting');
+  document.getElementById('btn-select-runs').classList.remove('hidden');
+  document.getElementById('btn-delete-runs').classList.add('hidden');
+  document.getElementById('btn-cancel-select').classList.add('hidden');
+  document
+    .querySelectorAll('#runs-table-body .run-check')
+    .forEach(cb => { cb.checked = false; });
+  const master = document.getElementById('runs-select-all');
+  if (master) { master.checked = false; master.indeterminate = false; }
 }
 
 async function fetchRuns() {
@@ -136,14 +163,20 @@ function statusBadge(status) {
 
 function populateRunsTable(runs) {
   const tbody = document.getElementById('runs-table-body');
+  const knownIds = new Set(runs.map(r => r.id));
+  for (const id of [...selectedRunIds]) if (!knownIds.has(id)) selectedRunIds.delete(id);
+
   if (!runs.length) {
-    tbody.innerHTML = '<tr><td colspan="4" class="runs-empty">No past runs found.</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="5" class="runs-empty">No past runs found.</td></tr>';
+    updateRunsSelectionUI();
     return;
   }
   tbody.innerHTML = runs.map(r => {
     const badge = statusBadge(r.status);
     const loss = r.best_loss != null ? r.best_loss.toFixed(4) : '—';
+    const checked = selectedRunIds.has(r.id) ? ' checked' : '';
     return `<tr data-run-id="${r.id}">
+      <td class="run-select"><input type="checkbox" class="run-check" value="${r.id}"${checked} aria-label="Select run"></td>
       <td>${r.name || r.id}</td>
       <td>${badge}</td>
       <td>${loss}</td>
@@ -152,8 +185,90 @@ function populateRunsTable(runs) {
   }).join('');
 
   tbody.querySelectorAll('tr[data-run-id]').forEach(row => {
-    row.addEventListener('click', () => loadRun(row.dataset.runId));
+    row.addEventListener('click', (e) => {
+      if (e.target.closest('.run-select')) return;
+      if (selectionMode) {
+        const cb = row.querySelector('.run-check');
+        if (cb) {
+          cb.checked = !cb.checked;
+          cb.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+        return;
+      }
+      loadRun(row.dataset.runId);
+    });
   });
+  tbody.querySelectorAll('.run-check').forEach(cb => {
+    cb.addEventListener('click', (e) => e.stopPropagation());
+    cb.addEventListener('change', (e) => {
+      const id = e.target.value;
+      if (e.target.checked) selectedRunIds.add(id);
+      else selectedRunIds.delete(id);
+      updateRunsSelectionUI();
+    });
+  });
+  updateRunsSelectionUI();
+}
+
+function updateRunsSelectionUI() {
+  const btn = document.getElementById('btn-delete-runs');
+  const master = document.getElementById('runs-select-all');
+  const boxes = document.querySelectorAll('#runs-table-body .run-check');
+  const n = selectedRunIds.size;
+  btn.disabled = n === 0;
+  btn.textContent = n === 0 ? 'Delete' : `Delete (${n})`;
+  if (master) {
+    if (boxes.length === 0) {
+      master.checked = false;
+      master.indeterminate = false;
+    } else if (n === 0) {
+      master.checked = false;
+      master.indeterminate = false;
+    } else if (n === boxes.length) {
+      master.checked = true;
+      master.indeterminate = false;
+    } else {
+      master.checked = false;
+      master.indeterminate = true;
+    }
+  }
+}
+
+function toggleSelectAllRuns(checked) {
+  const boxes = document.querySelectorAll('#runs-table-body .run-check');
+  boxes.forEach(cb => {
+    cb.checked = checked;
+    if (checked) selectedRunIds.add(cb.value);
+    else selectedRunIds.delete(cb.value);
+  });
+  updateRunsSelectionUI();
+}
+
+async function deleteSelectedRuns() {
+  const ids = [...selectedRunIds];
+  if (!ids.length) return;
+  const msg = ids.length === 1
+    ? 'Delete 1 past run? This cannot be undone.'
+    : `Delete ${ids.length} past runs? This cannot be undone.`;
+  if (!window.confirm(msg)) return;
+  try {
+    const res = await fetch('/api/runs/delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ run_ids: ids }),
+    });
+    if (!res.ok) throw new Error(await res.text());
+    const data = await res.json();
+    data.deleted.forEach(id => selectedRunIds.delete(id));
+    if (data.failed && data.failed.length) {
+      const first = data.failed[0];
+      showError(`Failed to delete ${data.failed.length} run(s): ${first.error}`);
+    }
+  } catch (e) {
+    showError(e.message || 'Failed to delete runs.');
+  }
+  exitSelectionMode();
+  fetchRuns();
 }
 
 async function loadRun(runId) {
@@ -1677,6 +1792,10 @@ STEPS.forEach(stepId => {
 
 document.getElementById('btn-past-runs').addEventListener('click', toggleRunsPanel);
 document.getElementById('btn-close-runs').addEventListener('click', toggleRunsPanel);
+document.getElementById('btn-select-runs').addEventListener('click', enterSelectionMode);
+document.getElementById('btn-cancel-select').addEventListener('click', exitSelectionMode);
+document.getElementById('btn-delete-runs').addEventListener('click', deleteSelectedRuns);
+document.getElementById('runs-select-all').addEventListener('change', (e) => toggleSelectAllRuns(e.target.checked));
 document.getElementById('btn-run').addEventListener('click', startRun);
 document.getElementById('btn-stop').addEventListener('click', stopRun);
 document.getElementById('btn-edit').addEventListener('click', stopRun);

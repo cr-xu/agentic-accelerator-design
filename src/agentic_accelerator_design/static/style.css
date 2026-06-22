@@ -680,6 +680,15 @@ circle.opt-plot-dot    { fill: var(--text-muted); opacity: .55; }
   margin-bottom: 12px;
 }
 .runs-panel-title { font-weight: 600; font-size: 14px; }
+.runs-panel-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.runs-panel-actions .btn-danger {
+  padding: 4px 10px;
+  font-size: 12px;
+}
 .runs-close {
   background: none;
   border: none;
@@ -719,6 +728,16 @@ circle.opt-plot-dot    { fill: var(--text-muted); opacity: .55; }
 }
 .runs-table tbody tr:last-child td { border-bottom: none; }
 .runs-table tbody tr:hover { background: var(--bg); cursor: pointer; }
+.runs-table .run-select { display: none; }
+.runs-panel.selecting .runs-table .run-select {
+  display: table-cell;
+  width: 28px;
+  padding-left: 12px;
+  padding-right: 0;
+  text-align: center;
+  cursor: default;
+}
+.runs-panel.selecting .runs-table .run-select input { cursor: pointer; margin: 0; }
 .runs-empty { color: var(--text-muted); text-align: center; padding: 20px !important; }
 .badge {
   display: inline-flex;

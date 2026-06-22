@@ -2,12 +2,15 @@ import asyncio
 import threading
 
 import pytest
+from fastapi.testclient import TestClient
 
+import agentic_accelerator_design.server as server_module
 from agentic_accelerator_design.models import (
     BeamInput,
     Drift,
     LatticeDesign,
     NotesBundle,
+    OptimizationResult,
     ParsedRequirements,
     Quadrupole,
     SimulationResult,
@@ -15,7 +18,6 @@ from agentic_accelerator_design.models import (
     TwissPlane,
     TwissPoint,
 )
-from agentic_accelerator_design.models import OptimizationResult
 from agentic_accelerator_design.server import (
     Run,
     _budget_step,
@@ -23,13 +25,18 @@ from agentic_accelerator_design.server import (
     _finalize_run,
     _save_artifact,
 )
-import agentic_accelerator_design.server as server_module
 
 
 def _twiss(beta: float = 10.0) -> TwissPoint:
     return TwissPoint(
-        s_m=0.0, beta_x_m=beta, alpha_x=0.0, beta_y_m=beta, alpha_y=0.0,
-        sigma_x_m=0.0, sigma_y_m=0.0, energy_eV=1.0e9,
+        s_m=0.0,
+        beta_x_m=beta,
+        alpha_x=0.0,
+        beta_y_m=beta,
+        alpha_y=0.0,
+        sigma_x_m=0.0,
+        sigma_y_m=0.0,
+        energy_eV=1.0e9,
     )
 
 
@@ -43,8 +50,10 @@ def _make_run(
     run.confirmed_requirements = ParsedRequirements(
         summary="x",
         beam=BeamInput(
-            particle="electron", energy_eV=1.0e9,
-            twiss_x=TwissPlane(beta_m=10.0), twiss_y=TwissPlane(beta_m=10.0),
+            particle="electron",
+            energy_eV=1.0e9,
+            twiss_x=TwissPlane(beta_m=10.0),
+            twiss_y=TwissPlane(beta_m=10.0),
             emittance_x_normalized_m_rad=1.0e-6,
             emittance_y_normalized_m_rad=1.0e-6,
         ),
@@ -61,7 +70,9 @@ def _make_run(
     )
     run.simulation_result = SimulationResult(
         status=sim_status,
-        incoming=_twiss(), outgoing=_twiss(), per_element=[_twiss()],
+        incoming=_twiss(),
+        outgoing=_twiss(),
+        per_element=[_twiss()],
         total_length_m=0.4,
     )
     return run
@@ -130,13 +141,19 @@ def test_budget_step_skips_when_no_tunable_quads():
     assert _budget_step(run) is False
 
 
-def test_save_and_finalize_writes_result_index_with_artifact_pointers(tmp_path, monkeypatch):
+def test_save_and_finalize_writes_result_index_with_artifact_pointers(
+    tmp_path, monkeypatch
+):
     monkeypatch.setattr(server_module, "_runs_dir", tmp_path)
     run = _make_run()
     _save_artifact(run, "prompt.txt", "test prompt")
-    _save_artifact(run, "requirements.json", run.confirmed_requirements.model_dump(mode="json"))
+    _save_artifact(
+        run, "requirements.json", run.confirmed_requirements.model_dump(mode="json")
+    )
     _save_artifact(run, "lattice.json", run.lattice_design.model_dump(mode="json"))
-    _save_artifact(run, "simulation.json", run.simulation_result.model_dump(mode="json"))
+    _save_artifact(
+        run, "simulation.json", run.simulation_result.model_dump(mode="json")
+    )
 
     _finalize_run(run, error=None)
 
@@ -147,7 +164,12 @@ def test_save_and_finalize_writes_result_index_with_artifact_pointers(tmp_path, 
     assert result["status"] == "ok"
     assert result["prompt"] == "x"
     assert result["error"] is None
-    assert set(result["artifacts"]) == {"prompt", "requirements", "lattice", "simulation"}
+    assert set(result["artifacts"]) == {
+        "prompt",
+        "requirements",
+        "lattice",
+        "simulation",
+    }
 
 
 def test_finalize_run_marks_status_failed_when_error_given(tmp_path, monkeypatch):
@@ -157,9 +179,53 @@ def test_finalize_run_marks_status_failed_when_error_given(tmp_path, monkeypatch
 
     _finalize_run(run, error="planner crashed")
 
-    result = __import__("json").loads((tmp_path / run.run_id / "result.json").read_text())
+    result = __import__("json").loads(
+        (tmp_path / run.run_id / "result.json").read_text()
+    )
     assert result["status"] == "failed"
     assert result["error"] == "planner crashed"
+
+
+def test_delete_runs_removes_existing_dirs_and_reports_failures(tmp_path, monkeypatch):
+    monkeypatch.setattr(server_module, "_runs_dir", tmp_path)
+    (tmp_path / "abc123").mkdir()
+    (tmp_path / "abc123" / "result.json").write_text("{}")
+    (tmp_path / "def456").mkdir()
+    (tmp_path / "def456" / "result.json").write_text("{}")
+
+    client = TestClient(server_module.app)
+    response = client.post(
+        "/api/runs/delete",
+        json={"run_ids": ["abc123", "def456", "ghost9", "../escape"]},
+    )
+
+    assert response.status_code == 200
+    data = response.json()
+    assert sorted(data["deleted"]) == ["abc123", "def456"]
+    failed_ids = {f["id"] for f in data["failed"]}
+    assert failed_ids == {"ghost9", "../escape"}
+    assert not (tmp_path / "abc123").exists()
+    assert not (tmp_path / "def456").exists()
+
+
+def test_delete_runs_rejects_path_traversal(tmp_path, monkeypatch):
+    sibling = tmp_path / "sibling"
+    sibling.mkdir()
+    (sibling / "keep.txt").write_text("keep me")
+    runs_root = tmp_path / "runs"
+    runs_root.mkdir()
+    monkeypatch.setattr(server_module, "_runs_dir", runs_root)
+
+    client = TestClient(server_module.app)
+    response = client.post(
+        "/api/runs/delete",
+        json={"run_ids": ["../sibling"]},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["deleted"] == []
+    assert sibling.exists()
+    assert (sibling / "keep.txt").exists()
 
 
 def test_emit_best_solution_re_simulates_with_tuned_params():
