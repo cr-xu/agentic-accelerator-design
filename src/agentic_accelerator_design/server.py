@@ -6,6 +6,7 @@ Start with:  aad serve --port 8080 --runs-dir runs/
 from __future__ import annotations
 
 import asyncio
+import datetime as _dt
 import json
 import threading
 import uuid
@@ -277,17 +278,31 @@ async def api_run(run_id: str):
     result_path = run_dir / "result.json"
     if not result_path.exists():
         raise HTTPException(status_code=404, detail="Run not found.")
-    return json.loads(result_path.read_text())
+    result = json.loads(result_path.read_text())
+    artifacts: dict[str, object] = {}
+    for key, filename in result.get("artifacts", {}).items():
+        path = run_dir / filename
+        if not path.exists():
+            continue
+        if filename.endswith(".json"):
+            artifacts[key] = json.loads(path.read_text())
+        else:
+            artifacts[key] = path.read_text()
+    result["artifacts"] = artifacts
+    return result
 
 
 def _run_pipeline(run: Run, prefilled: ParsedRequirements | None) -> None:
+    error: str | None = None
     try:
         run.push("started", {"run_id": run.run_id, "prompt": run.prompt})
+        _save_artifact(run, "prompt.txt", run.prompt)
         if prefilled is None:
             _parse_step(run)
         else:
             run.parsed_requirements = prefilled
             run.confirmed_requirements = prefilled
+            _save_artifact(run, "requirements.json", prefilled.model_dump(mode="json"))
             run.push("step", {"step": "step-parser", "status": "done"})
             run.push("section", {"id": "sec-requirements"})
             run.push("requirements", prefilled.model_dump(mode="json"))
@@ -297,9 +312,61 @@ def _run_pipeline(run: Run, prefilled: ParsedRequirements | None) -> None:
                 _optimization_step(run)
         run.push("done", {"run_id": run.run_id})
     except Exception as exc:
-        run.push("error_msg", {"message": str(exc)})
+        error = str(exc)
+        run.push("error_msg", {"message": error})
     finally:
+        _finalize_run(run, error)
         run.close()
+
+
+def _save_artifact(run: Run, filename: str, payload) -> None:
+    """Write one artifact to runs/<run_id>/<filename>; payload is str or JSON-serializable."""
+    run_dir = _runs_dir / run.run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    path = run_dir / filename
+    if isinstance(payload, str):
+        path.write_text(payload)
+    else:
+        path.write_text(json.dumps(payload, indent=2))
+
+
+def _finalize_run(run: Run, error: str | None) -> None:
+    """Write the result.json index that /api/runs reads."""
+    if run.confirmed_requirements is None and run.parsed_requirements is None:
+        return
+    artifacts: dict[str, str] = {"prompt": "prompt.txt"}
+    if (_runs_dir / run.run_id / "requirements.json").exists():
+        artifacts["requirements"] = "requirements.json"
+    if run.lattice_design is not None:
+        artifacts["lattice"] = "lattice.json"
+    if run.simulation_result is not None:
+        artifacts["simulation"] = "simulation.json"
+    if run.optimization_result is not None:
+        artifacts["optimization"] = "optimization.json"
+    if run.tuned_lattice is not None:
+        artifacts["best_solution"] = "best_solution.json"
+
+    if error is not None:
+        status = "failed"
+    elif run.optimization_result is not None:
+        status = run.optimization_result.status
+    elif run.simulation_result is not None:
+        status = run.simulation_result.status
+    else:
+        status = "incomplete"
+
+    best_loss = run.optimization_result.best_loss if run.optimization_result else None
+    summary = {
+        "id": run.run_id,
+        "name": run.run_id,
+        "status": status,
+        "best_loss": best_loss,
+        "date": _dt.datetime.now().isoformat(timespec="seconds"),
+        "prompt": run.prompt,
+        "error": error,
+        "artifacts": artifacts,
+    }
+    _save_artifact(run, "result.json", summary)
 
 
 def _parse_step(run: Run) -> None:
@@ -311,6 +378,7 @@ def _parse_step(run: Run) -> None:
     finally:
         run.push("thinking", {"active": False})
     run.parsed_requirements = requirements
+    _save_artifact(run, "requirements.json", requirements.model_dump(mode="json"))
     run.push("step", {"step": "step-parser", "status": "done"})
     run.push("section", {"id": "sec-requirements"})
     run.push("requirements", requirements.model_dump(mode="json"))
@@ -327,6 +395,7 @@ def _design_step(run: Run) -> None:
         run.push("thinking", {"active": False})
     design = augment_lattice_units(run.confirmed_requirements.beam, design)
     run.lattice_design = design
+    _save_artifact(run, "lattice.json", design.model_dump(mode="json"))
     run.push("step", {"step": "step-planner", "status": "done"})
     run.push("section", {"id": "sec-lattice"})
     run.push("lattice", design.model_dump(mode="json"))
@@ -338,6 +407,7 @@ def _simulation_step(run: Run) -> None:
     run.push("step", {"step": "step-sim", "status": "running"})
     result = simulate_design(run.confirmed_requirements.beam, run.lattice_design)
     run.simulation_result = result
+    _save_artifact(run, "simulation.json", result.model_dump(mode="json"))
     if result.status == "ok":
         run.push("step", {"step": "step-sim", "status": "done"})
     else:
@@ -415,6 +485,7 @@ def _optimization_step(run: Run) -> None:
         stop_event=run.stop_event,
     )
     run.optimization_result = result
+    _save_artifact(run, "optimization.json", result.model_dump(mode="json"))
     if result.status == "ok":
         run.push("step", {"step": "step-optimizer", "status": "done"})
     else:
@@ -433,17 +504,16 @@ def _emit_best_solution(run: Run, result: OptimizationResult) -> None:
     tuned_sim = simulate_design(run.confirmed_requirements.beam, tuned)
     run.tuned_lattice = tuned
     run.tuned_simulation = tuned_sim
+    best_payload = {
+        "tuned_lattice": tuned.model_dump(mode="json"),
+        "tuned_simulation": tuned_sim.model_dump(mode="json"),
+        "initial_loss": result.initial_loss,
+        "best_loss": result.best_loss,
+        "best_params": result.best_params,
+    }
+    _save_artifact(run, "best_solution.json", best_payload)
     run.push("section", {"id": "sec-best-solution"})
-    run.push(
-        "best_solution",
-        {
-            "tuned_lattice": tuned.model_dump(mode="json"),
-            "tuned_simulation": tuned_sim.model_dump(mode="json"),
-            "initial_loss": result.initial_loss,
-            "best_loss": result.best_loss,
-            "best_params": result.best_params,
-        },
-    )
+    run.push("best_solution", best_payload)
     status = "done" if tuned_sim.status == "ok" else "error"
     run.push("step", {"step": "step-best", "status": status})
 

@@ -16,7 +16,14 @@ from agentic_accelerator_design.models import (
     TwissPoint,
 )
 from agentic_accelerator_design.models import OptimizationResult
-from agentic_accelerator_design.server import Run, _budget_step, _emit_best_solution
+from agentic_accelerator_design.server import (
+    Run,
+    _budget_step,
+    _emit_best_solution,
+    _finalize_run,
+    _save_artifact,
+)
+import agentic_accelerator_design.server as server_module
 
 
 def _twiss(beta: float = 10.0) -> TwissPoint:
@@ -121,6 +128,38 @@ def test_budget_step_skips_when_no_tunable_quads():
     )
 
     assert _budget_step(run) is False
+
+
+def test_save_and_finalize_writes_result_index_with_artifact_pointers(tmp_path, monkeypatch):
+    monkeypatch.setattr(server_module, "_runs_dir", tmp_path)
+    run = _make_run()
+    _save_artifact(run, "prompt.txt", "test prompt")
+    _save_artifact(run, "requirements.json", run.confirmed_requirements.model_dump(mode="json"))
+    _save_artifact(run, "lattice.json", run.lattice_design.model_dump(mode="json"))
+    _save_artifact(run, "simulation.json", run.simulation_result.model_dump(mode="json"))
+
+    _finalize_run(run, error=None)
+
+    run_dir = tmp_path / run.run_id
+    assert (run_dir / "prompt.txt").read_text() == "test prompt"
+    result = __import__("json").loads((run_dir / "result.json").read_text())
+    assert result["id"] == run.run_id
+    assert result["status"] == "ok"
+    assert result["prompt"] == "x"
+    assert result["error"] is None
+    assert set(result["artifacts"]) == {"prompt", "requirements", "lattice", "simulation"}
+
+
+def test_finalize_run_marks_status_failed_when_error_given(tmp_path, monkeypatch):
+    monkeypatch.setattr(server_module, "_runs_dir", tmp_path)
+    run = _make_run()
+    _save_artifact(run, "prompt.txt", "x")
+
+    _finalize_run(run, error="planner crashed")
+
+    result = __import__("json").loads((tmp_path / run.run_id / "result.json").read_text())
+    assert result["status"] == "failed"
+    assert result["error"] == "planner crashed"
 
 
 def test_emit_best_solution_re_simulates_with_tuned_params():
