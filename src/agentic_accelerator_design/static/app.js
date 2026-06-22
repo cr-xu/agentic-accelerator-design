@@ -126,6 +126,12 @@ async function fetchRuns() {
   }
 }
 
+function statusBadge(status) {
+  if (status === 'ok' || status === 'success') return '<span class="badge badge-success">Success</span>';
+  if (status === 'incomplete')                 return '<span class="badge badge-running">Incomplete</span>';
+  return '<span class="badge badge-failure">Failure</span>';
+}
+
 function populateRunsTable(runs) {
   const tbody = document.getElementById('runs-table-body');
   if (!runs.length) {
@@ -133,9 +139,7 @@ function populateRunsTable(runs) {
     return;
   }
   tbody.innerHTML = runs.map(r => {
-    const badge = r.status === 'success'
-      ? '<span class="badge badge-success">Success</span>'
-      : '<span class="badge badge-failure">Failure</span>';
+    const badge = statusBadge(r.status);
     const loss = r.best_loss != null ? r.best_loss.toFixed(4) : '—';
     return `<tr data-run-id="${r.id}">
       <td>${r.name || r.id}</td>
