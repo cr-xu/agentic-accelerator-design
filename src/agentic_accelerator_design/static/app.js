@@ -167,7 +167,16 @@ function hydrateFromRun(data) {
     state.sseSource.close();
     state.sseSource = null;
   }
+  const priorRunId = state.runId;
   state.runId = null;
+  if (priorRunId) {
+    fetch('/api/stop', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ run_id: priorRunId }),
+    }).catch(() => {});
+  }
+  clearThinkingPlaceholders();
   clearError();
   STEPS.forEach(stepReset);
   SECTIONS.forEach(s => hideSection(s));
