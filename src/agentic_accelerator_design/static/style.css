@@ -595,9 +595,14 @@ circle.opt-plot-dot    { fill: var(--text-muted); opacity: .55; }
 
 /* ── Past runs panel ────────────────────────────────────────────────────── */
 .runs-panel {
+  position: fixed;
+  top: 52px;
+  left: 0;
+  right: 0;
+  z-index: 90;
   background: var(--surface);
   border-bottom: 1px solid var(--border);
-  box-shadow: 0 4px 12px rgba(0,0,0,.1);
+  box-shadow: 0 4px 12px rgba(0,0,0,.15);
 }
 .runs-panel-inner {
   max-width: 1200px;
