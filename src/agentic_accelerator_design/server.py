@@ -257,7 +257,7 @@ async def api_runs():
     if not _runs_dir.exists():
         return []
     summaries = []
-    for run_dir in sorted(_runs_dir.iterdir(), reverse=True):
+    for run_dir in _runs_dir.iterdir():
         if not run_dir.is_dir():
             continue
         result_path = run_dir / "result.json"
@@ -273,6 +273,7 @@ async def api_runs():
                 "date": data.get("date"),
             }
         )
+    summaries.sort(key=lambda r: r.get("date") or "", reverse=True)
     return summaries
 
 
