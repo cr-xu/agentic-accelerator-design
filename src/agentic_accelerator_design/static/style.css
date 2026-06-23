@@ -647,6 +647,19 @@ circle.opt-plot-dot    { fill: var(--text-muted); opacity: .55; }
 .opt-vars td:first-child { text-align: left; }
 .opt-vars tbody tr:last-child td { border-bottom: none; }
 .opt-vars code { font-family: ui-monospace, monospace; font-size: 12px; }
+.bound-source {
+  display: inline-block;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 10px;
+  margin-left: 6px;
+  text-transform: uppercase;
+  letter-spacing: .03em;
+  vertical-align: middle;
+}
+.bound-source-planner { background: var(--blue-lt); color: var(--blue); }
+.bound-source-physics { background: var(--bg);      color: var(--text-muted); border: 1px solid var(--border); }
 
 /* ── Error banner ───────────────────────────────────────────────────────── */
 .error-banner {

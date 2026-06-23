@@ -116,6 +116,28 @@ class ParsedRequirements(BaseModel):
     optimization_budget: int | None = Field(default=None, ge=4, le=500)
 
 
+def _check_bounds_consistency(
+    field_name: str,
+    value: float | None,
+    lower: float | None,
+    upper: float | None,
+) -> None:
+    """Validate planner-supplied optimization bounds for one field.
+
+    Both bounds are optional and may be supplied independently. The initial
+    value (if set) must lie inside whichever bounds are present.
+    """
+    if lower is not None and upper is not None and lower >= upper:
+        raise ValueError(
+            f"{field_name}_min must be strictly less than {field_name}_max"
+        )
+    if value is not None:
+        if lower is not None and value < lower:
+            raise ValueError(f"{field_name} must be >= {field_name}_min")
+        if upper is not None and value > upper:
+            raise ValueError(f"{field_name} must be <= {field_name}_max")
+
+
 class _ElementBase(BaseModel):
     name: str
     length_m: float = Field(default=0.0, ge=0.0)
@@ -129,6 +151,8 @@ class Quadrupole(_ElementBase):
     kind: Literal["quadrupole"] = "quadrupole"
     k1_1_per_m2: float | None = None
     gradient_T_per_m: float | None = None
+    k1_1_per_m2_min: float | None = None
+    k1_1_per_m2_max: float | None = None
 
     @model_validator(mode="after")
     def needs_strength(self) -> "Quadrupole":
@@ -136,6 +160,9 @@ class Quadrupole(_ElementBase):
             raise ValueError(
                 "Quadrupole needs either k1_1_per_m2 (normalized) or gradient_T_per_m (physical)"
             )
+        _check_bounds_consistency(
+            "k1_1_per_m2", self.k1_1_per_m2, self.k1_1_per_m2_min, self.k1_1_per_m2_max
+        )
         return self
 
 
@@ -143,6 +170,8 @@ class Sextupole(_ElementBase):
     kind: Literal["sextupole"] = "sextupole"
     k2_1_per_m3: float | None = None
     gradient2_T_per_m2: float | None = None
+    k2_1_per_m3_min: float | None = None
+    k2_1_per_m3_max: float | None = None
 
     @model_validator(mode="after")
     def needs_strength(self) -> "Sextupole":
@@ -150,6 +179,9 @@ class Sextupole(_ElementBase):
             raise ValueError(
                 "Sextupole needs either k2_1_per_m3 (normalized) or gradient2_T_per_m2 (physical)"
             )
+        _check_bounds_consistency(
+            "k2_1_per_m3", self.k2_1_per_m3, self.k2_1_per_m3_min, self.k2_1_per_m3_max
+        )
         return self
 
 
@@ -175,6 +207,8 @@ class Dipole(_ElementBase):
     edge_angle_out_rad: float = 0.0
     gap_m: float = 0.0
     fringe_field_integral: float = 0.0
+    bend_angle_rad_min: float | None = None
+    bend_angle_rad_max: float | None = None
 
     @model_validator(mode="after")
     def needs_bend(self) -> "Dipole":
@@ -182,6 +216,12 @@ class Dipole(_ElementBase):
             raise ValueError(
                 "Dipole needs either bend_angle_rad (geometric) or field_T (physical)"
             )
+        _check_bounds_consistency(
+            "bend_angle_rad",
+            self.bend_angle_rad,
+            self.bend_angle_rad_min,
+            self.bend_angle_rad_max,
+        )
         return self
 
 
@@ -189,6 +229,8 @@ class Solenoid(_ElementBase):
     kind: Literal["solenoid"] = "solenoid"
     k_1_per_m: float | None = None
     field_T: float | None = None
+    k_1_per_m_min: float | None = None
+    k_1_per_m_max: float | None = None
 
     @model_validator(mode="after")
     def needs_strength(self) -> "Solenoid":
@@ -196,6 +238,9 @@ class Solenoid(_ElementBase):
             raise ValueError(
                 "Solenoid needs either k_1_per_m (normalized) or field_T (physical axial B_z)"
             )
+        _check_bounds_consistency(
+            "k_1_per_m", self.k_1_per_m, self.k_1_per_m_min, self.k_1_per_m_max
+        )
         return self
 
 
@@ -204,18 +249,50 @@ class Cavity(_ElementBase):
     voltage_V: float
     frequency_Hz: PositiveFloat
     phase_rad: float = 0.0
+    voltage_V_min: float | None = None
+    voltage_V_max: float | None = None
+    phase_rad_min: float | None = None
+    phase_rad_max: float | None = None
+
+    @model_validator(mode="after")
+    def validate_bounds(self) -> "Cavity":
+        _check_bounds_consistency(
+            "voltage_V", self.voltage_V, self.voltage_V_min, self.voltage_V_max
+        )
+        _check_bounds_consistency(
+            "phase_rad", self.phase_rad, self.phase_rad_min, self.phase_rad_max
+        )
+        return self
 
 
 class HorizontalCorrector(_ElementBase):
     kind: Literal["hcor"] = "hcor"
     angle_rad: float | None = None
     field_integral_T_m: float | None = None
+    angle_rad_min: float | None = None
+    angle_rad_max: float | None = None
+
+    @model_validator(mode="after")
+    def validate_bounds(self) -> "HorizontalCorrector":
+        _check_bounds_consistency(
+            "angle_rad", self.angle_rad, self.angle_rad_min, self.angle_rad_max
+        )
+        return self
 
 
 class VerticalCorrector(_ElementBase):
     kind: Literal["vcor"] = "vcor"
     angle_rad: float | None = None
     field_integral_T_m: float | None = None
+    angle_rad_min: float | None = None
+    angle_rad_max: float | None = None
+
+    @model_validator(mode="after")
+    def validate_bounds(self) -> "VerticalCorrector":
+        _check_bounds_consistency(
+            "angle_rad", self.angle_rad, self.angle_rad_min, self.angle_rad_max
+        )
+        return self
 
 
 class Monitor(_ElementBase):
@@ -321,6 +398,7 @@ class DesignVariable(BaseModel):
     lower: float
     upper: float
     initial: float
+    bound_source: Literal["planner", "physics-default"] | None = None
 
     @model_validator(mode="after")
     def validate_bounds(self) -> "DesignVariable":

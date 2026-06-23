@@ -117,6 +117,49 @@ def test_lattice_design_rejects_unknown_kind():
         )
 
 
+def test_quadrupole_rejects_initial_below_planner_supplied_min():
+    with pytest.raises(ValidationError, match="k1_1_per_m2_min"):
+        Quadrupole(
+            name="QF",
+            length_m=0.2,
+            k1_1_per_m2=0.5,
+            k1_1_per_m2_min=1.0,
+        )
+
+
+def test_quadrupole_rejects_initial_above_planner_supplied_max():
+    with pytest.raises(ValidationError, match="k1_1_per_m2_max"):
+        Quadrupole(
+            name="QF",
+            length_m=0.2,
+            k1_1_per_m2=5.0,
+            k1_1_per_m2_max=3.0,
+        )
+
+
+def test_sextupole_rejects_min_not_less_than_max():
+    with pytest.raises(ValidationError, match="strictly less than"):
+        Sextupole(
+            name="SF",
+            length_m=0.1,
+            k2_1_per_m3=10.0,
+            k2_1_per_m3_min=5.0,
+            k2_1_per_m3_max=5.0,
+        )
+
+
+def test_cavity_validates_both_voltage_and_phase_bound_pairs():
+    with pytest.raises(ValidationError, match="phase_rad"):
+        Cavity(
+            name="RF1",
+            length_m=0.3,
+            voltage_V=1.0e6,
+            frequency_Hz=1.3e9,
+            phase_rad=2.0,
+            phase_rad_max=1.0,
+        )
+
+
 def test_lattice_design_rejects_missing_required_field():
     with pytest.raises(ValidationError):
         LatticeDesign.model_validate(

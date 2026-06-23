@@ -64,8 +64,20 @@ def _make_run(
     run.lattice_design = LatticeDesign(
         name="L",
         elements=[
-            Quadrupole(name="QF", length_m=0.2, k1_1_per_m2=1.0),
-            Quadrupole(name="QD", length_m=0.2, k1_1_per_m2=-1.0),
+            Quadrupole(
+                name="QF",
+                length_m=0.2,
+                k1_1_per_m2=1.0,
+                k1_1_per_m2_min=-2.0,
+                k1_1_per_m2_max=2.0,
+            ),
+            Quadrupole(
+                name="QD",
+                length_m=0.2,
+                k1_1_per_m2=-1.0,
+                k1_1_per_m2_min=-2.0,
+                k1_1_per_m2_max=2.0,
+            ),
         ],
     )
     run.simulation_result = SimulationResult(

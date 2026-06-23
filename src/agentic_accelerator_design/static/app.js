@@ -1349,7 +1349,7 @@ function renderVariableTable(problem, bestParams) {
       <td><code>${esc(name)}</code></td>
       <td>${fmtParam(v.initial)}</td>
       <td>${best == null ? '—' : fmtParam(best)}</td>
-      <td>[${fmtParam(v.lower)}, ${fmtParam(v.upper)}]</td>
+      <td>[${fmtParam(v.lower)}, ${fmtParam(v.upper)}] ${boundSourceBadge(v.bound_source)}</td>
     </tr>`;
   }).join('');
   return `
@@ -1361,6 +1361,16 @@ function renderVariableTable(problem, bestParams) {
       </table>
     </details>
   `;
+}
+
+function boundSourceBadge(source) {
+  if (source === 'planner') {
+    return '<span class="bound-source bound-source-planner" title="Range set by the planner">planner</span>';
+  }
+  if (source === 'physics-default') {
+    return '<span class="bound-source bound-source-physics" title="No planner bounds — derived from beam rigidity and nominal hardware limits">physics default</span>';
+  }
+  return '';
 }
 
 function renderBestSolution({ tuned_lattice, tuned_simulation, initial_loss, best_loss, best_params }) {

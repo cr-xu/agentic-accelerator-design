@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import threading
 from collections.abc import Callable, Mapping
-from typing import Any
+from typing import Any, NamedTuple
 
 from .models import (
     BeamInput,
@@ -25,22 +25,112 @@ from .models import (
 from .simulation import FodoSimulation, MissingDependencyError, simulate_design
 
 
+class TunableField(NamedTuple):
+    """One tunable field on an element class.
+
+    `conjugate` names the paired physical/normalized field that must be cleared
+    when this one is overwritten so a stale value from the other representation
+    doesn't leak into simulation.
+    """
+
+    name: str
+    conjugate: str | None = None
+
+
+TUNABLE_FIELDS: dict[str, tuple[TunableField, ...]] = {
+    "quadrupole": (TunableField("k1_1_per_m2", conjugate="gradient_T_per_m"),),
+    "sextupole": (TunableField("k2_1_per_m3", conjugate="gradient2_T_per_m2"),),
+    "solenoid": (TunableField("k_1_per_m", conjugate="field_T"),),
+    "dipole": (TunableField("bend_angle_rad", conjugate="field_T"),),
+    "hcor": (TunableField("angle_rad", conjugate="field_integral_T_m"),),
+    "vcor": (TunableField("angle_rad", conjugate="field_integral_T_m"),),
+    "cavity": (TunableField("voltage_V"), TunableField("phase_rad")),
+}
+
+
+_SPEED_OF_LIGHT_M_PER_S = 2.99792458e8
+
+# Conservative nominal hardware ceilings used when deriving physics-default
+# bounds from beam rigidity. These are intentionally pessimistic so the
+# fallback search range never exceeds what real hardware could deliver.
+_GRADIENT_T_PER_M_CEILING = 30.0  # high-gradient electromagnet quad
+_SEXT_GRADIENT2_T_PER_M2_CEILING = 200.0  # strong chromaticity sextupole
+_SOLENOID_FIELD_T_CEILING = 2.0  # warm-bore solenoid
+_CORRECTOR_ANGLE_RAD_CEILING = 1.0e-3  # ±1 mrad steering
+
+
+def _magnetic_rigidity_T_m(beam: BeamInput) -> float:
+    """Bρ = p/q ≈ E/c in the ultra-relativistic limit; tolerable for V2 defaults."""
+    return float(beam.energy_eV) / _SPEED_OF_LIGHT_M_PER_S
+
+
+def _physics_bounds(
+    field_name: str, kind: str, beam: BeamInput
+) -> tuple[float, float] | None:
+    """Conservative tunable range derived from beam rigidity and nominal hardware limits.
+
+    Returns None when no defensible default exists for this (kind, field) and the
+    optimizer should leave the field fixed unless the planner emits bounds.
+    """
+    brho = _magnetic_rigidity_T_m(beam)
+    if brho <= 0:
+        return None
+    if kind == "quadrupole" and field_name == "k1_1_per_m2":
+        k = _GRADIENT_T_PER_M_CEILING / brho
+        return (-k, k)
+    if kind == "sextupole" and field_name == "k2_1_per_m3":
+        k = _SEXT_GRADIENT2_T_PER_M2_CEILING / brho
+        return (-k, k)
+    if kind == "solenoid" and field_name == "k_1_per_m":
+        k = _SOLENOID_FIELD_T_CEILING / brho
+        return (-k, k)
+    if kind in ("hcor", "vcor") and field_name == "angle_rad":
+        return (-_CORRECTOR_ANGLE_RAD_CEILING, _CORRECTOR_ANGLE_RAD_CEILING)
+    # Dipole bend angles set lattice geometry; cavity voltage/phase scale with
+    # machine type. No defensible nominal — require explicit planner bounds.
+    return None
+
+
 def build_optimization_problem(
     lattice: LatticeDesign, requirements: ParsedRequirements
 ) -> OptimizationProblem:
-    """Pick every quadrupole's k1 as a tunable variable; derive the loss from `target` or fall back."""
+    """Emit one Xopt variable per tunable field. Planner-emitted bounds win;
+    otherwise fall back to a physics-derived range from beam rigidity."""
     variables: dict[str, DesignVariable] = {}
     for el in lattice.elements:
-        if el.kind != "quadrupole":
-            continue
-        initial = float(el.k1_1_per_m2) if el.k1_1_per_m2 is not None else 0.0
-        lower, upper = _default_bounds(initial)
-        variables[f"{el.name}.k1_1_per_m2"] = DesignVariable(
-            initial=initial, lower=lower, upper=upper
-        )
+        for field in TUNABLE_FIELDS.get(el.kind, ()):
+            value = getattr(el, field.name, None)
+            if value is None:
+                continue
+            planner_lo = getattr(el, f"{field.name}_min", None)
+            planner_hi = getattr(el, f"{field.name}_max", None)
+            if planner_lo is not None and planner_hi is not None:
+                lower, upper, source = (
+                    float(planner_lo),
+                    float(planner_hi),
+                    "planner",
+                )
+            else:
+                physics = _physics_bounds(field.name, el.kind, requirements.beam)
+                if physics is None:
+                    continue
+                phys_lo, phys_hi = physics
+                lower = float(planner_lo) if planner_lo is not None else phys_lo
+                upper = float(planner_hi) if planner_hi is not None else phys_hi
+                source = "physics-default"
+            initial = float(value)
+            # Safety net: a planner-chosen initial outside the physics range
+            # widens the bounds rather than rejecting the lattice.
+            lower = min(lower, initial)
+            upper = max(upper, initial)
+            variables[f"{el.name}.{field.name}"] = DesignVariable(
+                initial=initial, lower=lower, upper=upper, bound_source=source
+            )
     if not variables:
         raise ValueError(
-            "Lattice has no tunable quadrupoles — nothing to optimize."
+            "No tunable elements — no field has planner bounds or a physics "
+            "default. Add Quadrupole/Sextupole/Solenoid/Corrector elements, or "
+            "emit *_min/_max on a Dipole or Cavity."
         )
     if requirements.target is not None and _has_any_target(requirements.target):
         objective = "target_twiss_match"
@@ -58,18 +148,18 @@ def build_optimization_problem(
 def apply_parameters(
     lattice: LatticeDesign, params: Mapping[str, float]
 ) -> LatticeDesign:
-    """Return a copy of the lattice with the named `.k1_1_per_m2` values overwritten."""
+    """Return a copy of the lattice with any matching tunable-field values overwritten."""
     new_elements = []
     for el in lattice.elements:
-        if el.kind == "quadrupole":
-            key = f"{el.name}.k1_1_per_m2"
+        updates: dict[str, Any] = {}
+        for field in TUNABLE_FIELDS.get(el.kind, ()):
+            key = f"{el.name}.{field.name}"
             if key in params:
-                el = el.model_copy(
-                    update={
-                        "k1_1_per_m2": float(params[key]),
-                        "gradient_T_per_m": None,
-                    }
-                )
+                updates[field.name] = float(params[key])
+                if field.conjugate is not None:
+                    updates[field.conjugate] = None
+        if updates:
+            el = el.model_copy(update=updates)
         new_elements.append(el)
     return lattice.model_copy(update={"elements": new_elements})
 
@@ -109,11 +199,6 @@ def problem_to_xopt_vocs(problem: OptimizationProblem) -> dict[str, Any]:
         },
         "objectives": {"loss": "MINIMIZE"},
     }
-
-
-def _default_bounds(initial: float) -> tuple[float, float]:
-    magnitude = max(abs(initial), 1.0)
-    return (-2.0 * magnitude, 2.0 * magnitude)
 
 
 def suggest_budget(problem: OptimizationProblem) -> int:

@@ -6,14 +6,19 @@ import pytest
 from agentic_accelerator_design.config import load_request_yaml
 from agentic_accelerator_design.models import (
     BeamInput,
+    Cavity,
     DesignRequest,
+    Dipole,
     Drift,
+    HorizontalCorrector,
     LatticeDesign,
     NotesBundle,
     ParsedRequirements,
     Quadrupole,
     RunSpec,
+    Sextupole,
     SimulationResult,
+    Solenoid,
     TargetTwiss,
     TwissPlane,
     TwissPoint,
@@ -73,9 +78,21 @@ def _two_quad_lattice() -> LatticeDesign:
         name="L",
         elements=[
             Drift(name="D1", length_m=0.5),
-            Quadrupole(name="QF", length_m=0.2, k1_1_per_m2=2.0),
+            Quadrupole(
+                name="QF",
+                length_m=0.2,
+                k1_1_per_m2=2.0,
+                k1_1_per_m2_min=-4.0,
+                k1_1_per_m2_max=4.0,
+            ),
             Drift(name="D2", length_m=0.5),
-            Quadrupole(name="QD", length_m=0.2, k1_1_per_m2=-2.0),
+            Quadrupole(
+                name="QD",
+                length_m=0.2,
+                k1_1_per_m2=-2.0,
+                k1_1_per_m2_min=-4.0,
+                k1_1_per_m2_max=4.0,
+            ),
             Drift(name="D3", length_m=0.5),
         ],
     )
@@ -90,7 +107,9 @@ def _requirements(target: TargetTwiss | None = None) -> ParsedRequirements:
     )
 
 
-def _twiss(beta_x: float, beta_y: float, alpha_x: float = 0.0, alpha_y: float = 0.0) -> TwissPoint:
+def _twiss(
+    beta_x: float, beta_y: float, alpha_x: float = 0.0, alpha_y: float = 0.0
+) -> TwissPoint:
     return TwissPoint(
         s_m=0.0,
         beta_x_m=beta_x,
@@ -116,18 +135,6 @@ def test_build_optimization_problem_picks_every_quad_k1():
     assert qd.initial == -2.0
     assert qd.lower == -4.0 and qd.upper == 4.0
     assert problem.initial_point == {"QF.k1_1_per_m2": 2.0, "QD.k1_1_per_m2": -2.0}
-
-
-def test_build_optimization_problem_uses_unit_bound_for_zero_initial():
-    lattice = LatticeDesign(
-        name="L",
-        elements=[Quadrupole(name="Q1", length_m=0.2, k1_1_per_m2=0.0)],
-    )
-
-    problem = build_optimization_problem(lattice, _requirements())
-
-    bounds = problem.variables["Q1.k1_1_per_m2"]
-    assert bounds.lower == -2.0 and bounds.upper == 2.0
 
 
 def test_build_optimization_problem_target_match_objective_when_target_set():
@@ -157,30 +164,222 @@ def test_build_optimization_problem_falls_back_when_target_is_all_none():
     assert problem.objective == "minimize_final_beta_sum"
 
 
-def test_build_optimization_problem_raises_when_no_quads():
+def test_build_optimization_problem_falls_back_to_physics_default_when_no_bounds_set():
     lattice = LatticeDesign(
         name="L",
-        elements=[Drift(name="D1", length_m=1.0)],
+        elements=[
+            Quadrupole(name="QF", length_m=0.2, k1_1_per_m2=2.0),
+            Quadrupole(name="QD", length_m=0.2, k1_1_per_m2=-2.0),
+        ],
     )
 
-    with pytest.raises(ValueError, match="no tunable quadrupoles"):
+    problem = build_optimization_problem(lattice, _requirements())
+
+    qf = problem.variables["QF.k1_1_per_m2"]
+    assert qf.bound_source == "physics-default"
+    # k1_max = G_max(30 T/m) / Bρ where Bρ = 1 GeV / c ≈ 3.336 T·m → k1_max ≈ 8.99
+    assert qf.upper == pytest.approx(30.0 / (1.0e9 / 2.99792458e8))
+    assert qf.lower == -qf.upper
+
+
+def test_build_optimization_problem_marks_planner_bounds_as_planner():
+    lattice = _two_quad_lattice()
+
+    problem = build_optimization_problem(lattice, _requirements())
+
+    assert problem.variables["QF.k1_1_per_m2"].bound_source == "planner"
+
+
+def test_build_optimization_problem_blends_one_sided_planner_bound_with_physics():
+    lattice = LatticeDesign(
+        name="L",
+        elements=[
+            Quadrupole(name="QF", length_m=0.2, k1_1_per_m2=2.0, k1_1_per_m2_min=1.0),
+        ],
+    )
+
+    problem = build_optimization_problem(lattice, _requirements())
+
+    var = problem.variables["QF.k1_1_per_m2"]
+    assert var.lower == 1.0  # planner-supplied
+    assert var.upper == pytest.approx(30.0 / (1.0e9 / 2.99792458e8))  # physics
+    assert var.bound_source == "physics-default"
+
+
+def test_build_optimization_problem_widens_physics_bounds_to_include_initial():
+    # A 1 GeV electron with a quad initial of k1=50 sits well outside the
+    # physics-default range (~±9); the optimizer should still accept it by
+    # widening the bounds instead of refusing the lattice.
+    lattice = LatticeDesign(
+        name="L",
+        elements=[Quadrupole(name="QF", length_m=0.2, k1_1_per_m2=50.0)],
+    )
+
+    problem = build_optimization_problem(lattice, _requirements())
+
+    var = problem.variables["QF.k1_1_per_m2"]
+    assert var.upper >= 50.0
+    assert var.initial == 50.0
+
+
+def test_build_optimization_problem_raises_when_no_field_is_tunable():
+    # Cavity has no physics-default fallback; without planner bounds it stays
+    # fixed. A cavity-only lattice should refuse to optimize.
+    lattice = LatticeDesign(
+        name="L",
+        elements=[
+            Cavity(
+                name="RF1",
+                length_m=0.3,
+                voltage_V=1.0e6,
+                frequency_Hz=1.3e9,
+            ),
+        ],
+    )
+
+    with pytest.raises(ValueError, match="No tunable elements"):
         build_optimization_problem(lattice, _requirements())
+
+
+def test_build_optimization_problem_tunes_sextupole_when_bounds_set():
+    lattice = LatticeDesign(
+        name="L",
+        elements=[
+            Sextupole(
+                name="SF",
+                length_m=0.1,
+                k2_1_per_m3=10.0,
+                k2_1_per_m3_min=0.0,
+                k2_1_per_m3_max=50.0,
+            ),
+        ],
+    )
+
+    problem = build_optimization_problem(lattice, _requirements())
+
+    var = problem.variables["SF.k2_1_per_m3"]
+    assert var.initial == 10.0 and var.lower == 0.0 and var.upper == 50.0
+
+
+def test_build_optimization_problem_tunes_solenoid_when_bounds_set():
+    lattice = LatticeDesign(
+        name="L",
+        elements=[
+            Solenoid(
+                name="SOL",
+                length_m=0.3,
+                k_1_per_m=0.5,
+                k_1_per_m_min=-1.0,
+                k_1_per_m_max=1.0,
+            ),
+        ],
+    )
+
+    problem = build_optimization_problem(lattice, _requirements())
+
+    var = problem.variables["SOL.k_1_per_m"]
+    assert var.initial == 0.5 and var.lower == -1.0 and var.upper == 1.0
+
+
+def test_build_optimization_problem_tunes_dipole_bend_when_bounds_set():
+    lattice = LatticeDesign(
+        name="L",
+        elements=[
+            Dipole(
+                name="B1",
+                length_m=1.0,
+                bend_angle_rad=0.05,
+                bend_angle_rad_min=0.04,
+                bend_angle_rad_max=0.06,
+            ),
+        ],
+    )
+
+    problem = build_optimization_problem(lattice, _requirements())
+
+    var = problem.variables["B1.bend_angle_rad"]
+    assert var.initial == 0.05 and var.lower == 0.04 and var.upper == 0.06
+
+
+def test_build_optimization_problem_tunes_corrector_angle_when_bounds_set():
+    lattice = LatticeDesign(
+        name="L",
+        elements=[
+            HorizontalCorrector(
+                name="HC1",
+                length_m=0.1,
+                angle_rad=0.0,
+                angle_rad_min=-1e-3,
+                angle_rad_max=1e-3,
+            ),
+        ],
+    )
+
+    problem = build_optimization_problem(lattice, _requirements())
+
+    var = problem.variables["HC1.angle_rad"]
+    assert var.lower == -1e-3 and var.upper == 1e-3
+
+
+def test_build_optimization_problem_tunes_cavity_voltage_and_phase_independently():
+    lattice = LatticeDesign(
+        name="L",
+        elements=[
+            Cavity(
+                name="RF1",
+                length_m=0.3,
+                voltage_V=1.0e6,
+                frequency_Hz=1.3e9,
+                phase_rad=0.0,
+                voltage_V_min=5.0e5,
+                voltage_V_max=2.0e6,
+            ),
+        ],
+    )
+
+    problem = build_optimization_problem(lattice, _requirements())
+
+    assert set(problem.variables) == {"RF1.voltage_V"}
+    assert problem.variables["RF1.voltage_V"].lower == 5.0e5
+
+
+def test_apply_parameters_writes_back_non_quad_kinds_and_clears_conjugate():
+    lattice = LatticeDesign(
+        name="L",
+        elements=[
+            Sextupole(
+                name="SF",
+                length_m=0.1,
+                k2_1_per_m3=10.0,
+                gradient2_T_per_m2=33.4,
+            ),
+            Solenoid(
+                name="SOL",
+                length_m=0.3,
+                k_1_per_m=0.5,
+                field_T=3.0,
+            ),
+        ],
+    )
+
+    tuned = apply_parameters(lattice, {"SF.k2_1_per_m3": 20.0, "SOL.k_1_per_m": 0.9})
+
+    assert tuned.elements[0].k2_1_per_m3 == 20.0
+    assert tuned.elements[0].gradient2_T_per_m2 is None
+    assert tuned.elements[1].k_1_per_m == 0.9
+    assert tuned.elements[1].field_T is None
 
 
 def test_apply_parameters_overwrites_named_quads_and_clears_stale_physical():
     lattice = LatticeDesign(
         name="L",
         elements=[
-            Quadrupole(
-                name="QF", length_m=0.2, k1_1_per_m2=2.0, gradient_T_per_m=6.67
-            ),
+            Quadrupole(name="QF", length_m=0.2, k1_1_per_m2=2.0, gradient_T_per_m=6.67),
             Quadrupole(name="QD", length_m=0.2, k1_1_per_m2=-2.0),
         ],
     )
 
-    tuned = apply_parameters(
-        lattice, {"QF.k1_1_per_m2": 3.5, "QD.k1_1_per_m2": -3.5}
-    )
+    tuned = apply_parameters(lattice, {"QF.k1_1_per_m2": 3.5, "QD.k1_1_per_m2": -3.5})
 
     assert tuned.elements[0].k1_1_per_m2 == 3.5
     assert tuned.elements[0].gradient_T_per_m is None
@@ -199,7 +398,9 @@ def test_apply_parameters_leaves_unrelated_elements_alone():
 
 def test_evaluate_loss_target_match_is_zero_when_on_target():
     target = TargetTwiss(beta_x_m=3.0, beta_y_m=5.0, alpha_x=0.0, alpha_y=0.0)
-    problem = build_optimization_problem(_two_quad_lattice(), _requirements(target=target))
+    problem = build_optimization_problem(
+        _two_quad_lattice(), _requirements(target=target)
+    )
     result = SimulationResult(
         status="ok",
         incoming=_twiss(10.0, 10.0),
@@ -213,7 +414,9 @@ def test_evaluate_loss_target_match_is_zero_when_on_target():
 
 def test_evaluate_loss_target_match_squares_relative_error():
     target = TargetTwiss(beta_x_m=4.0, beta_y_m=10.0)
-    problem = build_optimization_problem(_two_quad_lattice(), _requirements(target=target))
+    problem = build_optimization_problem(
+        _two_quad_lattice(), _requirements(target=target)
+    )
     result = SimulationResult(
         status="ok",
         incoming=_twiss(10.0, 10.0),
@@ -230,7 +433,9 @@ def test_evaluate_loss_target_match_squares_relative_error():
 
 def test_evaluate_loss_target_match_adds_alpha_terms():
     target = TargetTwiss(beta_x_m=1.0, alpha_x=0.0, alpha_y=2.0)
-    problem = build_optimization_problem(_two_quad_lattice(), _requirements(target=target))
+    problem = build_optimization_problem(
+        _two_quad_lattice(), _requirements(target=target)
+    )
     result = SimulationResult(
         status="ok",
         incoming=_twiss(10.0, 10.0),
@@ -301,7 +506,10 @@ def test_run_optimization_records_initial_point_as_iteration_zero():
     )
 
     assert result.iterations[0].i == 0
-    assert result.iterations[0].params == {"QF.k1_1_per_m2": 2.0, "QD.k1_1_per_m2": -2.0}
+    assert result.iterations[0].params == {
+        "QF.k1_1_per_m2": 2.0,
+        "QD.k1_1_per_m2": -2.0,
+    }
     assert result.iterations[0].is_best_so_far is True
     assert result.initial_loss == result.iterations[0].loss
 
@@ -376,18 +584,39 @@ def test_run_optimization_stop_event_breaks_bayes_loop():
 
 def test_suggest_budget_scales_with_variable_count():
     one_quad = LatticeDesign(
-        name="L", elements=[Quadrupole(name="Q1", length_m=0.2, k1_1_per_m2=1.0)]
+        name="L",
+        elements=[
+            Quadrupole(
+                name="Q1",
+                length_m=0.2,
+                k1_1_per_m2=1.0,
+                k1_1_per_m2_min=-2.0,
+                k1_1_per_m2_max=2.0,
+            )
+        ],
     )
     many_quads = LatticeDesign(
         name="L",
         elements=[
-            Quadrupole(name=f"Q{i}", length_m=0.2, k1_1_per_m2=1.0) for i in range(15)
+            Quadrupole(
+                name=f"Q{i}",
+                length_m=0.2,
+                k1_1_per_m2=1.0,
+                k1_1_per_m2_min=-2.0,
+                k1_1_per_m2_max=2.0,
+            )
+            for i in range(15)
         ],
     )
 
     assert suggest_budget(build_optimization_problem(one_quad, _requirements())) == 20
-    assert suggest_budget(build_optimization_problem(_two_quad_lattice(), _requirements())) == 20
-    assert suggest_budget(build_optimization_problem(many_quads, _requirements())) == 100
+    assert (
+        suggest_budget(build_optimization_problem(_two_quad_lattice(), _requirements()))
+        == 20
+    )
+    assert (
+        suggest_budget(build_optimization_problem(many_quads, _requirements())) == 100
+    )
 
 
 def test_split_budget_reserves_one_for_initial_so_total_matches_budget():
