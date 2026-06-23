@@ -317,13 +317,37 @@ def run_optimization(
             params = {k: float(v) for k, v in inputs.items()}
             loss = evaluate_at(params)
             record(params, loss)
-            return {"loss": float(loss) if math.isfinite(loss) else 1.0e30}
+            # Clip divergent/NaN losses to a large-but-finite ceiling so the GP
+            # noise model stays coherent. The earlier 1e30 clamp drowned out
+            # variance among merely-bad random samples and prevented EI from
+            # locating the seed's basin when random_evaluate hit wild k values.
+            return {"loss": float(loss) if math.isfinite(loss) else 1.0e6}
 
         vocs = VOCS(**problem_to_xopt_vocs(problem))
         generator = ExpectedImprovementGenerator(vocs=vocs)
         evaluator_obj = Evaluator(function=evaluator_fn)
         xopt = Xopt(generator=generator, evaluator=evaluator_obj, vocs=vocs)
         _seed_generator(generator, seed)
+
+        # Push the planner's seed point into Xopt's training data BEFORE
+        # random_evaluate. Without this, Xopt's GP starts empty and only sees
+        # the random samples (often catastrophically bad at wide physics-default
+        # bounds), so EI can never locate the seed's basin and the optimizer
+        # "converges" with best_loss == initial_loss.
+        seed_loss_recorded = state["best_loss"]
+        if math.isfinite(seed_loss_recorded):
+            try:
+                import pandas as _pd
+
+                xopt.add_data(
+                    _pd.DataFrame(
+                        [{**initial_params, "loss": float(seed_loss_recorded)}]
+                    )
+                )
+            except Exception:
+                # Best-effort: if the Xopt API ever changes the method name,
+                # fall back to letting random_evaluate populate the GP alone.
+                pass
 
         try:
             xopt.random_evaluate(random_evaluations)
