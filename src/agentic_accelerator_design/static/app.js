@@ -13,6 +13,7 @@ const state = {
   sparseResult: null,
   sparseVerdict: null,
   retryHistory: [],
+  winnerAttemptIndex: null,
 };
 
 const STEPS = [
@@ -107,12 +108,20 @@ function clearError() {
   document.getElementById('error-banner').classList.add('hidden');
 }
 
-function showRetryBanner(attempt, max, priorReason) {
+function showRetryBanner(attempt, max, prior) {
+  const reason = prior?.verdict_reason || '';
+  const wasFeasible = prior?.was_feasible === true;
   document.getElementById('retry-banner-pill').textContent = `Attempt ${attempt} of ${max}`;
-  document.getElementById('retry-banner-text').textContent =
-    priorReason
-      ? `Re-planning the design — prior attempt was infeasible: ${priorReason}`
-      : 'Re-planning the design…';
+  let text;
+  if (!reason) {
+    text = 'Re-planning the design…';
+  } else if (wasFeasible) {
+    const loss = Number.isFinite(prior?.sparse_best_loss) ? ` (sparse loss ${fmtLoss(prior.sparse_best_loss)})` : '';
+    text = `Looking for a better topology — prior attempt was feasible${loss} but the verdict asked for an alternative: ${reason}`;
+  } else {
+    text = `Re-planning the design — prior attempt was infeasible: ${reason}`;
+  }
+  document.getElementById('retry-banner-text').textContent = text;
   document.getElementById('retry-banner').classList.remove('hidden');
 }
 
@@ -124,33 +133,53 @@ function renderRetryHistory() {
   const body = document.getElementById('retries-body');
   if (!body) return;
   const items = state.retryHistory || [];
+  const winnerIdx = state.winnerAttemptIndex;
   if (!items.length) {
     body.innerHTML = '';
     hideSection('sec-retries');
     return;
   }
   const rows = items.map(a => {
+    const isWinner = winnerIdx != null && a.attempt_index === winnerIdx;
     const conf = a.verdict_confidence
       ? `<span class="retry-confidence">confidence: ${esc(a.verdict_confidence)}</span>`
       : '';
     const simBadge = a.sim_status === 'ok'
       ? '<span class="badge badge-success">Sim ok</span>'
       : '<span class="badge badge-failure">Sim failed</span>';
+    let feasibleBadge = '';
+    if (a.sim_status === 'ok') {
+      feasibleBadge = a.was_feasible
+        ? '<span class="badge badge-success">Feasible</span>'
+        : '<span class="badge badge-warning">Infeasible</span>';
+    }
+    const lossText = Number.isFinite(a.sparse_best_loss)
+      ? `<span class="retry-loss">sparse loss ${fmtLoss(a.sparse_best_loss)}</span>`
+      : '';
     const elementCount = a.lattice && a.lattice.elements ? a.lattice.elements.length : '?';
+    const winnerPill = isWinner
+      ? '<span class="retry-winner-pill">✓ Selected for full optimization</span>'
+      : '';
     return `
-      <div class="retry-row">
+      <div class="retry-row${isWinner ? ' retry-row-winner' : ''}">
         <div class="retry-row-head">
           <span class="retry-attempt-label">Attempt ${a.attempt_index}</span>
           ${simBadge}
+          ${feasibleBadge}
+          ${lossText}
           ${conf}
           <span class="retry-elements">${elementCount} elements</span>
+          ${winnerPill}
         </div>
         <p class="retry-reason">${esc(a.verdict_reason)}</p>
       </div>
     `;
   }).join('');
+  const winnerSentence = winnerIdx != null
+    ? ` The winning lattice (attempt ${winnerIdx}) was selected for full optimization based on lowest sparse-pass loss.`
+    : '';
   body.innerHTML = `
-    <p class="retry-summary">${items.length} prior attempt${items.length === 1 ? '' : 's'} were rejected before this design.</p>
+    <p class="retry-summary">${items.length} candidate design${items.length === 1 ? '' : 's'} considered.${winnerSentence}</p>
     ${rows}
   `;
 }
@@ -362,6 +391,7 @@ function hydrateFromRun(data) {
   state.sparseResult = null;
   state.sparseVerdict = null;
   state.retryHistory = [];
+  state.winnerAttemptIndex = null;
   state.lastLattice = null;
   state.lastSimulation = null;
   state.lastBestSolution = null;
@@ -527,6 +557,7 @@ async function editParsed() {
   state.sparseResult = null;
   state.sparseVerdict = null;
   state.retryHistory = [];
+  state.winnerAttemptIndex = null;
   state.lastSimulation = null;
   state.lastBestSolution = null;
   state.mode = 'edit';
@@ -587,6 +618,7 @@ function resetUI() {
   state.sparseResult = null;
   state.sparseVerdict = null;
   state.retryHistory = [];
+  state.winnerAttemptIndex = null;
   state.lastSimulation = null;
   state.lastBestSolution = null;
   state.lastRequirements = null;
@@ -743,9 +775,23 @@ function connectSSE(runId) {
     state.sparseIterations = [];
     state.sparseResult = null;
     state.sparseVerdict = null;
-    showRetryBanner(data.attempt, data.max_attempts, data.prior?.verdict_reason || '');
+    showRetryBanner(data.attempt, data.max_attempts, data.prior);
     renderRetryHistory();
     showSection('sec-retries');
+  });
+
+  src.addEventListener('candidate_history_final', e => {
+    const data = JSON.parse(e.data);
+    state.retryHistory = data.candidates || [];
+    state.winnerAttemptIndex = data.winner_attempt_index ?? null;
+    renderRetryHistory();
+    if (state.retryHistory.length) showSection('sec-retries');
+  });
+
+  src.addEventListener('winner_selected', e => {
+    const data = JSON.parse(e.data);
+    state.winnerAttemptIndex = data.attempt_index ?? null;
+    renderRetryHistory();
   });
 
   src.addEventListener('restart', e => {

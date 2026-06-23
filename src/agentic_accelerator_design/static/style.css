@@ -842,7 +842,7 @@ circle.opt-plot-dot    { fill: var(--text-muted); opacity: .55; }
   font-weight: 600;
   color: var(--text);
 }
-.retry-confidence, .retry-elements {
+.retry-confidence, .retry-elements, .retry-loss {
   font-size: 11px;
   color: var(--text-muted);
   text-transform: uppercase;
@@ -852,6 +852,20 @@ circle.opt-plot-dot    { fill: var(--text-muted); opacity: .55; }
   font-size: 13px;
   line-height: 1.5;
   color: var(--text);
+}
+.retry-row-winner {
+  border-color: var(--green);
+  background: var(--green-lt);
+}
+.retry-winner-pill {
+  background: var(--green);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  margin-left: auto;
+  white-space: nowrap;
 }
 
 /* ── Utilities ──────────────────────────────────────────────────────────── */

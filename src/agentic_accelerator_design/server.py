@@ -127,6 +127,15 @@ class Run:
         # Backstop against runaway re-planning. The verdict LLM controls early
         # exit via SparseVerdict.should_retry; this is only the safety ceiling.
         self.max_retries: int = 24
+        # Lowest-sparse-loss design across all loop attempts. When the loop
+        # ends, the winning lattice (not necessarily the most recent attempt)
+        # is what we hand off to the full optimization.
+        self.best_lattice: LatticeDesign | None = None
+        self.best_simulation: SimulationResult | None = None
+        self.best_sparse_result: OptimizationResult | None = None
+        self.best_sparse_verdict: SparseVerdict | None = None
+        self.best_sparse_loss: float | None = None
+        self.best_attempt_index: int | None = None
 
     def push(self, event: str, data: object | None = None) -> None:
         """Safe to call from any thread."""
@@ -470,14 +479,21 @@ def _design_step(run: Run) -> None:
 def _design_loop(run: Run) -> bool:
     """Run design → simulate → preeval up to max_retries+1 times.
 
-    Returns True iff a feasible verdict was reached (the pipeline should
-    continue to budget+optimization). Each failed attempt is captured in
-    run.retry_history so the next call to design_lattice can iterate on it.
+    The LLM verdict drives the loop: when feasible AND should_retry, we record
+    this attempt as a candidate and try again to find something better; when
+    feasible AND not should_retry, we stop and use the best-loss lattice seen;
+    when infeasible AND should_retry, we re-plan; when infeasible AND not
+    should_retry, the LLM has declared the requirements unsalvageable and we
+    stop. Across all attempts we track the one with the lowest sparse-pass
+    best_loss and hand THAT lattice to the full optimization, even if it
+    wasn't the most recent attempt.
+
+    Returns True iff the loop ended with a feasible winner.
     """
     max_attempts = run.max_retries + 1
     for attempt in range(1, max_attempts + 1):
         if run.stop_event.is_set():
-            return False
+            return _finalize_winner(run)
         if attempt > 1:
             prior = run.retry_history[-1]
             run.push(
@@ -493,53 +509,64 @@ def _design_loop(run: Run) -> bool:
             run.sparse_verdict = None
         _design_step(run)
         _simulation_step(run)
-        if run.simulation_result is not None and run.simulation_result.status == "ok":
-            if _sparse_eval_step(run):
-                _persist_retry_history(run)
-                return True
-            if run.sparse_verdict is not None and not run.sparse_verdict.feasible:
-                if not run.sparse_verdict.should_retry:
-                    # LLM declared the requirements unsalvageable; end now
-                    # even with backstop attempts remaining.
-                    _persist_retry_history(run)
-                    return False
-                if attempt < max_attempts and not run.stop_event.is_set():
-                    _record_attempt_for_retry(
-                        run,
-                        attempt,
-                        sim_status="ok",
-                        reason=run.sparse_verdict.reason,
-                        confidence=run.sparse_verdict.confidence,
-                    )
-                    continue
-                _persist_retry_history(run)
-                return False
-            # Sparse step skipped for a non-verdict reason (stop, no tunable
-            # elements, judge crashed) — don't retry, end the run.
-            _persist_retry_history(run)
-            return False
-        if attempt < max_attempts and not run.stop_event.is_set():
-            _record_attempt_for_retry(
+
+        sim_ok = (
+            run.simulation_result is not None and run.simulation_result.status == "ok"
+        )
+        if not sim_ok:
+            _record_attempt(
                 run,
                 attempt,
+                was_feasible=False,
                 sim_status="failed",
                 reason="Simulation failed — beam diverged or topology unstable.",
                 confidence=None,
+                sparse_best_loss=None,
             )
-            run.push("step", {"step": "step-preeval", "status": "skipped"})
-            continue
-        _persist_retry_history(run)
-        return False
-    return False
+            _update_best_if_better(run, attempt, sparse_loss=None)
+            if attempt < max_attempts and not run.stop_event.is_set():
+                run.push("step", {"step": "step-preeval", "status": "skipped"})
+                continue
+            return _finalize_winner(run)
+
+        produced_verdict = _sparse_eval_step(run)
+        if not produced_verdict:
+            # judge crashed / stop pressed / no tunable elements — end the loop
+            return _finalize_winner(run)
+
+        verdict = run.sparse_verdict
+        assert verdict is not None
+        sparse = run.sparse_eval_result
+        sparse_loss = sparse.best_loss if sparse is not None else None
+        _update_best_if_better(run, attempt, sparse_loss)
+        _record_attempt(
+            run,
+            attempt,
+            was_feasible=verdict.feasible,
+            sim_status="ok",
+            reason=verdict.reason,
+            confidence=verdict.confidence,
+            sparse_best_loss=sparse_loss,
+        )
+
+        keep_looking = verdict.should_retry
+        if not keep_looking:
+            return _finalize_winner(run)
+        if attempt >= max_attempts or run.stop_event.is_set():
+            return _finalize_winner(run)
+        # Continue to next attempt looking for a feasible (or better) design.
+    return _finalize_winner(run)
 
 
-def _record_attempt_for_retry(
+def _record_attempt(
     run: Run,
     attempt: int,
     *,
+    was_feasible: bool,
     sim_status: str,
     reason: str,
     confidence: str | None,
+    sparse_best_loss: float | None,
 ) -> None:
     assert run.lattice_design is not None
     run.retry_history.append(
@@ -549,8 +576,118 @@ def _record_attempt_for_retry(
             sim_status=sim_status,
             verdict_reason=reason,
             verdict_confidence=confidence,
+            was_feasible=was_feasible,
+            sparse_best_loss=sparse_best_loss,
         )
     )
+
+
+def _update_best_if_better(run: Run, attempt: int, sparse_loss: float | None) -> None:
+    """Track the best attempt seen across the loop.
+
+    Preference order: feasible always beats infeasible, regardless of loss
+    (we'd rather optimize a feasible design that scored badly than a tightly-
+    converged infeasible one). Within the same feasibility class, lower
+    sparse_loss wins. With no comparable loss, the earliest attempt with a
+    valid lattice wins so we always have *something* to hand downstream.
+    """
+    if run.lattice_design is None:
+        return
+    new_feasible = (
+        run.sparse_verdict is not None and run.sparse_verdict.feasible
+    )
+    cur_feasible = (
+        run.best_sparse_verdict is not None and run.best_sparse_verdict.feasible
+    )
+
+    if run.best_lattice is None:
+        should_update = True
+    elif new_feasible and not cur_feasible:
+        should_update = True
+    elif (not new_feasible) and cur_feasible:
+        should_update = False
+    else:
+        # Same feasibility class — compare losses.
+        if sparse_loss is None:
+            should_update = False
+        elif run.best_sparse_loss is None or sparse_loss < run.best_sparse_loss:
+            should_update = True
+        else:
+            should_update = False
+
+    if should_update:
+        run.best_lattice = run.lattice_design
+        run.best_simulation = run.simulation_result
+        run.best_sparse_result = run.sparse_eval_result
+        run.best_sparse_verdict = run.sparse_verdict
+        run.best_sparse_loss = sparse_loss
+        run.best_attempt_index = attempt
+
+
+def _finalize_winner(run: Run) -> bool:
+    """Restore the winning lattice/simulation/sparse data as the run's active
+    state and persist the candidate history. Returns True iff the winner is a
+    feasible lattice ready for full optimization."""
+    _persist_retry_history(run)
+    if run.retry_history:
+        run.push(
+            "candidate_history_final",
+            {
+                "candidates": [a.model_dump(mode="json") for a in run.retry_history],
+                "winner_attempt_index": run.best_attempt_index,
+            },
+        )
+    if run.best_lattice is None:
+        _mark_downstream_skipped(run)
+        return False
+    if run.lattice_design is not run.best_lattice:
+        run.lattice_design = run.best_lattice
+        run.simulation_result = run.best_simulation
+        run.sparse_eval_result = run.best_sparse_result
+        run.sparse_verdict = run.best_sparse_verdict
+        _save_artifact(run, "lattice.json", run.best_lattice.model_dump(mode="json"))
+        if run.best_simulation is not None:
+            _save_artifact(
+                run,
+                "simulation.json",
+                run.best_simulation.model_dump(mode="json"),
+            )
+        if run.best_sparse_result is not None:
+            _save_artifact(
+                run,
+                "sparse_eval.json",
+                run.best_sparse_result.model_dump(mode="json"),
+            )
+        if run.best_sparse_verdict is not None:
+            _save_artifact(
+                run,
+                "sparse_verdict.json",
+                run.best_sparse_verdict.model_dump(mode="json"),
+            )
+        run.push(
+            "winner_selected",
+            {
+                "attempt_index": run.best_attempt_index,
+                "sparse_best_loss": run.best_sparse_loss,
+            },
+        )
+        run.push("lattice", run.best_lattice.model_dump(mode="json"))
+        if run.best_simulation is not None:
+            run.push("simulation", run.best_simulation.model_dump(mode="json"))
+        if run.best_sparse_result is not None and run.best_sparse_verdict is not None:
+            run.push(
+                "preeval_done",
+                {
+                    "sparse_result": run.best_sparse_result.model_dump(mode="json"),
+                    "verdict": run.best_sparse_verdict.model_dump(mode="json"),
+                },
+            )
+    is_feasible_winner = (
+        run.best_sparse_verdict is not None and run.best_sparse_verdict.feasible
+    )
+    if not is_feasible_winner:
+        _mark_downstream_skipped(run)
+    return is_feasible_winner
 
 
 def _persist_retry_history(run: Run) -> None:
@@ -581,15 +718,15 @@ def _simulation_step(run: Run) -> None:
 def _sparse_eval_step(run: Run) -> bool:
     """Run 5 quick evaluations and ask the LLM whether the design is feasible.
 
-    Returns True iff the pipeline should continue to budget+optimization.
-    On infeasible verdict, marks downstream steps skipped and lets the report
-    step still run so the user sees the verdict in the Results card.
+    Returns True iff a verdict was produced (regardless of feasibility), so
+    the caller (`_design_loop`) can decide whether to continue or end. False
+    means the step skipped before producing a verdict (sim failed, no tunable
+    elements, stop event, judge error).
     """
     assert run.confirmed_requirements is not None
     assert run.lattice_design is not None
     if run.simulation_result is None or run.simulation_result.status != "ok":
         run.push("step", {"step": "step-preeval", "status": "skipped"})
-        _mark_downstream_skipped(run)
         return False
     try:
         problem = build_optimization_problem(
@@ -598,7 +735,6 @@ def _sparse_eval_step(run: Run) -> bool:
     except ValueError as exc:
         run.push("step", {"step": "step-preeval", "status": "skipped"})
         run.push("preeval_skipped", {"reason": str(exc)})
-        _mark_downstream_skipped(run)
         return False
     run.optimization_problem = problem
     _save_artifact(run, "optimization_problem.json", problem.model_dump(mode="json"))
@@ -625,7 +761,6 @@ def _sparse_eval_step(run: Run) -> bool:
 
     if run.stop_event.is_set():
         run.push("step", {"step": "step-preeval", "status": "error"})
-        _mark_downstream_skipped(run)
         return False
 
     run.push("thinking", {"active": True, "step": "step-preeval"})
@@ -640,7 +775,6 @@ def _sparse_eval_step(run: Run) -> bool:
     except Exception as exc:
         run.push("step", {"step": "step-preeval", "status": "error"})
         run.push("preeval_error", {"message": str(exc)})
-        _mark_downstream_skipped(run)
         return False
     finally:
         run.push("thinking", {"active": False, "step": "step-preeval"})
@@ -654,13 +788,11 @@ def _sparse_eval_step(run: Run) -> bool:
             "verdict": verdict.model_dump(mode="json"),
         },
     )
-
     if verdict.feasible:
         run.push("step", {"step": "step-preeval", "status": "done"})
-        return True
-    run.push("step", {"step": "step-preeval", "status": "warning"})
-    _mark_downstream_skipped(run)
-    return False
+    else:
+        run.push("step", {"step": "step-preeval", "status": "warning"})
+    return True
 
 
 def _mark_downstream_skipped(run: Run) -> None:

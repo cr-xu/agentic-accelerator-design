@@ -263,9 +263,7 @@ def test_sparse_eval_step_continues_when_verdict_is_feasible(tmp_path, monkeypat
     assert (tmp_path / run.run_id / "sparse_verdict.json").exists()
 
 
-def test_sparse_eval_step_short_circuits_when_verdict_is_infeasible(
-    tmp_path, monkeypatch
-):
+def test_sparse_eval_step_produces_verdict_even_when_infeasible(tmp_path, monkeypatch):
     monkeypatch.setattr(server_module, "_runs_dir", tmp_path)
     _install_sparse_stubs(
         monkeypatch,
@@ -277,7 +275,9 @@ def test_sparse_eval_step_short_circuits_when_verdict_is_infeasible(
 
     proceed = _sparse_eval_step(run)
 
-    assert proceed is False
+    # _sparse_eval_step now returns True iff a verdict was produced; the
+    # feasible-vs-infeasible decision belongs to _design_loop.
+    assert proceed is True
     assert run.sparse_verdict is not None and not run.sparse_verdict.feasible
     assert run.sparse_eval_result is not None
 
@@ -339,6 +339,7 @@ def _install_design_loop_stubs(
     lattices: list[LatticeDesign],
     sim_statuses: list[str],
     verdicts: list[SparseVerdict | None],
+    sparse_losses_per_attempt: list[list[float]] | None = None,
 ):
     monkeypatch.setattr(server_module, "_runs_dir", tmp_path)
     monkeypatch.setattr(server_module, "resolve_report_llm_config", lambda: object())
@@ -365,11 +366,18 @@ def _install_design_loop_stubs(
         )
 
     monkeypatch.setattr(server_module, "simulate_design", fake_sim)
-    monkeypatch.setattr(
-        server_module,
-        "run_optimization",
-        lambda **kwargs: _stub_sparse_result([12.0, 8.0, 4.0, 2.0, 1.0, 0.5]),
-    )
+
+    sparse_call_index = {"i": 0}
+    default_losses = [12.0, 8.0, 4.0, 2.0, 1.0, 0.5]
+
+    def fake_run_optimization(**kwargs):
+        i = sparse_call_index["i"]
+        sparse_call_index["i"] += 1
+        if sparse_losses_per_attempt is not None and i < len(sparse_losses_per_attempt):
+            return _stub_sparse_result(sparse_losses_per_attempt[i])
+        return _stub_sparse_result(default_losses)
+
+    monkeypatch.setattr(server_module, "run_optimization", fake_run_optimization)
 
     verdict_calls = iter(verdicts)
     monkeypatch.setattr(
@@ -385,7 +393,14 @@ def test_design_loop_succeeds_on_first_attempt_without_retries(tmp_path, monkeyp
         tmp_path,
         lattices=[_make_quad_lattice("A", 1.0)],
         sim_statuses=["ok"],
-        verdicts=[SparseVerdict(feasible=True, reason="Converges.", confidence="high")],
+        verdicts=[
+            SparseVerdict(
+                feasible=True,
+                reason="Converges.",
+                confidence="high",
+                should_retry=False,
+            )
+        ],
     )
     run = _make_run()
     run.lattice_design = None
@@ -394,7 +409,9 @@ def test_design_loop_succeeds_on_first_attempt_without_retries(tmp_path, monkeyp
     proceed = _design_loop(run)
 
     assert proceed is True
-    assert run.retry_history == []
+    assert len(run.retry_history) == 1
+    assert run.retry_history[0].was_feasible is True
+    assert run.best_attempt_index == 1
     assert run.lattice_design is not None and run.lattice_design.name == "A"
 
 
@@ -412,7 +429,12 @@ def test_design_loop_retries_after_infeasible_verdict_and_keeps_history(
                 reason="Quads alone can't reach target — try adding a triplet.",
                 confidence="medium",
             ),
-            SparseVerdict(feasible=True, reason="Converges now.", confidence="high"),
+            SparseVerdict(
+                feasible=True,
+                reason="Converges now.",
+                confidence="high",
+                should_retry=False,
+            ),
         ],
     )
     run = _make_run()
@@ -422,9 +444,12 @@ def test_design_loop_retries_after_infeasible_verdict_and_keeps_history(
     proceed = _design_loop(run)
 
     assert proceed is True
-    assert len(run.retry_history) == 1
+    assert len(run.retry_history) == 2
     assert run.retry_history[0].verdict_reason.startswith("Quads alone")
+    assert run.retry_history[0].was_feasible is False
+    assert run.retry_history[1].was_feasible is True
     assert run.lattice_design.name == "B"
+    assert run.best_attempt_index == 2
     assert (tmp_path / run.run_id / "retries.json").exists()
 
 
@@ -452,7 +477,8 @@ def test_design_loop_ends_early_when_verdict_says_should_retry_is_false(
     proceed = _design_loop(run)
 
     assert proceed is False
-    assert run.retry_history == []
+    assert len(run.retry_history) == 1
+    assert run.retry_history[0].was_feasible is False
     assert run.sparse_verdict is not None
     assert run.sparse_verdict.should_retry is False
 
@@ -481,7 +507,7 @@ def test_design_loop_exhausts_retries_and_returns_false(tmp_path, monkeypatch):
     proceed = _design_loop(run)
 
     assert proceed is False
-    assert len(run.retry_history) == 2  # 3 attempts, 2 recorded as failed
+    assert len(run.retry_history) == 3  # every attempt is recorded now
     assert run.sparse_verdict is not None and not run.sparse_verdict.feasible
 
 
@@ -492,7 +518,12 @@ def test_design_loop_treats_simulation_failure_as_retry_trigger(tmp_path, monkey
         lattices=[_make_quad_lattice("A", 1.0), _make_quad_lattice("B", 1.5)],
         sim_statuses=["failed", "ok"],
         verdicts=[
-            SparseVerdict(feasible=True, reason="Converges.", confidence="high"),
+            SparseVerdict(
+                feasible=True,
+                reason="Converges.",
+                confidence="high",
+                should_retry=False,
+            ),
         ],
     )
     run = _make_run()
@@ -502,9 +533,91 @@ def test_design_loop_treats_simulation_failure_as_retry_trigger(tmp_path, monkey
     proceed = _design_loop(run)
 
     assert proceed is True
-    assert len(run.retry_history) == 1
+    assert len(run.retry_history) == 2
     assert run.retry_history[0].sim_status == "failed"
+    assert run.retry_history[1].was_feasible is True
     assert run.lattice_design.name == "B"
+
+
+def test_design_loop_keeps_looking_when_feasible_verdict_asks_for_alternatives(
+    tmp_path, monkeypatch
+):
+    _install_design_loop_stubs(
+        monkeypatch,
+        tmp_path,
+        lattices=[_make_quad_lattice("A", 1.0), _make_quad_lattice("B", 1.5)],
+        sim_statuses=["ok", "ok"],
+        verdicts=[
+            SparseVerdict(
+                feasible=True,
+                reason="Works but a triplet might do much better.",
+                confidence="medium",
+                should_retry=True,
+            ),
+            SparseVerdict(
+                feasible=True,
+                reason="Tighter — accept.",
+                confidence="high",
+                should_retry=False,
+            ),
+        ],
+    )
+    run = _make_run()
+    run.lattice_design = None
+    run.simulation_result = None
+
+    proceed = _design_loop(run)
+
+    assert proceed is True
+    assert len(run.retry_history) == 2
+    assert all(a.was_feasible for a in run.retry_history)
+
+
+def test_design_loop_winner_is_lowest_sparse_loss_not_latest_attempt(
+    tmp_path, monkeypatch
+):
+    # Attempt 2 has the best sparse loss (0.1); attempt 3 ends the loop with
+    # a worse loss (3.0). The winner — and the lattice handed to full
+    # optimization — must be attempt 2's lattice ("B"), not attempt 3's ("C").
+    _install_design_loop_stubs(
+        monkeypatch,
+        tmp_path,
+        lattices=[
+            _make_quad_lattice("A", 1.0),
+            _make_quad_lattice("B", 1.5),
+            _make_quad_lattice("C", 2.0),
+        ],
+        sim_statuses=["ok", "ok", "ok"],
+        verdicts=[
+            SparseVerdict(
+                feasible=True, reason="ok", confidence="medium", should_retry=True
+            ),
+            SparseVerdict(
+                feasible=True, reason="better", confidence="medium", should_retry=True
+            ),
+            SparseVerdict(
+                feasible=True,
+                reason="worse, stop here",
+                confidence="medium",
+                should_retry=False,
+            ),
+        ],
+        sparse_losses_per_attempt=[
+            [10.0, 8.0, 6.0, 5.0, 4.0, 3.0],  # attempt 1 best 3.0
+            [5.0, 3.0, 1.5, 0.8, 0.3, 0.1],  # attempt 2 best 0.1 ← winner
+            [10.0, 8.0, 6.0, 5.0, 4.0, 3.0],  # attempt 3 best 3.0
+        ],
+    )
+    run = _make_run()
+    run.lattice_design = None
+    run.simulation_result = None
+
+    proceed = _design_loop(run)
+
+    assert proceed is True
+    assert run.best_attempt_index == 2
+    assert run.lattice_design.name == "B"
+    assert run.best_sparse_loss == pytest.approx(0.1)
 
 
 def test_delete_runs_removes_existing_dirs_and_reports_failures(tmp_path, monkeypatch):

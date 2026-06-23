@@ -382,13 +382,21 @@ class SparseVerdict(BaseModel):
 
 
 class RetryAttempt(BaseModel):
-    """A failed design attempt captured so the planner can iterate on it."""
+    """One design attempt captured during the outer loop.
+
+    Records every attempt the planner produced — both infeasible ones that
+    triggered a re-plan and feasible ones that the LLM asked to iterate past
+    in search of a better topology. The winner (lowest sparse_best_loss) is
+    selected from these at the end of the loop.
+    """
 
     attempt_index: int = Field(ge=1)
     lattice: LatticeDesign
     sim_status: Literal["ok", "failed"]
     verdict_reason: str = Field(min_length=1, max_length=800)
     verdict_confidence: Literal["low", "medium", "high"] | None = None
+    was_feasible: bool = False
+    sparse_best_loss: float | None = None
 
 
 class FodoTemplate(BaseModel):
