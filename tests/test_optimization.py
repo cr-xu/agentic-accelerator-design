@@ -556,6 +556,78 @@ def test_run_optimization_finds_lower_loss_than_initial():
     assert result.best_loss <= result.initial_loss
 
 
+def test_run_optimization_seed_lands_in_xopt_training_data():
+    """Regression: a 3-quad triplet with physics-default wide bounds + a
+    decent seed used to leave Xopt stuck at the initial loss because the
+    GP never saw the seed (it only saw random_evaluate samples, which at
+    wide bounds often diverge and confuse the noise model). The fix in
+    optimization.py adds the seed to xopt.data before BO. This test asserts
+    the optimizer can actually find improvements from a planner seed when
+    the bounds are wide."""
+    lattice = LatticeDesign(
+        name="triplet",
+        elements=[
+            Drift(name="D0", length_m=0.3),
+            Quadrupole(
+                name="QF1",
+                length_m=0.3,
+                k1_1_per_m2=1.0,
+                k1_1_per_m2_min=-9.0,
+                k1_1_per_m2_max=9.0,
+            ),
+            Drift(name="D1", length_m=0.5),
+            Quadrupole(
+                name="QD",
+                length_m=0.6,
+                k1_1_per_m2=-1.0,
+                k1_1_per_m2_min=-9.0,
+                k1_1_per_m2_max=9.0,
+            ),
+            Drift(name="D2", length_m=0.5),
+            Quadrupole(
+                name="QF2",
+                length_m=0.3,
+                k1_1_per_m2=1.0,
+                k1_1_per_m2_min=-9.0,
+                k1_1_per_m2_max=9.0,
+            ),
+            Drift(name="D3", length_m=1.0),
+        ],
+    )
+    requirements = ParsedRequirements(
+        summary="match",
+        beam=BeamInput(
+            particle="electron",
+            energy_eV=1.0e9,
+            twiss_x=TwissPlane(beta_m=4.0),
+            twiss_y=TwissPlane(beta_m=4.0),
+            emittance_x_normalized_m_rad=1.0e-6,
+            emittance_y_normalized_m_rad=1.0e-6,
+        ),
+        target=TargetTwiss(beta_x_m=1.0, beta_y_m=1.0, alpha_x=0.0, alpha_y=0.0),
+        notes=NotesBundle(),
+    )
+    problem = build_optimization_problem(lattice, requirements)
+
+    result = run_optimization(
+        problem=problem,
+        beam=requirements.beam,
+        lattice=lattice,
+        requirements=requirements,
+        random_evaluations=8,
+        bayes_evaluations=15,
+        seed=1,
+    )
+
+    assert result.status == "ok"
+    assert result.best_loss is not None
+    # The seed loss for this triplet at k1=±1 is ~tens; with the seed in
+    # Xopt's training data and a non-trivial BO budget, the optimizer must
+    # find at least SOME improvement. The buggy behavior was best == initial
+    # to many decimal places.
+    assert result.best_loss < result.initial_loss
+
+
 def test_run_optimization_stop_event_breaks_bayes_loop():
     lattice = _two_quad_lattice()
     requirements = _requirements()

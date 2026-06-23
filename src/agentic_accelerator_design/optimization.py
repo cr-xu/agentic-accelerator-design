@@ -329,11 +329,9 @@ def run_optimization(
         xopt = Xopt(generator=generator, evaluator=evaluator_obj, vocs=vocs)
         _seed_generator(generator, seed)
 
-        # Push the planner's seed point into Xopt's training data BEFORE
-        # random_evaluate. Without this, Xopt's GP starts empty and only sees
-        # the random samples (often catastrophically bad at wide physics-default
-        # bounds), so EI can never locate the seed's basin and the optimizer
-        # "converges" with best_loss == initial_loss.
+        # Push the planner's seed point into Xopt's training data BEFORE BO
+        # starts. Without this, Xopt's GP starts empty and EI can never locate
+        # the seed's basin.
         seed_loss_recorded = state["best_loss"]
         if math.isfinite(seed_loss_recorded):
             try:
@@ -345,12 +343,37 @@ def run_optimization(
                     )
                 )
             except Exception:
-                # Best-effort: if the Xopt API ever changes the method name,
-                # fall back to letting random_evaluate populate the GP alone.
                 pass
 
+        # Replace Xopt's random_evaluate with PERTURBED-SEED exploration: N
+        # samples drawn from a Gaussian centered on the planner's seed,
+        # clamped to bounds. Random sampling across wide physics-default
+        # bounds (e.g. k1 ∈ [-9, 9] for a 1 GeV quad) tends to land in
+        # divergent regions where the simulation blows up; the loss gets
+        # clamped to 1e6 and the GP variance becomes dominated by
+        # catastrophe, preventing EI from refining around the seed.
+        # Local perturbations give the GP useful gradient information near
+        # the known-good basin while letting BO's acquisition function
+        # explore further out from there.
         try:
+            import numpy as _np
+
+            rng = _np.random.default_rng(seed)
+            perturbed: dict[str, list[float]] = {k: [] for k in initial_params}
+            for _ in range(random_evaluations):
+                for k, v in initial_params.items():
+                    scale = max(abs(v), 1.0) * 0.25
+                    sample = v + float(rng.normal(0, scale))
+                    var = problem.variables[k]
+                    sample = max(var.lower, min(var.upper, sample))
+                    perturbed[k].append(sample)
+            if random_evaluations > 0:
+                xopt.evaluate_data(perturbed)
+        except Exception:
+            # Fallback: original random_evaluate behavior.
             xopt.random_evaluate(random_evaluations)
+
+        try:
             for _ in range(bayes_evaluations):
                 if stop_event is not None and stop_event.is_set():
                     break
