@@ -9,6 +9,8 @@ from agentic_accelerator_design.models import (
     LatticeDesign,
     NotesBundle,
     ParsedRequirements,
+    Quadrupole,
+    RetryAttempt,
     TargetTwiss,
     TwissPlane,
 )
@@ -110,6 +112,44 @@ def test_design_lattice_raises_on_missing_kind():
 
     with pytest.raises(ValidationError):
         design_lattice(_requirements(), CONFIG, fake_completion)
+
+
+def test_design_lattice_retry_prompt_carries_prior_attempt_and_reason():
+    prior = RetryAttempt(
+        attempt_index=1,
+        lattice=LatticeDesign(
+            name="failed FODO",
+            elements=[Quadrupole(name="QF", length_m=0.3, k1_1_per_m2=2.0)],
+        ),
+        sim_status="ok",
+        verdict_reason="Loss stuck at 12 — single quad cannot match both planes.",
+        verdict_confidence="high",
+    )
+    captured: dict = {}
+
+    def fake_completion(**kwargs):
+        captured["messages"] = kwargs["messages"]
+        return {"choices": [{"message": {"content": json.dumps(_valid_design())}}]}
+
+    design_lattice(_requirements(), CONFIG, fake_completion, prior_attempts=[prior])
+
+    user_msg = captured["messages"][1]["content"]
+    assert "PRIOR ATTEMPTS THAT FAILED" in user_msg
+    assert "Attempt 1" in user_msg
+    assert "single quad cannot match" in user_msg
+    assert "meaningful topology changes" in user_msg
+
+
+def test_design_lattice_omits_retry_block_when_no_prior_attempts():
+    captured: dict = {}
+
+    def fake_completion(**kwargs):
+        captured["messages"] = kwargs["messages"]
+        return {"choices": [{"message": {"content": json.dumps(_valid_design())}}]}
+
+    design_lattice(_requirements(), CONFIG, fake_completion)
+
+    assert "PRIOR ATTEMPTS" not in captured["messages"][1]["content"]
 
 
 def test_extract_json_plain_text():

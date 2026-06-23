@@ -23,6 +23,7 @@ from agentic_accelerator_design.models import (
 from agentic_accelerator_design.server import (
     Run,
     _budget_step,
+    _design_loop,
     _emit_best_solution,
     _finalize_run,
     _save_artifact,
@@ -307,6 +308,175 @@ def test_finalize_run_marks_status_infeasible_when_verdict_says_so(
     )
     assert result["status"] == "infeasible"
     assert "sparse_verdict" in result["artifacts"]
+
+
+def _make_quad_lattice(name: str, k1: float) -> LatticeDesign:
+    return LatticeDesign(
+        name=name,
+        elements=[
+            Quadrupole(
+                name="QF",
+                length_m=0.2,
+                k1_1_per_m2=k1,
+                k1_1_per_m2_min=-2.0,
+                k1_1_per_m2_max=2.0,
+            ),
+            Quadrupole(
+                name="QD",
+                length_m=0.2,
+                k1_1_per_m2=-k1,
+                k1_1_per_m2_min=-2.0,
+                k1_1_per_m2_max=2.0,
+            ),
+        ],
+    )
+
+
+def _install_design_loop_stubs(
+    monkeypatch,
+    tmp_path,
+    *,
+    lattices: list[LatticeDesign],
+    sim_statuses: list[str],
+    verdicts: list[SparseVerdict | None],
+):
+    monkeypatch.setattr(server_module, "_runs_dir", tmp_path)
+    monkeypatch.setattr(server_module, "resolve_report_llm_config", lambda: object())
+
+    design_calls = iter(lattices)
+    monkeypatch.setattr(
+        server_module,
+        "design_lattice",
+        lambda *args, **kwargs: next(design_calls),
+    )
+
+    sim_call_index = {"i": 0}
+
+    def fake_sim(beam, lattice):
+        i = sim_call_index["i"]
+        sim_call_index["i"] += 1
+        status = sim_statuses[min(i, len(sim_statuses) - 1)]
+        return SimulationResult(
+            status=status,
+            incoming=_twiss(),
+            outgoing=_twiss(),
+            per_element=[_twiss()],
+            total_length_m=0.4,
+        )
+
+    monkeypatch.setattr(server_module, "simulate_design", fake_sim)
+    monkeypatch.setattr(
+        server_module,
+        "run_optimization",
+        lambda **kwargs: _stub_sparse_result([12.0, 8.0, 4.0, 2.0, 1.0, 0.5]),
+    )
+
+    verdict_calls = iter(verdicts)
+    monkeypatch.setattr(
+        server_module,
+        "judge_sparse_eval",
+        lambda *args, **kwargs: next(verdict_calls),
+    )
+
+
+def test_design_loop_succeeds_on_first_attempt_without_retries(tmp_path, monkeypatch):
+    _install_design_loop_stubs(
+        monkeypatch,
+        tmp_path,
+        lattices=[_make_quad_lattice("A", 1.0)],
+        sim_statuses=["ok"],
+        verdicts=[SparseVerdict(feasible=True, reason="Converges.", confidence="high")],
+    )
+    run = _make_run()
+    run.lattice_design = None
+    run.simulation_result = None
+
+    proceed = _design_loop(run)
+
+    assert proceed is True
+    assert run.retry_history == []
+    assert run.lattice_design is not None and run.lattice_design.name == "A"
+
+
+def test_design_loop_retries_after_infeasible_verdict_and_keeps_history(
+    tmp_path, monkeypatch
+):
+    _install_design_loop_stubs(
+        monkeypatch,
+        tmp_path,
+        lattices=[_make_quad_lattice("A", 1.0), _make_quad_lattice("B", 1.5)],
+        sim_statuses=["ok", "ok"],
+        verdicts=[
+            SparseVerdict(
+                feasible=False,
+                reason="Quads alone can't reach target — try adding a triplet.",
+                confidence="medium",
+            ),
+            SparseVerdict(feasible=True, reason="Converges now.", confidence="high"),
+        ],
+    )
+    run = _make_run()
+    run.lattice_design = None
+    run.simulation_result = None
+
+    proceed = _design_loop(run)
+
+    assert proceed is True
+    assert len(run.retry_history) == 1
+    assert run.retry_history[0].verdict_reason.startswith("Quads alone")
+    assert run.lattice_design.name == "B"
+    assert (tmp_path / run.run_id / "retries.json").exists()
+
+
+def test_design_loop_exhausts_retries_and_returns_false(tmp_path, monkeypatch):
+    _install_design_loop_stubs(
+        monkeypatch,
+        tmp_path,
+        lattices=[
+            _make_quad_lattice("A", 1.0),
+            _make_quad_lattice("B", 1.5),
+            _make_quad_lattice("C", 0.8),
+        ],
+        sim_statuses=["ok", "ok", "ok"],
+        verdicts=[
+            SparseVerdict(feasible=False, reason="Topology bad.", confidence="medium"),
+            SparseVerdict(feasible=False, reason="Still bad.", confidence="medium"),
+            SparseVerdict(feasible=False, reason="Cannot match.", confidence="high"),
+        ],
+    )
+    run = _make_run()
+    run.lattice_design = None
+    run.simulation_result = None
+
+    proceed = _design_loop(run)
+
+    assert proceed is False
+    assert (
+        len(run.retry_history) == 2
+    )  # max_retries=2 → 3 attempts, 2 recorded as failed
+    assert run.sparse_verdict is not None and not run.sparse_verdict.feasible
+
+
+def test_design_loop_treats_simulation_failure_as_retry_trigger(tmp_path, monkeypatch):
+    _install_design_loop_stubs(
+        monkeypatch,
+        tmp_path,
+        lattices=[_make_quad_lattice("A", 1.0), _make_quad_lattice("B", 1.5)],
+        sim_statuses=["failed", "ok"],
+        verdicts=[
+            SparseVerdict(feasible=True, reason="Converges.", confidence="high"),
+        ],
+    )
+    run = _make_run()
+    run.lattice_design = None
+    run.simulation_result = None
+
+    proceed = _design_loop(run)
+
+    assert proceed is True
+    assert len(run.retry_history) == 1
+    assert run.retry_history[0].sim_status == "failed"
+    assert run.lattice_design.name == "B"
 
 
 def test_delete_runs_removes_existing_dirs_and_reports_failures(tmp_path, monkeypatch):

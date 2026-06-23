@@ -380,6 +380,16 @@ class SparseVerdict(BaseModel):
     confidence: Literal["low", "medium", "high"] = "medium"
 
 
+class RetryAttempt(BaseModel):
+    """A failed design attempt captured so the planner can iterate on it."""
+
+    attempt_index: int = Field(ge=1)
+    lattice: LatticeDesign
+    sim_status: Literal["ok", "failed"]
+    verdict_reason: str = Field(min_length=1, max_length=800)
+    verdict_confidence: Literal["low", "medium", "high"] | None = None
+
+
 class FodoTemplate(BaseModel):
     """Fixed FODO lattice geometry for the first demo."""
 

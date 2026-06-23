@@ -29,6 +29,7 @@ from .models import (
     OptimizationProblem,
     OptimizationResult,
     ParsedRequirements,
+    RetryAttempt,
     SimulationResult,
     SparseVerdict,
 )
@@ -122,6 +123,8 @@ class Run:
         self.tuned_lattice: LatticeDesign | None = None
         self.tuned_simulation: SimulationResult | None = None
         self.report_name: str | None = None
+        self.retry_history: list[RetryAttempt] = []
+        self.max_retries: int = 2
 
     def push(self, event: str, data: object | None = None) -> None:
         """Safe to call from any thread."""
@@ -349,9 +352,7 @@ def _run_pipeline(run: Run, prefilled: ParsedRequirements | None) -> None:
             run.push("step", {"step": "step-parser", "status": "done"})
             run.push("section", {"id": "sec-requirements"})
             run.push("requirements", prefilled.model_dump(mode="json"))
-            _design_step(run)
-            _simulation_step(run)
-            if _sparse_eval_step(run):
+            if _design_loop(run):
                 if _budget_step(run):
                     _optimization_step(run)
             _report_step(run)
@@ -392,6 +393,8 @@ def _finalize_run(run: Run, error: str | None) -> None:
         artifacts["sparse_eval"] = "sparse_eval.json"
     if run.sparse_verdict is not None:
         artifacts["sparse_verdict"] = "sparse_verdict.json"
+    if run.retry_history:
+        artifacts["retries"] = "retries.json"
     if run.optimization_result is not None:
         artifacts["optimization"] = "optimization.json"
     if run.tuned_lattice is not None:
@@ -421,6 +424,7 @@ def _finalize_run(run: Run, error: str | None) -> None:
         "prompt": run.prompt,
         "error": error,
         "artifacts": artifacts,
+        "attempts": len(run.retry_history) + 1,
     }
     _save_artifact(run, "result.json", summary)
 
@@ -446,7 +450,11 @@ def _design_step(run: Run) -> None:
     run.push("thinking", {"active": True, "step": "step-planner"})
     try:
         config = resolve_report_llm_config()
-        design = design_lattice(run.confirmed_requirements, config)
+        design = design_lattice(
+            run.confirmed_requirements,
+            config,
+            prior_attempts=run.retry_history or None,
+        )
     finally:
         run.push("thinking", {"active": False, "step": "step-planner"})
     design = augment_lattice_units(run.confirmed_requirements.beam, design)
@@ -455,6 +463,97 @@ def _design_step(run: Run) -> None:
     run.push("step", {"step": "step-planner", "status": "done"})
     run.push("section", {"id": "sec-lattice"})
     run.push("lattice", design.model_dump(mode="json"))
+
+
+def _design_loop(run: Run) -> bool:
+    """Run design → simulate → preeval up to max_retries+1 times.
+
+    Returns True iff a feasible verdict was reached (the pipeline should
+    continue to budget+optimization). Each failed attempt is captured in
+    run.retry_history so the next call to design_lattice can iterate on it.
+    """
+    max_attempts = run.max_retries + 1
+    for attempt in range(1, max_attempts + 1):
+        if run.stop_event.is_set():
+            return False
+        if attempt > 1:
+            prior = run.retry_history[-1]
+            run.push(
+                "retry_attempting",
+                {
+                    "attempt": attempt,
+                    "max_attempts": max_attempts,
+                    "prior": prior.model_dump(mode="json"),
+                },
+            )
+            run.optimization_problem = None
+            run.sparse_eval_result = None
+            run.sparse_verdict = None
+        _design_step(run)
+        _simulation_step(run)
+        if run.simulation_result is not None and run.simulation_result.status == "ok":
+            if _sparse_eval_step(run):
+                _persist_retry_history(run)
+                return True
+            if run.sparse_verdict is not None and not run.sparse_verdict.feasible:
+                if attempt < max_attempts and not run.stop_event.is_set():
+                    _record_attempt_for_retry(
+                        run,
+                        attempt,
+                        sim_status="ok",
+                        reason=run.sparse_verdict.reason,
+                        confidence=run.sparse_verdict.confidence,
+                    )
+                    continue
+                _persist_retry_history(run)
+                return False
+            # Sparse step skipped for a non-verdict reason (stop, no tunable
+            # elements, judge crashed) — don't retry, end the run.
+            _persist_retry_history(run)
+            return False
+        if attempt < max_attempts and not run.stop_event.is_set():
+            _record_attempt_for_retry(
+                run,
+                attempt,
+                sim_status="failed",
+                reason="Simulation failed — beam diverged or topology unstable.",
+                confidence=None,
+            )
+            run.push("step", {"step": "step-preeval", "status": "skipped"})
+            continue
+        _persist_retry_history(run)
+        return False
+    return False
+
+
+def _record_attempt_for_retry(
+    run: Run,
+    attempt: int,
+    *,
+    sim_status: str,
+    reason: str,
+    confidence: str | None,
+) -> None:
+    assert run.lattice_design is not None
+    run.retry_history.append(
+        RetryAttempt(
+            attempt_index=attempt,
+            lattice=run.lattice_design,
+            sim_status=sim_status,
+            verdict_reason=reason,
+            verdict_confidence=confidence,
+        )
+    )
+
+
+def _persist_retry_history(run: Run) -> None:
+    if not run.retry_history:
+        return
+    _save_artifact(
+        run,
+        "retries.json",
+        [a.model_dump(mode="json") for a in run.retry_history],
+    )
 
 
 def _simulation_step(run: Run) -> None:

@@ -7,7 +7,7 @@ from collections.abc import Callable
 from typing import Any
 
 from .config import LLMRuntimeConfig
-from .models import LatticeDesign, ParsedRequirements
+from .models import LatticeDesign, ParsedRequirements, RetryAttempt
 from .simulation import MissingDependencyError
 
 CompletionClient = Callable[..., Any]
@@ -57,16 +57,26 @@ def design_lattice(
     requirements: ParsedRequirements,
     config: LLMRuntimeConfig,
     completion_client: CompletionClient | None = None,
+    prior_attempts: list[RetryAttempt] | None = None,
 ) -> LatticeDesign:
-    """Generate a validated LatticeDesign from parsed requirements via LiteLLM."""
+    """Generate a validated LatticeDesign from parsed requirements via LiteLLM.
+
+    When `prior_attempts` is non-empty, the user prompt also includes each
+    failed attempt and its failure reason, and instructs the model to produce
+    a meaningfully different topology rather than tweaking strengths."""
     client = completion_client or _load_litellm_completion()
+    user_prompt = (
+        _build_retry_prompt(requirements, prior_attempts)
+        if prior_attempts
+        else _build_user_prompt(requirements)
+    )
     response = client(
         model=config.litellm_model,
         api_key=config.api_key,
         api_base=str(config.api_base),
         messages=[
             {"role": "system", "content": _SYSTEM_PROMPT},
-            {"role": "user", "content": _build_user_prompt(requirements)},
+            {"role": "user", "content": user_prompt},
         ],
     )
     text = _response_text(response)
@@ -82,6 +92,27 @@ def _build_user_prompt(requirements: ParsedRequirements) -> str:
         "Requirements:\n"
         f"{requirements.model_dump_json(indent=2)}"
     )
+
+
+def _build_retry_prompt(
+    requirements: ParsedRequirements, prior_attempts: list[RetryAttempt]
+) -> str:
+    parts = [_build_user_prompt(requirements), "\nPRIOR ATTEMPTS THAT FAILED:"]
+    for attempt in prior_attempts:
+        parts.append(
+            f"\nAttempt {attempt.attempt_index} "
+            f"(sim_status={attempt.sim_status}):"
+            f"\n  Lattice: {attempt.lattice.model_dump_json()}"
+            f"\n  Failure reason: {attempt.verdict_reason}"
+        )
+    parts.append(
+        "\nProduce a NEW LatticeDesign that addresses the failure(s) above. "
+        "Make meaningful topology changes (different element kinds, different "
+        "counts, different ordering, different drift lengths, different "
+        "polarities) — do NOT just resubmit a near-identical lattice with "
+        "tweaked strengths, since the optimizer already tries that space."
+    )
+    return "\n".join(parts)
 
 
 def _extract_json(text: str) -> dict:
