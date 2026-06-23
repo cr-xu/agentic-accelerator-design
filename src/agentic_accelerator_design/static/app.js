@@ -839,6 +839,7 @@ function connectSSE(runId) {
     state.retryHistory = data.candidates || [];
     state.winnerAttemptIndex = data.winner_attempt_index ?? null;
     renderRetryHistory();
+    hideRetryBanner();
     if (state.retryHistory.length) showSection('sec-retries');
   });
 
@@ -846,6 +847,7 @@ function connectSSE(runId) {
     const data = JSON.parse(e.data);
     state.winnerAttemptIndex = data.attempt_index ?? null;
     renderRetryHistory();
+    hideRetryBanner();
   });
 
   src.addEventListener('restart', e => {
