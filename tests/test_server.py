@@ -14,6 +14,7 @@ from agentic_accelerator_design.models import (
     OptimizationResult,
     ParsedRequirements,
     Quadrupole,
+    RetryAttempt,
     SimulationResult,
     SparseVerdict,
     TargetTwiss,
@@ -295,6 +296,58 @@ def test_sparse_eval_step_produces_verdict_even_when_infeasible(tmp_path, monkey
     assert proceed is True
     assert run.sparse_verdict is not None and not run.sparse_verdict.feasible
     assert run.sparse_eval_result is not None
+
+
+def test_sparse_eval_step_passes_attempt_context_to_judge(tmp_path, monkeypatch):
+    monkeypatch.setattr(server_module, "_runs_dir", tmp_path)
+    captured: dict = {}
+
+    def fake_judge(**kwargs):
+        captured["attempt_index"] = kwargs.get("attempt_index")
+        captured["max_attempts"] = kwargs.get("max_attempts")
+        return SparseVerdict(
+            feasible=True, reason="ok", confidence="medium", should_retry=False
+        )
+
+    monkeypatch.setattr(
+        server_module,
+        "run_optimization",
+        lambda **kwargs: _stub_sparse_result([1.0, 0.8, 0.5, 0.3, 0.2, 0.1]),
+    )
+    monkeypatch.setattr(server_module, "judge_sparse_eval", fake_judge)
+    monkeypatch.setattr(server_module, "resolve_report_llm_config", lambda: object())
+
+    run = _make_run()
+    # Simulate the loop having already run 2 attempts (recorded in history).
+    run.retry_history = [
+        RetryAttempt(
+            attempt_index=1,
+            lattice=run.lattice_design,
+            sim_status="ok",
+            verdict_reason="attempt 1 placeholder",
+            verdict_confidence="medium",
+            was_feasible=False,
+            sparse_best_loss=5.0,
+        ),
+        RetryAttempt(
+            attempt_index=2,
+            lattice=run.lattice_design,
+            sim_status="ok",
+            verdict_reason="attempt 2 placeholder",
+            verdict_confidence="medium",
+            was_feasible=False,
+            sparse_best_loss=4.0,
+        ),
+    ]
+    run.max_retries = 9  # caps total attempts at 10
+
+    proceed = _sparse_eval_step(run)
+
+    assert proceed is True
+    # Third attempt: 2 already in history → attempt_index = 3
+    assert captured["attempt_index"] == 3
+    # max_retries=9 → max_attempts = 10
+    assert captured["max_attempts"] == 10
 
 
 def test_sparse_eval_step_skips_when_simulation_failed():
