@@ -743,6 +743,20 @@ circle.opt-plot-dot    { fill: var(--text-muted); opacity: .55; }
 }
 .runs-table tbody tr:last-child td { border-bottom: none; }
 .runs-table tbody tr:hover { background: var(--bg); cursor: pointer; }
+.runs-table tr.run-group-header td { background: var(--bg); font-weight: 500; }
+.runs-table tr.run-group-header.expanded td { background: var(--blue-lt); }
+.runs-table tr.run-group-header:hover td { background: var(--blue-lt); }
+.run-group-prompt { display: flex; align-items: center; gap: 8px; }
+.run-group-chevron { display: inline-block; width: 12px; color: var(--text-muted); font-size: 11px; }
+.run-group-prompt-text { color: var(--text); }
+.run-group-count {
+  font-size: 11px;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: .04em;
+}
+.runs-table tr.run-row-child td:nth-child(2) { padding-left: 32px; color: var(--text-muted); }
+.runs-table tr.run-row-child td { background: var(--surface); }
 .runs-table .run-select { display: none; }
 .runs-panel.selecting .runs-table .run-select {
   display: table-cell;

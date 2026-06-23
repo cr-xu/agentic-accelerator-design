@@ -196,7 +196,9 @@ function setPromptLocked(locked) {
 }
 
 const selectedRunIds = new Set();
+const expandedRunGroups = new Set();
 let selectionMode = false;
+let _latestRunsList = [];
 
 function toggleRunsPanel() {
   const panel = document.getElementById('runs-panel');
@@ -245,7 +247,52 @@ function statusBadge(status) {
   return '<span class="badge badge-failure">Failure</span>';
 }
 
+function _runRowHTML(r, options = {}) {
+  const indent = options.indent ? ' run-row-child' : '';
+  const badge = statusBadge(r.status);
+  const loss = r.best_loss != null ? r.best_loss.toFixed(4) : '—';
+  const checked = selectedRunIds.has(r.id) ? ' checked' : '';
+  return `<tr data-run-id="${r.id}" class="run-row${indent}">
+    <td class="run-select"><input type="checkbox" class="run-check" value="${r.id}"${checked} aria-label="Select run"></td>
+    <td>${esc(r.name || r.id)}</td>
+    <td>${badge}</td>
+    <td>${loss}</td>
+    <td>${esc(r.date || '—')}</td>
+  </tr>`;
+}
+
+function _groupRunsByPrompt(runs) {
+  const groups = new Map();
+  for (const r of runs) {
+    const key = (r.prompt || '').trim() || '__no_prompt__';
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(r);
+  }
+  return [...groups.entries()].map(([prompt, items]) => ({ prompt, runs: items }));
+}
+
+function _groupHeaderHTML(group) {
+  const isExpanded = expandedRunGroups.has(group.prompt);
+  const promptPreview = group.prompt === '__no_prompt__'
+    ? '(no prompt)'
+    : group.prompt.length > 100 ? group.prompt.slice(0, 100) + '…' : group.prompt;
+  const latest = group.runs[0]; // sorted by date desc by the server
+  const latestBadge = statusBadge(latest.status);
+  const chevron = isExpanded ? '▾' : '▸';
+  return `<tr data-group-key="${esc(group.prompt)}" class="run-group-header${isExpanded ? ' expanded' : ''}">
+    <td class="run-select"></td>
+    <td class="run-group-prompt">
+      <span class="run-group-chevron">${chevron}</span>
+      <span class="run-group-prompt-text">${esc(promptPreview)}</span>
+    </td>
+    <td>${latestBadge}</td>
+    <td><span class="run-group-count">${group.runs.length} runs</span></td>
+    <td>${esc(latest.date || '—')}</td>
+  </tr>`;
+}
+
 function populateRunsTable(runs) {
+  _latestRunsList = runs;
   const tbody = document.getElementById('runs-table-body');
   const knownIds = new Set(runs.map(r => r.id));
   for (const id of [...selectedRunIds]) if (!knownIds.has(id)) selectedRunIds.delete(id);
@@ -255,18 +302,21 @@ function populateRunsTable(runs) {
     updateRunsSelectionUI();
     return;
   }
-  tbody.innerHTML = runs.map(r => {
-    const badge = statusBadge(r.status);
-    const loss = r.best_loss != null ? r.best_loss.toFixed(4) : '—';
-    const checked = selectedRunIds.has(r.id) ? ' checked' : '';
-    return `<tr data-run-id="${r.id}">
-      <td class="run-select"><input type="checkbox" class="run-check" value="${r.id}"${checked} aria-label="Select run"></td>
-      <td>${r.name || r.id}</td>
-      <td>${badge}</td>
-      <td>${loss}</td>
-      <td>${r.date || '—'}</td>
-    </tr>`;
+
+  const groups = _groupRunsByPrompt(runs);
+  const knownGroupKeys = new Set(groups.map(g => g.prompt));
+  for (const key of [...expandedRunGroups]) if (!knownGroupKeys.has(key)) expandedRunGroups.delete(key);
+
+  const html = groups.map(group => {
+    if (group.runs.length === 1) {
+      return _runRowHTML(group.runs[0]);
+    }
+    const header = _groupHeaderHTML(group);
+    if (!expandedRunGroups.has(group.prompt)) return header;
+    const children = group.runs.map(r => _runRowHTML(r, { indent: true })).join('');
+    return header + children;
   }).join('');
+  tbody.innerHTML = html;
 
   tbody.querySelectorAll('tr[data-run-id]').forEach(row => {
     row.addEventListener('click', (e) => {
@@ -280,6 +330,14 @@ function populateRunsTable(runs) {
         return;
       }
       loadRun(row.dataset.runId);
+    });
+  });
+  tbody.querySelectorAll('tr[data-group-key]').forEach(row => {
+    row.addEventListener('click', () => {
+      const key = row.dataset.groupKey;
+      if (expandedRunGroups.has(key)) expandedRunGroups.delete(key);
+      else expandedRunGroups.add(key);
+      populateRunsTable(runs);
     });
   });
   tbody.querySelectorAll('.run-check').forEach(cb => {
@@ -297,18 +355,15 @@ function populateRunsTable(runs) {
 function updateRunsSelectionUI() {
   const btn = document.getElementById('btn-delete-runs');
   const master = document.getElementById('runs-select-all');
-  const boxes = document.querySelectorAll('#runs-table-body .run-check');
+  const totalRuns = _latestRunsList.length;
   const n = selectedRunIds.size;
   btn.disabled = n === 0;
   btn.textContent = n === 0 ? 'Delete' : `Delete (${n})`;
   if (master) {
-    if (boxes.length === 0) {
+    if (totalRuns === 0 || n === 0) {
       master.checked = false;
       master.indeterminate = false;
-    } else if (n === 0) {
-      master.checked = false;
-      master.indeterminate = false;
-    } else if (n === boxes.length) {
+    } else if (n === totalRuns) {
       master.checked = true;
       master.indeterminate = false;
     } else {
@@ -319,13 +374,12 @@ function updateRunsSelectionUI() {
 }
 
 function toggleSelectAllRuns(checked) {
-  const boxes = document.querySelectorAll('#runs-table-body .run-check');
-  boxes.forEach(cb => {
-    cb.checked = checked;
-    if (checked) selectedRunIds.add(cb.value);
-    else selectedRunIds.delete(cb.value);
-  });
-  updateRunsSelectionUI();
+  if (checked) {
+    for (const r of _latestRunsList) selectedRunIds.add(r.id);
+  } else {
+    selectedRunIds.clear();
+  }
+  populateRunsTable(_latestRunsList);
 }
 
 async function deleteSelectedRuns() {
