@@ -295,6 +295,7 @@ async def api_runs():
                 "status": data.get("status", "unknown"),
                 "best_loss": data.get("best_loss"),
                 "date": data.get("date"),
+                "prompt": data.get("prompt", ""),
             }
         )
     summaries.sort(key=lambda r: r.get("date") or "", reverse=True)
@@ -593,9 +594,7 @@ def _update_best_if_better(run: Run, attempt: int, sparse_loss: float | None) ->
     """
     if run.lattice_design is None:
         return
-    new_feasible = (
-        run.sparse_verdict is not None and run.sparse_verdict.feasible
-    )
+    new_feasible = run.sparse_verdict is not None and run.sparse_verdict.feasible
     cur_feasible = (
         run.best_sparse_verdict is not None and run.best_sparse_verdict.feasible
     )
