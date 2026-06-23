@@ -188,6 +188,21 @@ def test_save_and_finalize_writes_result_index_with_artifact_pointers(
     }
 
 
+def test_finalize_run_skips_persistence_for_parse_only_runs(tmp_path, monkeypatch):
+    # Parse-only runs (Run clicked, Confirm not clicked) shouldn't pollute
+    # Past Runs. _make_run() sets confirmed_requirements by default, so clear
+    # it to simulate the parse-only state.
+    monkeypatch.setattr(server_module, "_runs_dir", tmp_path)
+    run = _make_run()
+    run.confirmed_requirements = None
+    run.parsed_requirements = run.confirmed_requirements  # already None too
+    _save_artifact(run, "prompt.txt", "x")
+
+    _finalize_run(run, error=None)
+
+    assert not (tmp_path / run.run_id / "result.json").exists()
+
+
 def test_finalize_run_marks_status_failed_when_error_given(tmp_path, monkeypatch):
     monkeypatch.setattr(server_module, "_runs_dir", tmp_path)
     run = _make_run()
@@ -571,6 +586,59 @@ def test_design_loop_keeps_looking_when_feasible_verdict_asks_for_alternatives(
     assert proceed is True
     assert len(run.retry_history) == 2
     assert all(a.was_feasible for a in run.retry_history)
+
+
+def test_design_loop_pushes_candidate_history_final_even_when_planner_crashes_mid_iteration(
+    tmp_path, monkeypatch
+):
+    # Attempt 1 succeeds (records itself), attempt 2's planner LLM call raises.
+    # The finally-block backstop must still push candidate_history_final so the
+    # frontend can hide the retry banner instead of getting stuck on
+    # "Attempt 2 of 25".
+    call_count = {"i": 0}
+
+    def planner_then_crash(*args, **kwargs):
+        call_count["i"] += 1
+        if call_count["i"] == 1:
+            return _make_quad_lattice("A", 1.0)
+        raise RuntimeError("simulated LLM API failure on attempt 2")
+
+    _install_design_loop_stubs(
+        monkeypatch,
+        tmp_path,
+        lattices=[_make_quad_lattice("A", 1.0)],
+        sim_statuses=["ok"],
+        verdicts=[
+            SparseVerdict(
+                feasible=True,
+                reason="ok but try alternatives",
+                confidence="medium",
+                should_retry=True,
+            )
+        ],
+    )
+    monkeypatch.setattr(server_module, "design_lattice", planner_then_crash)
+    run = _make_run()
+    run.lattice_design = None
+    run.simulation_result = None
+
+    with pytest.raises(RuntimeError, match="simulated LLM API failure"):
+        _design_loop(run)
+
+    # run.push() hops through call_soon_threadsafe, so the event is queued on
+    # the background asyncio loop and may not appear in run._history until
+    # the loop has had a tick to process it.
+    import time as _t
+
+    deadline = _t.monotonic() + 1.0
+    while _t.monotonic() < deadline:
+        events = [payload["event"] for payload in run._history]
+        if "candidate_history_final" in events:
+            break
+        _t.sleep(0.02)
+    events = [payload["event"] for payload in run._history]
+    assert "candidate_history_final" in events
+    assert run._history_finalized is True
 
 
 def test_design_loop_winner_is_lowest_sparse_loss_not_latest_attempt(

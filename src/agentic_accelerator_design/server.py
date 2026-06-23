@@ -136,6 +136,9 @@ class Run:
         self.best_sparse_verdict: SparseVerdict | None = None
         self.best_sparse_loss: float | None = None
         self.best_attempt_index: int | None = None
+        # Set once the design loop emits its candidate_history_final event so
+        # the finally-block backstop doesn't double-push on normal exit.
+        self._history_finalized: bool = False
 
     def push(self, event: str, data: object | None = None) -> None:
         """Safe to call from any thread."""
@@ -389,8 +392,14 @@ def _save_artifact(run: Run, filename: str, payload) -> None:
 
 
 def _finalize_run(run: Run, error: str | None) -> None:
-    """Write the result.json index that /api/runs reads."""
-    if run.confirmed_requirements is None and run.parsed_requirements is None:
+    """Write the result.json index that /api/runs reads.
+
+    Parse-only runs (the user clicked Run but never Confirm) don't get
+    persisted — they're drafts that shouldn't pollute Past Runs. A real
+    run is one where the user confirmed parsed requirements OR the pipeline
+    crashed AFTER confirmation, in which case confirmed_requirements is set.
+    """
+    if run.confirmed_requirements is None:
         return
     artifacts: dict[str, str] = {"prompt": "prompt.txt"}
     if (_runs_dir / run.run_id / "requirements.json").exists():
@@ -492,70 +501,91 @@ def _design_loop(run: Run) -> bool:
     Returns True iff the loop ended with a feasible winner.
     """
     max_attempts = run.max_retries + 1
-    for attempt in range(1, max_attempts + 1):
-        if run.stop_event.is_set():
-            return _finalize_winner(run)
-        if attempt > 1:
-            prior = run.retry_history[-1]
-            run.push(
-                "retry_attempting",
-                {
-                    "attempt": attempt,
-                    "max_attempts": max_attempts,
-                    "prior": prior.model_dump(mode="json"),
-                },
-            )
-            run.optimization_problem = None
-            run.sparse_eval_result = None
-            run.sparse_verdict = None
-        _design_step(run)
-        _simulation_step(run)
+    try:
+        for attempt in range(1, max_attempts + 1):
+            if run.stop_event.is_set():
+                return _finalize_winner(run)
+            if attempt > 1:
+                prior = run.retry_history[-1]
+                run.push(
+                    "retry_attempting",
+                    {
+                        "attempt": attempt,
+                        "max_attempts": max_attempts,
+                        "prior": prior.model_dump(mode="json"),
+                    },
+                )
+                run.optimization_problem = None
+                run.sparse_eval_result = None
+                run.sparse_verdict = None
+            _design_step(run)
+            _simulation_step(run)
 
-        sim_ok = (
-            run.simulation_result is not None and run.simulation_result.status == "ok"
-        )
-        if not sim_ok:
+            sim_ok = (
+                run.simulation_result is not None
+                and run.simulation_result.status == "ok"
+            )
+            if not sim_ok:
+                _record_attempt(
+                    run,
+                    attempt,
+                    was_feasible=False,
+                    sim_status="failed",
+                    reason="Simulation failed — beam diverged or topology unstable.",
+                    confidence=None,
+                    sparse_best_loss=None,
+                )
+                _update_best_if_better(run, attempt, sparse_loss=None)
+                if attempt < max_attempts and not run.stop_event.is_set():
+                    run.push("step", {"step": "step-preeval", "status": "skipped"})
+                    continue
+                return _finalize_winner(run)
+
+            produced_verdict = _sparse_eval_step(run)
+            if not produced_verdict:
+                # judge crashed / stop pressed / no tunable elements — end the loop
+                return _finalize_winner(run)
+
+            verdict = run.sparse_verdict
+            assert verdict is not None
+            sparse = run.sparse_eval_result
+            sparse_loss = sparse.best_loss if sparse is not None else None
+            _update_best_if_better(run, attempt, sparse_loss)
             _record_attempt(
                 run,
                 attempt,
-                was_feasible=False,
-                sim_status="failed",
-                reason="Simulation failed — beam diverged or topology unstable.",
-                confidence=None,
-                sparse_best_loss=None,
+                was_feasible=verdict.feasible,
+                sim_status="ok",
+                reason=verdict.reason,
+                confidence=verdict.confidence,
+                sparse_best_loss=sparse_loss,
             )
-            _update_best_if_better(run, attempt, sparse_loss=None)
-            if attempt < max_attempts and not run.stop_event.is_set():
-                run.push("step", {"step": "step-preeval", "status": "skipped"})
-                continue
-            return _finalize_winner(run)
 
-        produced_verdict = _sparse_eval_step(run)
-        if not produced_verdict:
-            # judge crashed / stop pressed / no tunable elements — end the loop
-            return _finalize_winner(run)
-
-        verdict = run.sparse_verdict
-        assert verdict is not None
-        sparse = run.sparse_eval_result
-        sparse_loss = sparse.best_loss if sparse is not None else None
-        _update_best_if_better(run, attempt, sparse_loss)
-        _record_attempt(
-            run,
-            attempt,
-            was_feasible=verdict.feasible,
-            sim_status="ok",
-            reason=verdict.reason,
-            confidence=verdict.confidence,
-            sparse_best_loss=sparse_loss,
-        )
-
-        keep_looking = verdict.should_retry
-        if not keep_looking:
-            return _finalize_winner(run)
-        if attempt >= max_attempts or run.stop_event.is_set():
-            return _finalize_winner(run)
-        # Continue to next attempt looking for a feasible (or better) design.
+            keep_looking = verdict.should_retry
+            if not keep_looking:
+                return _finalize_winner(run)
+            if attempt >= max_attempts or run.stop_event.is_set():
+                return _finalize_winner(run)
+            # Continue to next attempt looking for a feasible (or better) design.
+    finally:
+        # Always push the final candidate history so the frontend can hide the
+        # retry banner reliably. If an exception escapes mid-iteration (e.g. the
+        # planner's LLM call crashes), the loop never reaches a _finalize_winner
+        # return — without this finally block the UI would be stuck on
+        # "Attempt N of 25" forever.
+        if not getattr(run, "_history_finalized", False):
+            _persist_retry_history(run)
+            if run.retry_history:
+                run.push(
+                    "candidate_history_final",
+                    {
+                        "candidates": [
+                            a.model_dump(mode="json") for a in run.retry_history
+                        ],
+                        "winner_attempt_index": run.best_attempt_index,
+                    },
+                )
+            run._history_finalized = True
     return _finalize_winner(run)
 
 
@@ -636,6 +666,7 @@ def _finalize_winner(run: Run) -> bool:
                 "winner_attempt_index": run.best_attempt_index,
             },
         )
+    run._history_finalized = True
     if run.best_lattice is None:
         _mark_downstream_skipped(run)
         return False
