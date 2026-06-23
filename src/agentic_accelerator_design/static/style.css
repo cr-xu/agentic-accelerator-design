@@ -798,6 +798,62 @@ circle.opt-plot-dot    { fill: var(--text-muted); opacity: .55; }
   font-size: 13px;
 }
 
+/* ── Retry banner + history ─────────────────────────────────────────────── */
+.retry-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  background: var(--yellow-lt);
+  color: var(--yellow);
+  padding: 10px 16px;
+  border-radius: var(--radius);
+  font-size: 13px;
+  border: 1px solid var(--yellow);
+}
+.retry-banner-pill {
+  background: var(--yellow);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+.retry-summary {
+  color: var(--text-muted);
+  font-size: 13px;
+  margin-bottom: 10px;
+}
+.retry-row {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 10px 14px;
+  margin-bottom: 8px;
+  background: var(--bg);
+}
+.retry-row-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 6px;
+  flex-wrap: wrap;
+}
+.retry-attempt-label {
+  font-weight: 600;
+  color: var(--text);
+}
+.retry-confidence, .retry-elements {
+  font-size: 11px;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: .04em;
+}
+.retry-reason {
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text);
+}
+
 /* ── Utilities ──────────────────────────────────────────────────────────── */
 .hidden { display: none !important; }
 .spinner {

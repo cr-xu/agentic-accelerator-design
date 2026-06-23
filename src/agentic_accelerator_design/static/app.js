@@ -12,6 +12,7 @@ const state = {
   sparseIterations: [],
   sparseResult: null,
   sparseVerdict: null,
+  retryHistory: [],
 };
 
 const STEPS = [
@@ -33,7 +34,7 @@ const STEP_TO_SECTION = {
 
 const SECTIONS = [
   'sec-prompt', 'sec-requirements', 'sec-lattice', 'sec-simulation',
-  'sec-preeval', 'sec-opt-budget', 'sec-optimization', 'sec-best-solution', 'sec-results',
+  'sec-preeval', 'sec-retries', 'sec-opt-budget', 'sec-optimization', 'sec-best-solution', 'sec-results',
 ];
 
 function showSection(id) {
@@ -104,6 +105,54 @@ function showError(msg) {
 
 function clearError() {
   document.getElementById('error-banner').classList.add('hidden');
+}
+
+function showRetryBanner(attempt, max, priorReason) {
+  document.getElementById('retry-banner-pill').textContent = `Attempt ${attempt} of ${max}`;
+  document.getElementById('retry-banner-text').textContent =
+    priorReason
+      ? `Re-planning the design — prior attempt was infeasible: ${priorReason}`
+      : 'Re-planning the design…';
+  document.getElementById('retry-banner').classList.remove('hidden');
+}
+
+function hideRetryBanner() {
+  document.getElementById('retry-banner').classList.add('hidden');
+}
+
+function renderRetryHistory() {
+  const body = document.getElementById('retries-body');
+  if (!body) return;
+  const items = state.retryHistory || [];
+  if (!items.length) {
+    body.innerHTML = '';
+    hideSection('sec-retries');
+    return;
+  }
+  const rows = items.map(a => {
+    const conf = a.verdict_confidence
+      ? `<span class="retry-confidence">confidence: ${esc(a.verdict_confidence)}</span>`
+      : '';
+    const simBadge = a.sim_status === 'ok'
+      ? '<span class="badge badge-success">Sim ok</span>'
+      : '<span class="badge badge-failure">Sim failed</span>';
+    const elementCount = a.lattice && a.lattice.elements ? a.lattice.elements.length : '?';
+    return `
+      <div class="retry-row">
+        <div class="retry-row-head">
+          <span class="retry-attempt-label">Attempt ${a.attempt_index}</span>
+          ${simBadge}
+          ${conf}
+          <span class="retry-elements">${elementCount} elements</span>
+        </div>
+        <p class="retry-reason">${esc(a.verdict_reason)}</p>
+      </div>
+    `;
+  }).join('');
+  body.innerHTML = `
+    <p class="retry-summary">${items.length} prior attempt${items.length === 1 ? '' : 's'} were rejected before this design.</p>
+    ${rows}
+  `;
 }
 
 function setRunning(running) {
@@ -312,6 +361,7 @@ function hydrateFromRun(data) {
   state.sparseIterations = [];
   state.sparseResult = null;
   state.sparseVerdict = null;
+  state.retryHistory = [];
   state.lastLattice = null;
   state.lastSimulation = null;
   state.lastBestSolution = null;
@@ -358,6 +408,12 @@ function hydrateFromRun(data) {
     } else {
       stepDone('step-preeval');
     }
+  }
+
+  if (Array.isArray(a.retries) && a.retries.length) {
+    state.retryHistory = a.retries;
+    renderRetryHistory();
+    showSection('sec-retries');
   }
 
   if (a.optimization) {
@@ -470,6 +526,7 @@ async function editParsed() {
   state.sparseIterations = [];
   state.sparseResult = null;
   state.sparseVerdict = null;
+  state.retryHistory = [];
   state.lastSimulation = null;
   state.lastBestSolution = null;
   state.mode = 'edit';
@@ -521,6 +578,7 @@ function resetUI() {
   setRunning(false);
   setPromptLocked(false);
   clearError();
+  hideRetryBanner();
   clearThinkingPlaceholders();
   state.mode = 'edit';
   state.optimizationProblem = null;
@@ -528,6 +586,7 @@ function resetUI() {
   state.sparseIterations = [];
   state.sparseResult = null;
   state.sparseVerdict = null;
+  state.retryHistory = [];
   state.lastSimulation = null;
   state.lastBestSolution = null;
   state.lastRequirements = null;
@@ -544,6 +603,7 @@ function onPipelineEnd({ unlockPrompt = true } = {}) {
   }
   state.runId = null;
   clearThinkingPlaceholders();
+  hideRetryBanner();
   if (unlockPrompt) {
     setRunning(false);
     setPromptLocked(false);
@@ -675,6 +735,17 @@ function connectSSE(runId) {
     const message = JSON.parse(e.data).message;
     document.getElementById('preeval-body').innerHTML =
       `<div class="sim-error">Pre-eval verdict failed: ${esc(message)}</div>`;
+  });
+
+  src.addEventListener('retry_attempting', e => {
+    const data = JSON.parse(e.data);
+    state.retryHistory.push(data.prior);
+    state.sparseIterations = [];
+    state.sparseResult = null;
+    state.sparseVerdict = null;
+    showRetryBanner(data.attempt, data.max_attempts, data.prior?.verdict_reason || '');
+    renderRetryHistory();
+    showSection('sec-retries');
   });
 
   src.addEventListener('restart', e => {
