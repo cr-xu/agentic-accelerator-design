@@ -492,8 +492,6 @@ def _design_step(run: Run) -> None:
             {"violations": remaining_violations},
         )
     run.push("step", {"step": "step-planner", "status": "done"})
-    run.push("section", {"id": "sec-lattice"})
-    run.push("lattice", design.model_dump(mode="json"))
 
 
 def _design_loop(run: Run) -> bool:
@@ -717,7 +715,8 @@ def _finalize_winner(run: Run) -> bool:
     if run.best_lattice is None:
         _mark_downstream_skipped(run)
         return False
-    if run.lattice_design is not run.best_lattice:
+    winner_changed = run.lattice_design is not run.best_lattice
+    if winner_changed:
         run.lattice_design = run.best_lattice
         run.simulation_result = run.best_simulation
         run.sparse_eval_result = run.best_sparse_result
@@ -741,24 +740,32 @@ def _finalize_winner(run: Run) -> bool:
                 "sparse_verdict.json",
                 run.best_sparse_verdict.model_dump(mode="json"),
             )
+    run.push(
+        "winner_selected",
+        {
+            "attempt_index": run.best_attempt_index,
+            "sparse_best_loss": run.best_sparse_loss,
+        },
+    )
+    # Reveal the Beamline Layout only now, with the winning lattice — the
+    # per-attempt designs aren't shown so the diagram represents "the chosen
+    # design" rather than "whatever just got tried".
+    run.push("section", {"id": "sec-lattice"})
+    run.push("lattice", run.best_lattice.model_dump(mode="json"))
+    if winner_changed and run.best_simulation is not None:
+        run.push("simulation", run.best_simulation.model_dump(mode="json"))
+    if (
+        winner_changed
+        and run.best_sparse_result is not None
+        and run.best_sparse_verdict is not None
+    ):
         run.push(
-            "winner_selected",
+            "preeval_done",
             {
-                "attempt_index": run.best_attempt_index,
-                "sparse_best_loss": run.best_sparse_loss,
+                "sparse_result": run.best_sparse_result.model_dump(mode="json"),
+                "verdict": run.best_sparse_verdict.model_dump(mode="json"),
             },
         )
-        run.push("lattice", run.best_lattice.model_dump(mode="json"))
-        if run.best_simulation is not None:
-            run.push("simulation", run.best_simulation.model_dump(mode="json"))
-        if run.best_sparse_result is not None and run.best_sparse_verdict is not None:
-            run.push(
-                "preeval_done",
-                {
-                    "sparse_result": run.best_sparse_result.model_dump(mode="json"),
-                    "verdict": run.best_sparse_verdict.model_dump(mode="json"),
-                },
-            )
     # Rebuild the optimization problem from the winning lattice so the budget
     # and optimizer steps tune the right variable names. Without this the
     # problem reflects the LAST-iterated lattice (which may be a non-winner),

@@ -18,14 +18,13 @@ const state = {
 
 const STEPS = [
   'step-prompt', 'step-parser',
-  'step-planner', 'step-sim', 'step-preeval', 'step-budget', 'step-optimizer', 'step-best', 'step-reporter',
+  'step-planner', 'step-preeval', 'step-budget', 'step-optimizer', 'step-best', 'step-reporter',
 ];
 
 const STEP_TO_SECTION = {
   'step-prompt':    'sec-prompt',
   'step-parser':    'sec-requirements',
   'step-planner':   'sec-lattice',
-  'step-sim':       'sec-simulation',
   'step-preeval':   'sec-preeval',
   'step-budget':    'sec-opt-budget',
   'step-optimizer': 'sec-optimization',
@@ -34,8 +33,8 @@ const STEP_TO_SECTION = {
 };
 
 const SECTIONS = [
-  'sec-prompt', 'sec-requirements', 'sec-lattice', 'sec-simulation',
-  'sec-preeval', 'sec-retries', 'sec-opt-budget', 'sec-optimization', 'sec-best-solution', 'sec-results',
+  'sec-prompt', 'sec-requirements',
+  'sec-preeval', 'sec-retries', 'sec-lattice', 'sec-opt-budget', 'sec-optimization', 'sec-best-solution', 'sec-results',
 ];
 
 function showSection(id) {
@@ -68,7 +67,6 @@ const THINKING_VERBS = [
 
 const STEP_TO_BODY = {
   'step-parser':   'requirements-body',
-  'step-planner':  'lattice-diagram',
   'step-preeval':  'preeval-body',
   'step-reporter': 'results-body',
 };
@@ -80,15 +78,33 @@ function showThinkingFor(step) {
   const bodyId = STEP_TO_BODY[step];
   if (!sectionId || !bodyId) return;
   showSection(sectionId);
-  document.getElementById(bodyId).innerHTML =
+  const body = document.getElementById(bodyId);
+  if (!body) return;
+  // If the body already has real content (e.g., the prior attempt's chart in
+  // preeval-body), don't overwrite it with a spinner — let the prior data stay
+  // visible until the next attempt's real data starts streaming in.
+  const first = body.firstElementChild;
+  const hasRealContent =
+    body.children.length > 0 && !(first && first.classList.contains('thinking-placeholder'));
+  if (hasRealContent) return;
+  body.innerHTML =
     `<div class="thinking-placeholder"><span class="spinner"></span> <span class="thinking-word">Thinking</span>…</div>`;
   _cycleThinkingWord();
   if (!_thinkingInterval) _thinkingInterval = setInterval(_cycleThinkingWord, 2500);
 }
 
-function clearThinkingPlaceholders() {
-  document.querySelectorAll('.thinking-placeholder').forEach(el => el.remove());
-  if (_thinkingInterval) {
+function clearThinkingPlaceholders(step) {
+  // Without `step`, clear all placeholders globally (used on reset paths).
+  // With `step`, only clear the placeholder inside that step's body — so a
+  // step-planner thinking-off event doesn't wipe the step-preeval placeholder.
+  if (step) {
+    const bodyId = STEP_TO_BODY[step];
+    const body = bodyId ? document.getElementById(bodyId) : null;
+    if (body) body.querySelectorAll('.thinking-placeholder').forEach(el => el.remove());
+  } else {
+    document.querySelectorAll('.thinking-placeholder').forEach(el => el.remove());
+  }
+  if (_thinkingInterval && !document.querySelector('.thinking-placeholder')) {
     clearInterval(_thinkingInterval);
     _thinkingInterval = null;
   }
@@ -476,9 +492,6 @@ function hydrateFromRun(data) {
 
   if (a.simulation) {
     state.lastSimulation = a.simulation;
-    renderSimulation(a.simulation);
-    showSection('sec-simulation');
-    stepDone('step-sim');
   }
 
   if (a.sparse_eval) {
@@ -526,7 +539,7 @@ function hydrateFromRun(data) {
   state.mode = 'done';
   applyMode();
 
-  const scrollTarget = ['sec-results', 'sec-best-solution', 'sec-optimization', 'sec-preeval', 'sec-simulation', 'sec-lattice', 'sec-requirements']
+  const scrollTarget = ['sec-results', 'sec-best-solution', 'sec-optimization', 'sec-lattice', 'sec-preeval', 'sec-requirements']
     .find(id => document.getElementById(id).classList.contains('visible'));
   if (scrollTarget) {
     document.getElementById(scrollTarget).scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -594,13 +607,11 @@ async function editParsed() {
   setRunning(false);
   clearThinkingPlaceholders();
   hideSection('sec-lattice');
-  hideSection('sec-simulation');
   hideSection('sec-opt-budget');
   hideSection('sec-optimization');
   hideSection('sec-best-solution');
   hideSection('sec-results');
   stepReset('step-planner');
-  stepReset('step-sim');
   stepReset('step-budget');
   stepReset('step-optimizer');
   stepReset('step-best');
@@ -624,6 +635,10 @@ async function confirmRun() {
   applyMode();
   setRunning(true);
   stepDone('step-parser');
+  // Pre-eval now stands in as the "the pipeline is working" indicator across
+  // the whole design loop — replaces the per-attempt thinking that used to
+  // appear on the Beamline Layout (which only reveals once the winner is in).
+  showThinkingFor('step-preeval');
 
   try {
     const res = await fetch('/api/start', {
@@ -723,7 +738,7 @@ function connectSSE(runId) {
   src.addEventListener('thinking', e => {
     const { active, step } = JSON.parse(e.data);
     if (active) showThinkingFor(step);
-    else clearThinkingPlaceholders();
+    else clearThinkingPlaceholders(step);
   });
 
   src.addEventListener('section', e => {
@@ -746,9 +761,7 @@ function connectSSE(runId) {
   });
 
   src.addEventListener('simulation', e => {
-    const sim = JSON.parse(e.data);
-    state.lastSimulation = sim;
-    renderSimulation(sim);
+    state.lastSimulation = JSON.parse(e.data);
   });
 
   src.addEventListener('best_solution', e => {
@@ -800,7 +813,14 @@ function connectSSE(runId) {
   });
 
   src.addEventListener('sparse_eval_iter', e => {
-    state.sparseIterations.push(JSON.parse(e.data));
+    const iter = JSON.parse(e.data);
+    if (state.sparseResetPending || iter.i === 0) {
+      state.sparseIterations = [];
+      state.sparseResult = null;
+      state.sparseVerdict = null;
+      state.sparseResetPending = false;
+    }
+    state.sparseIterations.push(iter);
     renderSparseEval({ status: 'running' });
   });
 
@@ -826,9 +846,10 @@ function connectSSE(runId) {
   src.addEventListener('retry_attempting', e => {
     const data = JSON.parse(e.data);
     state.retryHistory.push(data.prior);
-    state.sparseIterations = [];
-    state.sparseResult = null;
-    state.sparseVerdict = null;
+    // Keep the prior attempt's chart visible until the next attempt's first
+    // sparse iter actually arrives — the lazy reset happens in the
+    // sparse_eval_iter handler when it sees iter index 0.
+    state.sparseResetPending = true;
     showRetryBanner(data.attempt, data.max_attempts, data.prior);
     renderRetryHistory();
     showSection('sec-retries');
@@ -1187,33 +1208,6 @@ const TT = {
   sigX:  'Horizontal 1-sigma beam size (one standard deviation of the x distribution).',
   sigY:  'Vertical 1-sigma beam size (one standard deviation of the y distribution).',
 };
-
-function renderSimulation(result) {
-  const body = document.getElementById('simulation-body');
-  const ok = result.status === 'ok';
-  const statusBadge = ok
-    ? '<span class="badge badge-success">Tracked</span>'
-    : '<span class="badge badge-failure">Failed</span>';
-  const elements = (state.lastLattice && state.lastLattice.elements) || [];
-
-  const errorBlock = result.error
-    ? `<div class="sim-error">${esc(result.error)}</div>`
-    : '';
-
-  body.innerHTML = `
-    <div class="sim-status">
-      ${statusBadge}
-      <span>${result.per_element.length - 1} elements · ${fmtNum(result.total_length_m, 3)} m</span>
-    </div>
-    ${errorBlock}
-    ${renderBetaPlot(result.per_element, elements)}
-    ${renderComparison(result.incoming, result.outgoing)}
-    <details class="sim-details">
-      <summary>Element-by-element snapshots</summary>
-      ${renderPerElementTable(result.per_element, elements)}
-    </details>
-  `;
-}
 
 function renderBetaPlot(points, elements) {
   const samples = points
@@ -1664,12 +1658,20 @@ function renderBestSolution({ tuned_lattice, tuned_simulation, initial_loss, bes
     ? `<div class="sim-error">${esc(tuned_simulation.error)}</div>`
     : '';
 
+  const perElement = ok && Array.isArray(tuned_simulation.per_element)
+    ? `<details class="sim-details">
+         <summary>Element-by-element snapshots (tuned)</summary>
+         ${renderPerElementTable(tuned_simulation.per_element, elements)}
+       </details>`
+    : '';
+
   body.innerHTML = `
     <div class="sim-status">${statusBadge}<span>Loss ${fmtLoss(initial_loss)} → ${fmtLoss(best_loss)}${improvementText}</span></div>
     ${errorBlock}
     ${overlay}
     ${compare}
     ${renderBestParamsTable(best_params, state.optimizationProblem)}
+    ${perElement}
   `;
 }
 

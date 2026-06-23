@@ -56,17 +56,15 @@
     <div class="pipe-arrow">›</div>
     <div class="pipe-step" id="step-planner">3 · Design</div>
     <div class="pipe-arrow">›</div>
-    <div class="pipe-step" id="step-sim">4 · Simulation</div>
+    <div class="pipe-step" id="step-preeval">4 · Pre-eval</div>
     <div class="pipe-arrow">›</div>
-    <div class="pipe-step" id="step-preeval">5 · Pre-eval</div>
+    <div class="pipe-step" id="step-budget">5 · Budget</div>
     <div class="pipe-arrow">›</div>
-    <div class="pipe-step" id="step-budget">6 · Budget</div>
+    <div class="pipe-step" id="step-optimizer">6 · Optimize</div>
     <div class="pipe-arrow">›</div>
-    <div class="pipe-step" id="step-optimizer">7 · Optimize</div>
+    <div class="pipe-step" id="step-best">7 · Best</div>
     <div class="pipe-arrow">›</div>
-    <div class="pipe-step" id="step-best">8 · Best</div>
-    <div class="pipe-arrow">›</div>
-    <div class="pipe-step" id="step-reporter">9 · Report</div>
+    <div class="pipe-step" id="step-reporter">8 · Report</div>
   </div>
 </div>
 
@@ -97,20 +95,6 @@
     </div>
   </section>
 
-  <section id="sec-lattice" class="section hidden">
-    <div class="card">
-      <div class="card-title">Beamline Layout</div>
-      <div id="lattice-diagram"></div>
-    </div>
-  </section>
-
-  <section id="sec-simulation" class="section hidden">
-    <div class="card">
-      <div class="card-title">Simulation</div>
-      <div id="simulation-body"></div>
-    </div>
-  </section>
-
   <section id="sec-preeval" class="section hidden">
     <div class="card">
       <div class="card-title">Pre-eval</div>
@@ -122,6 +106,18 @@
     <div class="card">
       <div class="card-title">Candidate History</div>
       <div id="retries-body"></div>
+    </div>
+  </section>
+
+  <div id="retry-banner" class="retry-banner hidden">
+    <span class="retry-banner-pill" id="retry-banner-pill"></span>
+    <span id="retry-banner-text"></span>
+  </div>
+
+  <section id="sec-lattice" class="section hidden">
+    <div class="card">
+      <div class="card-title">Beamline Layout</div>
+      <div id="lattice-diagram"></div>
     </div>
   </section>
 
@@ -152,11 +148,6 @@
       <div id="results-body"></div>
     </div>
   </section>
-
-  <div id="retry-banner" class="retry-banner hidden">
-    <span class="retry-banner-pill" id="retry-banner-pill"></span>
-    <span id="retry-banner-text"></span>
-  </div>
 
   <div id="error-banner" class="error-banner hidden">
     <strong>Error:</strong> <span id="error-msg"></span>
