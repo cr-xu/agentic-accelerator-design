@@ -30,6 +30,7 @@ from .models import (
     OptimizationResult,
     ParsedRequirements,
     SimulationResult,
+    SparseVerdict,
 )
 from .optimization import (
     apply_parameters,
@@ -40,7 +41,7 @@ from .optimization import (
 )
 from .parser import parse_requirements
 from .planner import design_lattice
-from .reporter import generate_report
+from .reporter import generate_report, judge_sparse_eval
 from .simulation import augment_lattice_units, simulate_design
 
 _FRIENDLY_LABELS = {
@@ -114,6 +115,8 @@ class Run:
         self.simulation_result: SimulationResult | None = None
         self.optimization_problem: OptimizationProblem | None = None
         self.optimization_result: OptimizationResult | None = None
+        self.sparse_eval_result: OptimizationResult | None = None
+        self.sparse_verdict: SparseVerdict | None = None
         self.budget_event = threading.Event()
         self.budget_value: int | None = None
         self.tuned_lattice: LatticeDesign | None = None
@@ -348,8 +351,9 @@ def _run_pipeline(run: Run, prefilled: ParsedRequirements | None) -> None:
             run.push("requirements", prefilled.model_dump(mode="json"))
             _design_step(run)
             _simulation_step(run)
-            if _budget_step(run):
-                _optimization_step(run)
+            if _sparse_eval_step(run):
+                if _budget_step(run):
+                    _optimization_step(run)
             _report_step(run)
         run.push("done", {"run_id": run.run_id})
     except Exception as exc:
@@ -384,6 +388,10 @@ def _finalize_run(run: Run, error: str | None) -> None:
         artifacts["simulation"] = "simulation.json"
     if run.optimization_problem is not None:
         artifacts["optimization_problem"] = "optimization_problem.json"
+    if run.sparse_eval_result is not None:
+        artifacts["sparse_eval"] = "sparse_eval.json"
+    if run.sparse_verdict is not None:
+        artifacts["sparse_verdict"] = "sparse_verdict.json"
     if run.optimization_result is not None:
         artifacts["optimization"] = "optimization.json"
     if run.tuned_lattice is not None:
@@ -394,6 +402,8 @@ def _finalize_run(run: Run, error: str | None) -> None:
 
     if error is not None:
         status = "failed"
+    elif run.sparse_verdict is not None and not run.sparse_verdict.feasible:
+        status = "infeasible"
     elif run.optimization_result is not None:
         status = run.optimization_result.status
     elif run.simulation_result is not None:
@@ -462,6 +472,96 @@ def _simulation_step(run: Run) -> None:
     run.push("simulation", result.model_dump(mode="json"))
 
 
+def _sparse_eval_step(run: Run) -> bool:
+    """Run 5 quick evaluations and ask the LLM whether the design is feasible.
+
+    Returns True iff the pipeline should continue to budget+optimization.
+    On infeasible verdict, marks downstream steps skipped and lets the report
+    step still run so the user sees the verdict in the Results card.
+    """
+    assert run.confirmed_requirements is not None
+    assert run.lattice_design is not None
+    if run.simulation_result is None or run.simulation_result.status != "ok":
+        run.push("step", {"step": "step-preeval", "status": "skipped"})
+        _mark_downstream_skipped(run)
+        return False
+    try:
+        problem = build_optimization_problem(
+            run.lattice_design, run.confirmed_requirements
+        )
+    except ValueError as exc:
+        run.push("step", {"step": "step-preeval", "status": "skipped"})
+        run.push("preeval_skipped", {"reason": str(exc)})
+        _mark_downstream_skipped(run)
+        return False
+    run.optimization_problem = problem
+    _save_artifact(run, "optimization_problem.json", problem.model_dump(mode="json"))
+
+    run.push("step", {"step": "step-preeval", "status": "running"})
+    run.push("section", {"id": "sec-preeval"})
+    run.push("optimization_problem", problem.model_dump(mode="json"))
+
+    def on_iter(event: dict) -> None:
+        run.push("sparse_eval_iter", event)
+
+    sparse = run_optimization(
+        problem=problem,
+        beam=run.confirmed_requirements.beam,
+        lattice=run.lattice_design,
+        requirements=run.confirmed_requirements,
+        on_iteration=on_iter,
+        random_evaluations=5,
+        bayes_evaluations=0,
+        stop_event=run.stop_event,
+    )
+    run.sparse_eval_result = sparse
+    _save_artifact(run, "sparse_eval.json", sparse.model_dump(mode="json"))
+
+    if run.stop_event.is_set():
+        run.push("step", {"step": "step-preeval", "status": "error"})
+        _mark_downstream_skipped(run)
+        return False
+
+    run.push("thinking", {"active": True, "step": "step-preeval"})
+    try:
+        config = resolve_report_llm_config()
+        verdict = judge_sparse_eval(
+            requirements=run.confirmed_requirements,
+            lattice=run.lattice_design,
+            sparse_result=sparse,
+            config=config,
+        )
+    except Exception as exc:
+        run.push("step", {"step": "step-preeval", "status": "error"})
+        run.push("preeval_error", {"message": str(exc)})
+        _mark_downstream_skipped(run)
+        return False
+    finally:
+        run.push("thinking", {"active": False, "step": "step-preeval"})
+
+    run.sparse_verdict = verdict
+    _save_artifact(run, "sparse_verdict.json", verdict.model_dump(mode="json"))
+    run.push(
+        "preeval_done",
+        {
+            "sparse_result": sparse.model_dump(mode="json"),
+            "verdict": verdict.model_dump(mode="json"),
+        },
+    )
+
+    if verdict.feasible:
+        run.push("step", {"step": "step-preeval", "status": "done"})
+        return True
+    run.push("step", {"step": "step-preeval", "status": "warning"})
+    _mark_downstream_skipped(run)
+    return False
+
+
+def _mark_downstream_skipped(run: Run) -> None:
+    for step in ("step-budget", "step-optimizer", "step-best"):
+        run.push("step", {"step": step, "status": "skipped"})
+
+
 def _budget_step(run: Run) -> bool:
     """Pause for the user to set an optimization budget. Returns True if the worker should continue to _optimization_step."""
     assert run.confirmed_requirements is not None
@@ -470,17 +570,21 @@ def _budget_step(run: Run) -> bool:
         run.push("step", {"step": "step-budget", "status": "skipped"})
         run.push("step", {"step": "step-optimizer", "status": "skipped"})
         return False
-    try:
-        problem = build_optimization_problem(
-            run.lattice_design, run.confirmed_requirements
+    problem = run.optimization_problem
+    if problem is None:
+        try:
+            problem = build_optimization_problem(
+                run.lattice_design, run.confirmed_requirements
+            )
+        except ValueError as exc:
+            run.push("step", {"step": "step-budget", "status": "skipped"})
+            run.push("step", {"step": "step-optimizer", "status": "skipped"})
+            run.push("optimization_skipped", {"reason": str(exc)})
+            return False
+        run.optimization_problem = problem
+        _save_artifact(
+            run, "optimization_problem.json", problem.model_dump(mode="json")
         )
-    except ValueError as exc:
-        run.push("step", {"step": "step-budget", "status": "skipped"})
-        run.push("step", {"step": "step-optimizer", "status": "skipped"})
-        run.push("optimization_skipped", {"reason": str(exc)})
-        return False
-    run.optimization_problem = problem
-    _save_artifact(run, "optimization_problem.json", problem.model_dump(mode="json"))
     parsed = run.confirmed_requirements.optimization_budget
     suggested = parsed if parsed is not None else suggest_budget(problem)
     run.push("step", {"step": "step-budget", "status": "running"})
@@ -584,6 +688,7 @@ def _report_step(run: Run) -> None:
             optimization=run.optimization_result,
             tuned_simulation=run.tuned_simulation,
             config=config,
+            sparse_verdict=run.sparse_verdict,
         )
     except Exception as exc:
         run.push("step", {"step": "step-reporter", "status": "error"})

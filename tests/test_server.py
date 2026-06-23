@@ -10,10 +10,12 @@ from agentic_accelerator_design.models import (
     Drift,
     LatticeDesign,
     NotesBundle,
+    OptimizationIteration,
     OptimizationResult,
     ParsedRequirements,
     Quadrupole,
     SimulationResult,
+    SparseVerdict,
     TargetTwiss,
     TwissPlane,
     TwissPoint,
@@ -24,6 +26,7 @@ from agentic_accelerator_design.server import (
     _emit_best_solution,
     _finalize_run,
     _save_artifact,
+    _sparse_eval_step,
 )
 
 
@@ -196,6 +199,114 @@ def test_finalize_run_marks_status_failed_when_error_given(tmp_path, monkeypatch
     )
     assert result["status"] == "failed"
     assert result["error"] == "planner crashed"
+
+
+def _stub_sparse_result(losses: list[float]) -> OptimizationResult:
+    return OptimizationResult(
+        status="ok",
+        initial_loss=losses[0] if losses else None,
+        best_loss=min(losses) if losses else None,
+        best_params={"QF.k1_1_per_m2": 1.0, "QD.k1_1_per_m2": -1.0},
+        iterations=[
+            OptimizationIteration(
+                i=i,
+                params={"QF.k1_1_per_m2": 1.0, "QD.k1_1_per_m2": -1.0},
+                loss=loss,
+                is_best_so_far=(loss == min(losses)),
+            )
+            for i, loss in enumerate(losses)
+        ],
+        total_iterations=len(losses),
+    )
+
+
+def _install_sparse_stubs(
+    monkeypatch, *, losses: list[float], feasible: bool, reason: str
+):
+    monkeypatch.setattr(
+        server_module,
+        "run_optimization",
+        lambda **kwargs: _stub_sparse_result(losses),
+    )
+    monkeypatch.setattr(
+        server_module,
+        "judge_sparse_eval",
+        lambda **kwargs: SparseVerdict(
+            feasible=feasible, reason=reason, confidence="medium"
+        ),
+    )
+    monkeypatch.setattr(
+        server_module,
+        "resolve_report_llm_config",
+        lambda: object(),
+    )
+
+
+def test_sparse_eval_step_continues_when_verdict_is_feasible(tmp_path, monkeypatch):
+    monkeypatch.setattr(server_module, "_runs_dir", tmp_path)
+    _install_sparse_stubs(
+        monkeypatch,
+        losses=[12.0, 8.0, 4.0, 2.0, 1.0, 0.5],
+        feasible=True,
+        reason="Loss converged from 12 to 0.5 — design responds to tuning.",
+    )
+    run = _make_run()
+
+    proceed = _sparse_eval_step(run)
+
+    assert proceed is True
+    assert run.sparse_verdict is not None and run.sparse_verdict.feasible
+    assert run.sparse_eval_result is not None
+    assert run.optimization_problem is not None
+    assert (tmp_path / run.run_id / "sparse_eval.json").exists()
+    assert (tmp_path / run.run_id / "sparse_verdict.json").exists()
+
+
+def test_sparse_eval_step_short_circuits_when_verdict_is_infeasible(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(server_module, "_runs_dir", tmp_path)
+    _install_sparse_stubs(
+        monkeypatch,
+        losses=[12.0] * 6,
+        feasible=False,
+        reason="Loss stuck at 12 across all 5 evals — quads alone cannot reach the target.",
+    )
+    run = _make_run()
+
+    proceed = _sparse_eval_step(run)
+
+    assert proceed is False
+    assert run.sparse_verdict is not None and not run.sparse_verdict.feasible
+    assert run.sparse_eval_result is not None
+
+
+def test_sparse_eval_step_skips_when_simulation_failed():
+    run = _make_run(sim_status="failed")
+
+    assert _sparse_eval_step(run) is False
+    assert run.sparse_eval_result is None
+    assert run.sparse_verdict is None
+
+
+def test_finalize_run_marks_status_infeasible_when_verdict_says_so(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(server_module, "_runs_dir", tmp_path)
+    run = _make_run()
+    _save_artifact(run, "prompt.txt", "x")
+    run.sparse_verdict = SparseVerdict(
+        feasible=False, reason="Topology can't reach goal.", confidence="high"
+    )
+    run.sparse_eval_result = _stub_sparse_result([12.0, 12.0])
+
+    _finalize_run(run, error=None)
+
+    result = __import__("json").loads(
+        (tmp_path / run.run_id / "result.json").read_text()
+    )
+    assert result["status"] == "infeasible"
+    assert "sparse_verdict" in result["artifacts"]
 
 
 def test_delete_runs_removes_existing_dirs_and_reports_failures(tmp_path, monkeypatch):

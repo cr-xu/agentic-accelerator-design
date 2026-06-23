@@ -16,7 +16,11 @@ from agentic_accelerator_design.models import (
     TwissPlane,
     TwissPoint,
 )
-from agentic_accelerator_design.reporter import LiteLLMReporter, generate_report
+from agentic_accelerator_design.reporter import (
+    LiteLLMReporter,
+    generate_report,
+    judge_sparse_eval,
+)
 
 
 def test_litellm_reporter_uses_injected_client():
@@ -49,8 +53,10 @@ def _v2_inputs():
     requirements = ParsedRequirements(
         summary="match β=3m",
         beam=BeamInput(
-            particle="electron", energy_eV=1.0e9,
-            twiss_x=TwissPlane(beta_m=10.0), twiss_y=TwissPlane(beta_m=10.0),
+            particle="electron",
+            energy_eV=1.0e9,
+            twiss_x=TwissPlane(beta_m=10.0),
+            twiss_y=TwissPlane(beta_m=10.0),
             emittance_x_normalized_m_rad=1.0e-6,
             emittance_y_normalized_m_rad=1.0e-6,
         ),
@@ -62,16 +68,29 @@ def _v2_inputs():
         elements=[Quadrupole(name="QF", length_m=0.2, k1_1_per_m2=1.0)],
     )
     twiss = TwissPoint(
-        s_m=0.0, beta_x_m=10.0, alpha_x=0.0, beta_y_m=10.0, alpha_y=0.0,
-        sigma_x_m=0.0, sigma_y_m=0.0, energy_eV=1.0e9,
+        s_m=0.0,
+        beta_x_m=10.0,
+        alpha_x=0.0,
+        beta_y_m=10.0,
+        alpha_y=0.0,
+        sigma_x_m=0.0,
+        sigma_y_m=0.0,
+        energy_eV=1.0e9,
     )
     sim = SimulationResult(
-        status="ok", incoming=twiss, outgoing=twiss, per_element=[twiss],
+        status="ok",
+        incoming=twiss,
+        outgoing=twiss,
+        per_element=[twiss],
         total_length_m=0.2,
     )
     opt = OptimizationResult(
-        status="ok", initial_loss=10.0, best_loss=0.5,
-        best_params={"QF.k1_1_per_m2": 1.5}, iterations=[], total_iterations=10,
+        status="ok",
+        initial_loss=10.0,
+        best_loss=0.5,
+        best_params={"QF.k1_1_per_m2": 1.5},
+        iterations=[],
+        total_iterations=10,
     )
     return requirements, lattice, sim, opt
 
@@ -79,14 +98,27 @@ def _v2_inputs():
 def test_generate_report_parses_structured_json_output():
     requirements, lattice, sim, opt = _v2_inputs()
     config = LLMRuntimeConfig(
-        model="p/m", provider=None, api_key="k", api_base="https://x/v1",
+        model="p/m",
+        provider=None,
+        api_key="k",
+        api_base="https://x/v1",
     )
 
     def fake(**kwargs):
-        return {"choices": [{"message": {"content": json.dumps({
-            "name": "FODO β=3m, 1 GeV e⁻",
-            "report": "## Summary\n\nLoss dropped 10 → 0.5.",
-        })}}]}
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "name": "FODO β=3m, 1 GeV e⁻",
+                                "report": "## Summary\n\nLoss dropped 10 → 0.5.",
+                            }
+                        )
+                    }
+                }
+            ]
+        }
 
     out = generate_report(requirements, lattice, sim, opt, sim, config, fake)
 
@@ -97,7 +129,10 @@ def test_generate_report_parses_structured_json_output():
 def test_generate_report_strips_markdown_fences():
     requirements, lattice, sim, opt = _v2_inputs()
     config = LLMRuntimeConfig(
-        model="p/m", provider=None, api_key="k", api_base="https://x/v1",
+        model="p/m",
+        provider=None,
+        api_key="k",
+        api_base="https://x/v1",
     )
     payload = json.dumps({"name": "X", "report": "Y"})
 
@@ -112,14 +147,79 @@ def test_generate_report_strips_markdown_fences():
 def test_generate_report_rejects_oversized_name():
     requirements, lattice, sim, opt = _v2_inputs()
     config = LLMRuntimeConfig(
-        model="p/m", provider=None, api_key="k", api_base="https://x/v1",
+        model="p/m",
+        provider=None,
+        api_key="k",
+        api_base="https://x/v1",
     )
 
     def fake(**kwargs):
-        return {"choices": [{"message": {"content": json.dumps({
-            "name": "x" * 200,
-            "report": "y",
-        })}}]}
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "name": "x" * 200,
+                                "report": "y",
+                            }
+                        )
+                    }
+                }
+            ]
+        }
 
     with pytest.raises(Exception):
         generate_report(requirements, lattice, sim, opt, None, config, fake)
+
+
+def test_judge_sparse_eval_parses_feasible_verdict():
+    requirements, lattice, sim, opt = _v2_inputs()
+    config = LLMRuntimeConfig(
+        model="p/m", provider=None, api_key="k", api_base="https://x/v1"
+    )
+
+    def fake(**kwargs):
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "feasible": True,
+                                "reason": "Loss dropped from 10 to 0.5 across 5 evals.",
+                                "confidence": "high",
+                            }
+                        )
+                    }
+                }
+            ]
+        }
+
+    verdict = judge_sparse_eval(requirements, lattice, opt, config, fake)
+
+    assert verdict.feasible is True
+    assert verdict.confidence == "high"
+    assert "0.5" in verdict.reason
+
+
+def test_judge_sparse_eval_strips_json_fences_and_marks_infeasible():
+    requirements, lattice, sim, opt = _v2_inputs()
+    config = LLMRuntimeConfig(
+        model="p/m", provider=None, api_key="k", api_base="https://x/v1"
+    )
+    payload = json.dumps(
+        {
+            "feasible": False,
+            "reason": "Loss stuck at 10 — topology cannot reach beta=3 with two quads.",
+            "confidence": "medium",
+        }
+    )
+
+    def fake(**kwargs):
+        return {"choices": [{"message": {"content": "```json\n" + payload + "\n```"}}]}
+
+    verdict = judge_sparse_eval(requirements, lattice, opt, config, fake)
+
+    assert verdict.feasible is False
+    assert "topology" in verdict.reason

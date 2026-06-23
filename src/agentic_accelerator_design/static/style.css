@@ -11,6 +11,7 @@
   --red-lt:     #ffdce0;
   --green:      #1a7f37;
   --green-lt:   #d1f0d9;
+  --yellow:     #9a6700;
   --yellow-lt:  #fff8c5;
   --radius:     6px;
   --shadow:     0 1px 3px rgba(0,0,0,.12);
@@ -79,6 +80,7 @@ header {
 .pipe-step.running { color: var(--blue); border-color: var(--blue); }
 .pipe-step.done    { color: var(--green); border-color: var(--green); }
 .pipe-step.error   { color: var(--red); border-color: var(--red); }
+.pipe-step.warning { color: var(--yellow); border-color: var(--yellow); }
 .pipe-arrow { color: var(--border); font-size: 12px; }
 
 /* ── Cards ──────────────────────────────────────────────────────────────── */
@@ -763,6 +765,38 @@ circle.opt-plot-dot    { fill: var(--text-muted); opacity: .55; }
 .badge-success { background: var(--green-lt); color: var(--green); }
 .badge-failure { background: var(--red-lt);   color: var(--red); }
 .badge-running { background: var(--blue-lt);  color: var(--blue); }
+.badge-warning { background: var(--yellow-lt); color: var(--yellow); }
+
+/* ── Pre-eval verdict card ──────────────────────────────────────────────── */
+.preeval-verdict {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+  margin-bottom: 14px;
+  background: var(--surface);
+}
+.preeval-verdict-head {
+  display: flex; align-items: center; gap: 10px;
+  margin-bottom: 8px;
+}
+.preeval-pill {
+  font-size: 12px; font-weight: 600;
+  padding: 3px 10px; border-radius: 999px;
+}
+.preeval-pill-ok   { background: var(--green-lt); color: var(--green); }
+.preeval-pill-stop { background: var(--yellow-lt); color: var(--yellow); }
+.preeval-confidence {
+  font-size: 11px; color: var(--text-muted);
+  text-transform: uppercase; letter-spacing: .04em;
+}
+.preeval-reason { font-size: 14px; line-height: 1.55; color: var(--text); }
+.sim-warn {
+  background: var(--yellow-lt);
+  color: var(--yellow);
+  padding: 10px 14px;
+  border-radius: var(--radius);
+  font-size: 13px;
+}
 
 /* ── Utilities ──────────────────────────────────────────────────────────── */
 .hidden { display: none !important; }

@@ -9,11 +9,14 @@ const state = {
   mode: 'edit',
   optimizationProblem: null,
   optimizationIterations: [],
+  sparseIterations: [],
+  sparseResult: null,
+  sparseVerdict: null,
 };
 
 const STEPS = [
   'step-prompt', 'step-parser',
-  'step-planner', 'step-sim', 'step-budget', 'step-optimizer', 'step-best', 'step-reporter',
+  'step-planner', 'step-sim', 'step-preeval', 'step-budget', 'step-optimizer', 'step-best', 'step-reporter',
 ];
 
 const STEP_TO_SECTION = {
@@ -21,6 +24,7 @@ const STEP_TO_SECTION = {
   'step-parser':    'sec-requirements',
   'step-planner':   'sec-lattice',
   'step-sim':       'sec-simulation',
+  'step-preeval':   'sec-preeval',
   'step-budget':    'sec-opt-budget',
   'step-optimizer': 'sec-optimization',
   'step-best':      'sec-best-solution',
@@ -29,7 +33,7 @@ const STEP_TO_SECTION = {
 
 const SECTIONS = [
   'sec-prompt', 'sec-requirements', 'sec-lattice', 'sec-simulation',
-  'sec-opt-budget', 'sec-optimization', 'sec-best-solution', 'sec-results',
+  'sec-preeval', 'sec-opt-budget', 'sec-optimization', 'sec-best-solution', 'sec-results',
 ];
 
 function showSection(id) {
@@ -63,6 +67,7 @@ const THINKING_VERBS = [
 const STEP_TO_BODY = {
   'step-parser':   'requirements-body',
   'step-planner':  'lattice-diagram',
+  'step-preeval':  'preeval-body',
   'step-reporter': 'results-body',
 };
 
@@ -158,6 +163,7 @@ async function fetchRuns() {
 function statusBadge(status) {
   if (status === 'ok' || status === 'success') return '<span class="badge badge-success">Success</span>';
   if (status === 'incomplete')                 return '<span class="badge badge-running">Incomplete</span>';
+  if (status === 'infeasible')                 return '<span class="badge badge-warning">Infeasible</span>';
   return '<span class="badge badge-failure">Failure</span>';
 }
 
@@ -303,6 +309,9 @@ function hydrateFromRun(data) {
   SECTIONS.forEach(s => hideSection(s));
   state.optimizationProblem = null;
   state.optimizationIterations = [];
+  state.sparseIterations = [];
+  state.sparseResult = null;
+  state.sparseVerdict = null;
   state.lastLattice = null;
   state.lastSimulation = null;
   state.lastBestSolution = null;
@@ -338,6 +347,19 @@ function hydrateFromRun(data) {
     stepDone('step-sim');
   }
 
+  if (a.sparse_eval) {
+    state.sparseResult = a.sparse_eval;
+    state.sparseIterations = a.sparse_eval.iterations || [];
+    state.sparseVerdict = a.sparse_verdict || null;
+    renderSparseEval({ status: 'final' });
+    showSection('sec-preeval');
+    if (a.sparse_verdict && !a.sparse_verdict.feasible) {
+      _stepClass('step-preeval', 'warning');
+    } else {
+      stepDone('step-preeval');
+    }
+  }
+
   if (a.optimization) {
     if (a.optimization_problem) state.optimizationProblem = a.optimization_problem;
     state.optimizationIterations = a.optimization.iterations || [];
@@ -364,7 +386,7 @@ function hydrateFromRun(data) {
   state.mode = 'done';
   applyMode();
 
-  const scrollTarget = ['sec-results', 'sec-best-solution', 'sec-optimization', 'sec-simulation', 'sec-lattice', 'sec-requirements']
+  const scrollTarget = ['sec-results', 'sec-best-solution', 'sec-optimization', 'sec-preeval', 'sec-simulation', 'sec-lattice', 'sec-requirements']
     .find(id => document.getElementById(id).classList.contains('visible'));
   if (scrollTarget) {
     document.getElementById(scrollTarget).scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -445,6 +467,9 @@ async function editParsed() {
   stepReset('step-reporter');
   state.optimizationProblem = null;
   state.optimizationIterations = [];
+  state.sparseIterations = [];
+  state.sparseResult = null;
+  state.sparseVerdict = null;
   state.lastSimulation = null;
   state.lastBestSolution = null;
   state.mode = 'edit';
@@ -500,6 +525,9 @@ function resetUI() {
   state.mode = 'edit';
   state.optimizationProblem = null;
   state.optimizationIterations = [];
+  state.sparseIterations = [];
+  state.sparseResult = null;
+  state.sparseVerdict = null;
   state.lastSimulation = null;
   state.lastBestSolution = null;
   state.lastRequirements = null;
@@ -543,6 +571,7 @@ function connectSSE(runId) {
     if (status === 'running') stepRunning(step);
     else if (status === 'done') stepDone(step);
     else if (status === 'error') stepError(step);
+    else if (status === 'warning') _stepClass(step, 'warning');
   });
 
   src.addEventListener('thinking', e => {
@@ -622,6 +651,30 @@ function connectSSE(runId) {
 
   src.addEventListener('optimization_skipped', e => {
     renderOptimizationSkipped(JSON.parse(e.data).reason);
+  });
+
+  src.addEventListener('sparse_eval_iter', e => {
+    state.sparseIterations.push(JSON.parse(e.data));
+    renderSparseEval({ status: 'running' });
+  });
+
+  src.addEventListener('preeval_done', e => {
+    const data = JSON.parse(e.data);
+    state.sparseResult = data.sparse_result;
+    state.sparseVerdict = data.verdict;
+    renderSparseEval({ status: 'final' });
+  });
+
+  src.addEventListener('preeval_skipped', e => {
+    const reason = JSON.parse(e.data).reason;
+    document.getElementById('preeval-body').innerHTML =
+      `<div class="sim-warn">Pre-eval skipped: ${esc(reason)}</div>`;
+  });
+
+  src.addEventListener('preeval_error', e => {
+    const message = JSON.parse(e.data).message;
+    document.getElementById('preeval-body').innerHTML =
+      `<div class="sim-error">Pre-eval verdict failed: ${esc(message)}</div>`;
   });
 
   src.addEventListener('restart', e => {
@@ -1231,6 +1284,47 @@ function renderOptimization({ status, result }) {
     ${renderLossChart(iterations, initialLoss, bestLoss)}
     ${renderOptimizationSummary(initialLoss, bestLoss, iterations.length)}
     ${renderVariableTable(problem, bestParams)}
+  `;
+}
+
+function renderSparseEval({ status }) {
+  const body = document.getElementById('preeval-body');
+  if (!body) return;
+  const iterations = state.sparseIterations;
+  const verdict = state.sparseVerdict;
+  const result = state.sparseResult;
+  const final = status === 'final';
+
+  const initialLoss = iterations[0]?.loss ?? result?.initial_loss ?? null;
+  const bestLoss = result?.best_loss ?? iterations[iterations.length - 1]?.best_loss ?? null;
+  const total = iterations[iterations.length - 1]?.total
+    ?? result?.total_iterations
+    ?? null;
+
+  let verdictBlock = '';
+  if (final && verdict) {
+    const pillClass = verdict.feasible ? 'preeval-pill preeval-pill-ok' : 'preeval-pill preeval-pill-stop';
+    const pillLabel = verdict.feasible ? '✓ Feasible' : '✗ Infeasible';
+    verdictBlock = `
+      <div class="preeval-verdict">
+        <div class="preeval-verdict-head">
+          <span class="${pillClass}">${pillLabel}</span>
+          <span class="preeval-confidence">confidence: ${esc(verdict.confidence)}</span>
+        </div>
+        <p class="preeval-reason">${esc(verdict.reason)}</p>
+      </div>
+    `;
+  } else {
+    const judging = iterations.length >= 5 && !final
+      ? '<span class="badge badge-running">Judging…</span>'
+      : '<span class="badge badge-running">Sampling</span>';
+    verdictBlock = `<div class="sim-status">${judging}<span>${iterations.length}${total ? ' / ' + total : ''} evaluations</span></div>`;
+  }
+
+  body.innerHTML = `
+    ${verdictBlock}
+    ${renderLossChart(iterations, initialLoss, bestLoss)}
+    ${renderOptimizationSummary(initialLoss, bestLoss, iterations.length)}
   `;
 }
 

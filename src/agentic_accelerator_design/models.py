@@ -371,6 +371,15 @@ class ReportOutput(BaseModel):
     report: str
 
 
+class SparseVerdict(BaseModel):
+    """LLM judgement of whether a lattice can be optimized to the user's goal,
+    based on a sparse pre-evaluation pass."""
+
+    feasible: bool
+    reason: str = Field(min_length=1, max_length=600)
+    confidence: Literal["low", "medium", "high"] = "medium"
+
+
 class FodoTemplate(BaseModel):
     """Fixed FODO lattice geometry for the first demo."""
 
