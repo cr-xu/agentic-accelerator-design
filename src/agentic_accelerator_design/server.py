@@ -681,6 +681,27 @@ def _finalize_winner(run: Run) -> bool:
                     "verdict": run.best_sparse_verdict.model_dump(mode="json"),
                 },
             )
+    # Rebuild the optimization problem from the winning lattice so the budget
+    # and optimizer steps tune the right variable names. Without this the
+    # problem reflects the LAST-iterated lattice (which may be a non-winner),
+    # and apply_parameters writes to magnets that don't exist on the displayed
+    # lattice — Xopt then runs for N evals making zero progress.
+    if run.lattice_design is not None and run.confirmed_requirements is not None:
+        try:
+            run.optimization_problem = build_optimization_problem(
+                run.lattice_design, run.confirmed_requirements
+            )
+            _save_artifact(
+                run,
+                "optimization_problem.json",
+                run.optimization_problem.model_dump(mode="json"),
+            )
+            run.push(
+                "optimization_problem",
+                run.optimization_problem.model_dump(mode="json"),
+            )
+        except ValueError:
+            run.optimization_problem = None
     is_feasible_winner = (
         run.best_sparse_verdict is not None and run.best_sparse_verdict.feasible
     )

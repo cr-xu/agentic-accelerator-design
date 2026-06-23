@@ -618,6 +618,17 @@ def test_design_loop_winner_is_lowest_sparse_loss_not_latest_attempt(
     assert run.best_attempt_index == 2
     assert run.lattice_design.name == "B"
     assert run.best_sparse_loss == pytest.approx(0.1)
+    # The optimization problem must reflect the WINNING lattice's variables,
+    # not the last-iterated lattice's — otherwise the full optimizer would
+    # tune knobs that don't exist on the displayed lattice and make zero
+    # progress. With Quadrupole-only lattices the keys are derived from
+    # element name, so winner B's variables exist.
+    assert run.optimization_problem is not None
+    winner_element_names = {el.name for el in run.lattice_design.elements}
+    variable_element_names = {
+        key.split(".", 1)[0] for key in run.optimization_problem.variables
+    }
+    assert variable_element_names.issubset(winner_element_names)
 
 
 def test_delete_runs_removes_existing_dirs_and_reports_failures(tmp_path, monkeypatch):
