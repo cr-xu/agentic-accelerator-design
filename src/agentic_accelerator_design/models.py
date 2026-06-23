@@ -378,6 +378,7 @@ class SparseVerdict(BaseModel):
     feasible: bool
     reason: str = Field(min_length=1, max_length=600)
     confidence: Literal["low", "medium", "high"] = "medium"
+    should_retry: bool = True
 
 
 class RetryAttempt(BaseModel):

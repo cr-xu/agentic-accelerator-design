@@ -121,14 +121,21 @@ _SPARSE_VERDICT_SYSTEM_PROMPT = (
     "the user's target/objective, based on a sparse pre-evaluation pass of a few "
     "quick Xopt evaluations. Return ONLY a JSON object with: "
     "'feasible' (bool), 'reason' (≤600 chars, 1-3 short sentences, physics-informed), "
-    "and 'confidence' ('low' / 'medium' / 'high'). "
+    "'confidence' ('low' / 'medium' / 'high'), and 'should_retry' (bool, default true). "
     "Mark feasible=true when EITHER the loss dropped meaningfully during the sparse "
     "pass (the design responds to tuning) OR the loss is already near zero (the "
     "design is already at target). Mark feasible=false when the loss stayed flat AND "
     "is far from the target — the topology cannot reach the goal with the available "
     "knobs no matter how the optimizer searches. If infeasible, suggest a specific "
     "topology change the planner could try (add a Q triplet, swap focusing polarity, "
-    "add sextupoles for chromaticity, lengthen drifts, etc.). No markdown fences."
+    "add sextupoles for chromaticity, lengthen drifts, etc.). "
+    "should_retry: set to true (the default) whenever a meaningfully different "
+    "topology could plausibly satisfy the requirements — the planner will iterate "
+    "on the design. Set to false ONLY when the user's requirements are "
+    "fundamentally unsatisfiable with the available physics: e.g. asking for "
+    "β=0.01 m with only a corrector, asking to bend a beam without dipoles, "
+    "mutually-incompatible Twiss + length constraints. Be honest — declaring "
+    "should_retry=false ends the run, so use it sparingly. No markdown fences."
 )
 
 

@@ -428,6 +428,35 @@ def test_design_loop_retries_after_infeasible_verdict_and_keeps_history(
     assert (tmp_path / run.run_id / "retries.json").exists()
 
 
+def test_design_loop_ends_early_when_verdict_says_should_retry_is_false(
+    tmp_path, monkeypatch
+):
+    _install_design_loop_stubs(
+        monkeypatch,
+        tmp_path,
+        lattices=[_make_quad_lattice("A", 1.0)],
+        sim_statuses=["ok"],
+        verdicts=[
+            SparseVerdict(
+                feasible=False,
+                reason="Requirements are unsatisfiable: cannot bend a beam without a dipole.",
+                confidence="high",
+                should_retry=False,
+            ),
+        ],
+    )
+    run = _make_run()
+    run.lattice_design = None
+    run.simulation_result = None
+
+    proceed = _design_loop(run)
+
+    assert proceed is False
+    assert run.retry_history == []
+    assert run.sparse_verdict is not None
+    assert run.sparse_verdict.should_retry is False
+
+
 def test_design_loop_exhausts_retries_and_returns_false(tmp_path, monkeypatch):
     _install_design_loop_stubs(
         monkeypatch,
@@ -447,13 +476,12 @@ def test_design_loop_exhausts_retries_and_returns_false(tmp_path, monkeypatch):
     run = _make_run()
     run.lattice_design = None
     run.simulation_result = None
+    run.max_retries = 2  # cap at 3 total attempts so this test stays fast
 
     proceed = _design_loop(run)
 
     assert proceed is False
-    assert (
-        len(run.retry_history) == 2
-    )  # max_retries=2 → 3 attempts, 2 recorded as failed
+    assert len(run.retry_history) == 2  # 3 attempts, 2 recorded as failed
     assert run.sparse_verdict is not None and not run.sparse_verdict.feasible
 
 

@@ -124,7 +124,9 @@ class Run:
         self.tuned_simulation: SimulationResult | None = None
         self.report_name: str | None = None
         self.retry_history: list[RetryAttempt] = []
-        self.max_retries: int = 2
+        # Backstop against runaway re-planning. The verdict LLM controls early
+        # exit via SparseVerdict.should_retry; this is only the safety ceiling.
+        self.max_retries: int = 24
 
     def push(self, event: str, data: object | None = None) -> None:
         """Safe to call from any thread."""
@@ -496,6 +498,11 @@ def _design_loop(run: Run) -> bool:
                 _persist_retry_history(run)
                 return True
             if run.sparse_verdict is not None and not run.sparse_verdict.feasible:
+                if not run.sparse_verdict.should_retry:
+                    # LLM declared the requirements unsalvageable; end now
+                    # even with backstop attempts remaining.
+                    _persist_retry_history(run)
+                    return False
                 if attempt < max_attempts and not run.stop_event.is_set():
                     _record_attempt_for_retry(
                         run,
