@@ -127,6 +127,11 @@ class Run:
         # Backstop against runaway re-planning. The verdict LLM controls early
         # exit via SparseVerdict.should_retry; this is only the safety ceiling.
         self.max_retries: int = 24
+        # Diminishing-returns cap: end the design loop once this many
+        # consecutive attempts fail to improve best_sparse_loss. Triggers
+        # well before max_retries when the LLM keeps proposing topologies
+        # that don't beat what we already have.
+        self.max_no_improvement_streak: int = 4
         # Lowest-sparse-loss design across all loop attempts. When the loop
         # ends, the winning lattice (not necessarily the most recent attempt)
         # is what we hand off to the full optimization.
@@ -506,6 +511,7 @@ def _design_loop(run: Run) -> bool:
     Returns True iff the loop ended with a feasible winner.
     """
     max_attempts = run.max_retries + 1
+    no_improvement_streak = 0
     try:
         for attempt in range(1, max_attempts + 1):
             if run.stop_event.is_set():
@@ -541,21 +547,45 @@ def _design_loop(run: Run) -> bool:
                     sparse_best_loss=None,
                 )
                 _update_best_if_better(run, attempt, sparse_loss=None)
+                no_improvement_streak += 1
+                if no_improvement_streak >= run.max_no_improvement_streak:
+                    return _finalize_winner(run)
                 if attempt < max_attempts and not run.stop_event.is_set():
                     run.push("step", {"step": "step-preeval", "status": "skipped"})
                     continue
                 return _finalize_winner(run)
 
-            produced_verdict = _sparse_eval_step(run)
-            if not produced_verdict:
-                # judge crashed / stop pressed / no tunable elements — end the loop
+            # Sparse eval pass first (no LLM judge yet).
+            if not _run_sparse_pass(run):
                 return _finalize_winner(run)
 
-            verdict = run.sparse_verdict
-            assert verdict is not None
             sparse = run.sparse_eval_result
             sparse_loss = sparse.best_loss if sparse is not None else None
-            _update_best_if_better(run, attempt, sparse_loss)
+
+            # E: skip the LLM judge when this attempt clearly can't be the
+            # winner. We still record it as a candidate and the loop continues,
+            # but we don't burn an LLM call asking about an obvious loser.
+            best_before = run.best_sparse_loss
+            if _is_contender(sparse_loss, best_before):
+                verdict = _judge_via_llm(run)
+                if verdict is None:
+                    return _finalize_winner(run)
+                _record_verdict_and_pushes(run, verdict)
+            else:
+                ratio = sparse_loss / best_before if best_before else float("inf")
+                verdict = SparseVerdict(
+                    feasible=False,
+                    reason=(
+                        f"Sparse loss {sparse_loss:.3g} is {ratio:.1f}× the "
+                        f"best-so-far ({best_before:.3g}); judge LLM skipped to "
+                        "save budget on a clearly-worse attempt."
+                    ),
+                    confidence="high",
+                    should_retry=True,
+                )
+                _record_verdict_and_pushes(run, verdict)
+
+            improved = _update_best_if_better(run, attempt, sparse_loss)
             _record_attempt(
                 run,
                 attempt,
@@ -565,6 +595,14 @@ def _design_loop(run: Run) -> bool:
                 confidence=verdict.confidence,
                 sparse_best_loss=sparse_loss,
             )
+
+            # B: track consecutive attempts that don't improve the best loss.
+            if improved:
+                no_improvement_streak = 0
+            else:
+                no_improvement_streak += 1
+            if no_improvement_streak >= run.max_no_improvement_streak:
+                return _finalize_winner(run)
 
             keep_looking = verdict.should_retry
             if not keep_looking:
@@ -618,7 +656,7 @@ def _record_attempt(
     )
 
 
-def _update_best_if_better(run: Run, attempt: int, sparse_loss: float | None) -> None:
+def _update_best_if_better(run: Run, attempt: int, sparse_loss: float | None) -> bool:
     """Track the best attempt seen across the loop.
 
     Preference order: feasible always beats infeasible, regardless of loss
@@ -626,9 +664,12 @@ def _update_best_if_better(run: Run, attempt: int, sparse_loss: float | None) ->
     converged infeasible one). Within the same feasibility class, lower
     sparse_loss wins. With no comparable loss, the earliest attempt with a
     valid lattice wins so we always have *something* to hand downstream.
+
+    Returns True iff this attempt became the new winner (caller uses this to
+    reset the no-improvement streak counter).
     """
     if run.lattice_design is None:
-        return
+        return False
     new_feasible = run.sparse_verdict is not None and run.sparse_verdict.feasible
     cur_feasible = (
         run.best_sparse_verdict is not None and run.best_sparse_verdict.feasible
@@ -656,6 +697,7 @@ def _update_best_if_better(run: Run, attempt: int, sparse_loss: float | None) ->
         run.best_sparse_verdict = run.sparse_verdict
         run.best_sparse_loss = sparse_loss
         run.best_attempt_index = attempt
+    return should_update
 
 
 def _finalize_winner(run: Run) -> bool:
@@ -771,13 +813,13 @@ def _simulation_step(run: Run) -> None:
     run.push("simulation", result.model_dump(mode="json"))
 
 
-def _sparse_eval_step(run: Run) -> bool:
-    """Run 5 quick evaluations and ask the LLM whether the design is feasible.
+def _run_sparse_pass(run: Run) -> bool:
+    """Build the optimization problem and run 5 quick evaluations on the
+    current lattice. Sets run.optimization_problem and run.sparse_eval_result.
 
-    Returns True iff a verdict was produced (regardless of feasibility), so
-    the caller (`_design_loop`) can decide whether to continue or end. False
-    means the step skipped before producing a verdict (sim failed, no tunable
-    elements, stop event, judge error).
+    Returns True iff the pass produced a sparse_eval_result that downstream
+    can use (the lattice was tunable and sim ok); False if it skipped early
+    (sim failed, no tunable elements, stop event).
     """
     assert run.confirmed_requirements is not None
     assert run.lattice_design is not None
@@ -818,29 +860,54 @@ def _sparse_eval_step(run: Run) -> bool:
     if run.stop_event.is_set():
         run.push("step", {"step": "step-preeval", "status": "error"})
         return False
+    return True
 
+
+def _judge_via_llm(run: Run) -> SparseVerdict | None:
+    """Call the LLM judge with the current sparse_eval_result. Returns None
+    on judge error (caller decides what to do)."""
+    assert run.confirmed_requirements is not None
+    assert run.lattice_design is not None
+    assert run.sparse_eval_result is not None
     run.push("thinking", {"active": True, "step": "step-preeval"})
     try:
         config = resolve_report_llm_config()
         verdict = judge_sparse_eval(
             requirements=run.confirmed_requirements,
             lattice=run.lattice_design,
-            sparse_result=sparse,
+            sparse_result=run.sparse_eval_result,
             config=config,
         )
     except Exception as exc:
         run.push("step", {"step": "step-preeval", "status": "error"})
         run.push("preeval_error", {"message": str(exc)})
-        return False
+        return None
     finally:
         run.push("thinking", {"active": False, "step": "step-preeval"})
+    return verdict
 
+
+def _is_contender(sparse_loss: float | None, best_so_far: float | None) -> bool:
+    """An attempt is a contender (worth asking the LLM about) when there's
+    no baseline yet OR its sparse loss is within 20% of the best-so-far.
+    Clearly-worse attempts get a synthesized verdict to save the LLM call —
+    they aren't going to win anyway."""
+    if best_so_far is None:
+        return True
+    if sparse_loss is None:
+        return False
+    return sparse_loss <= 1.2 * best_so_far
+
+
+def _record_verdict_and_pushes(run: Run, verdict: SparseVerdict) -> None:
+    """Persist the verdict to disk and push the preeval_done SSE event."""
+    assert run.sparse_eval_result is not None
     run.sparse_verdict = verdict
     _save_artifact(run, "sparse_verdict.json", verdict.model_dump(mode="json"))
     run.push(
         "preeval_done",
         {
-            "sparse_result": sparse.model_dump(mode="json"),
+            "sparse_result": run.sparse_eval_result.model_dump(mode="json"),
             "verdict": verdict.model_dump(mode="json"),
         },
     )
@@ -848,6 +915,19 @@ def _sparse_eval_step(run: Run) -> bool:
         run.push("step", {"step": "step-preeval", "status": "done"})
     else:
         run.push("step", {"step": "step-preeval", "status": "warning"})
+
+
+def _sparse_eval_step(run: Run) -> bool:
+    """Standalone wrapper kept for direct testing — runs the sparse pass AND
+    judges via the LLM. _design_loop uses the split functions directly so it
+    can skip the judge call when the attempt is clearly not a contender.
+    """
+    if not _run_sparse_pass(run):
+        return False
+    verdict = _judge_via_llm(run)
+    if verdict is None:
+        return False
+    _record_verdict_and_pushes(run, verdict)
     return True
 
 

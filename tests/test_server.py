@@ -681,6 +681,12 @@ def test_design_loop_winner_is_lowest_sparse_loss_not_latest_attempt(
     run = _make_run()
     run.lattice_design = None
     run.simulation_result = None
+    # With the no-improvement cap (B) on the default value of 4, attempt 3's
+    # auto-synthesized verdict (judge skipped via E because 3.0 > 1.2×0.1)
+    # would keep the loop alive past the test's provided lattices. Drop the
+    # streak cap to 1 so the loop terminates on the first non-improving
+    # attempt — that's exactly when the winner-selection check is meaningful.
+    run.max_no_improvement_streak = 1
 
     proceed = _design_loop(run)
 
@@ -699,6 +705,126 @@ def test_design_loop_winner_is_lowest_sparse_loss_not_latest_attempt(
         key.split(".", 1)[0] for key in run.optimization_problem.variables
     }
     assert variable_element_names.issubset(winner_element_names)
+
+
+def test_design_loop_skips_judge_for_clearly_worse_attempts(tmp_path, monkeypatch):
+    """E: the LLM judge isn't called for attempts whose sparse loss is
+    materially worse than the best-so-far (the threshold is 1.2× best).
+    A synthesized verdict keeps the loop alive without burning an LLM call
+    on an obvious loser. The no-improvement cap is what eventually stops it."""
+    judge_calls: list[dict] = []
+
+    def counting_judge(**kwargs):
+        judge_calls.append(kwargs)
+        # First attempt: feasible, want to keep exploring.
+        return SparseVerdict(
+            feasible=True,
+            reason="ok",
+            confidence="medium",
+            should_retry=True,
+        )
+
+    monkeypatch.setattr(server_module, "_runs_dir", tmp_path)
+    monkeypatch.setattr(server_module, "resolve_report_llm_config", lambda: object())
+    monkeypatch.setattr(server_module, "judge_sparse_eval", counting_judge)
+    monkeypatch.setattr(
+        server_module,
+        "design_lattice_with_constraint_retry",
+        lambda *args, **kwargs: (_make_quad_lattice("L", 1.0), []),
+    )
+
+    sim_call_idx = {"i": 0}
+
+    def fake_sim(beam, lattice):
+        sim_call_idx["i"] += 1
+        return SimulationResult(
+            status="ok",
+            incoming=_twiss(),
+            outgoing=_twiss(),
+            per_element=[_twiss()],
+            total_length_m=0.4,
+        )
+
+    monkeypatch.setattr(server_module, "simulate_design", fake_sim)
+
+    # Attempt 1: sparse_best_loss=10 (becomes baseline).
+    # Attempts 2..: sparse_best_loss=100 (way worse → judge skipped).
+    sparse_call = {"i": 0}
+
+    def fake_run_optimization(**kwargs):
+        i = sparse_call["i"]
+        sparse_call["i"] += 1
+        losses = [10.0, 9.0, 8.0] if i == 0 else [200.0, 150.0, 100.0]
+        return _stub_sparse_result(losses)
+
+    monkeypatch.setattr(server_module, "run_optimization", fake_run_optimization)
+
+    run = _make_run()
+    run.lattice_design = None
+    run.simulation_result = None
+    run.max_no_improvement_streak = 3  # exits after 1 good + 3 losers
+
+    _design_loop(run)
+
+    # Judge should have been called exactly ONCE — for the first (baseline)
+    # attempt. The subsequent non-contender attempts got synthesized verdicts.
+    assert len(judge_calls) == 1
+    assert len(run.retry_history) == 4  # 1 good + 3 no-improves
+    # The non-contender attempts carry the synthesized reason.
+    for a in run.retry_history[1:]:
+        assert "judge LLM skipped" in a.verdict_reason
+
+
+def test_design_loop_exits_on_no_improvement_streak_even_when_llm_says_retry(
+    tmp_path, monkeypatch
+):
+    """B: the deterministic no-improvement cap fires even if the LLM keeps
+    saying should_retry=True forever."""
+    monkeypatch.setattr(server_module, "_runs_dir", tmp_path)
+    monkeypatch.setattr(server_module, "resolve_report_llm_config", lambda: object())
+    monkeypatch.setattr(
+        server_module,
+        "judge_sparse_eval",
+        lambda **kwargs: SparseVerdict(
+            feasible=True,
+            reason="keep exploring",
+            confidence="medium",
+            should_retry=True,
+        ),
+    )
+    monkeypatch.setattr(
+        server_module,
+        "design_lattice_with_constraint_retry",
+        lambda *args, **kwargs: (_make_quad_lattice("L", 1.0), []),
+    )
+
+    def fake_sim(beam, lattice):
+        return SimulationResult(
+            status="ok",
+            incoming=_twiss(),
+            outgoing=_twiss(),
+            per_element=[_twiss()],
+            total_length_m=0.4,
+        )
+
+    monkeypatch.setattr(server_module, "simulate_design", fake_sim)
+    # All attempts produce IDENTICAL sparse loss so none improves on the
+    # baseline. The cap should fire even though every verdict says retry.
+    monkeypatch.setattr(
+        server_module,
+        "run_optimization",
+        lambda **kwargs: _stub_sparse_result([5.0, 4.0, 3.0]),
+    )
+
+    run = _make_run()
+    run.lattice_design = None
+    run.simulation_result = None
+    run.max_no_improvement_streak = 3
+
+    _design_loop(run)
+
+    # 1 baseline attempt + 3 no-improves = 4 total before cap fires.
+    assert len(run.retry_history) == 4
 
 
 def test_delete_runs_removes_existing_dirs_and_reports_failures(tmp_path, monkeypatch):
