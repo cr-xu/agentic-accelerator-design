@@ -41,7 +41,7 @@ from .optimization import (
     suggest_budget,
 )
 from .parser import parse_requirements
-from .planner import design_lattice
+from .planner import design_lattice_with_constraint_retry
 from .reporter import generate_report, judge_sparse_eval
 from .simulation import augment_lattice_units, simulate_design
 
@@ -471,7 +471,7 @@ def _design_step(run: Run) -> None:
     run.push("thinking", {"active": True, "step": "step-planner"})
     try:
         config = resolve_report_llm_config()
-        design = design_lattice(
+        design, remaining_violations = design_lattice_with_constraint_retry(
             run.confirmed_requirements,
             config,
             prior_attempts=run.retry_history or None,
@@ -481,6 +481,11 @@ def _design_step(run: Run) -> None:
     design = augment_lattice_units(run.confirmed_requirements.beam, design)
     run.lattice_design = design
     _save_artifact(run, "lattice.json", design.model_dump(mode="json"))
+    if remaining_violations:
+        run.push(
+            "constraint_warning",
+            {"violations": remaining_violations},
+        )
     run.push("step", {"step": "step-planner", "status": "done"})
     run.push("section", {"id": "sec-lattice"})
     run.push("lattice", design.model_dump(mode="json"))

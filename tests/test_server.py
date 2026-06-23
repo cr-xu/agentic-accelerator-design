@@ -362,8 +362,8 @@ def _install_design_loop_stubs(
     design_calls = iter(lattices)
     monkeypatch.setattr(
         server_module,
-        "design_lattice",
-        lambda *args, **kwargs: next(design_calls),
+        "design_lattice_with_constraint_retry",
+        lambda *args, **kwargs: (next(design_calls), []),
     )
 
     sim_call_index = {"i": 0}
@@ -600,7 +600,7 @@ def test_design_loop_pushes_candidate_history_final_even_when_planner_crashes_mi
     def planner_then_crash(*args, **kwargs):
         call_count["i"] += 1
         if call_count["i"] == 1:
-            return _make_quad_lattice("A", 1.0)
+            return (_make_quad_lattice("A", 1.0), [])
         raise RuntimeError("simulated LLM API failure on attempt 2")
 
     _install_design_loop_stubs(
@@ -617,7 +617,9 @@ def test_design_loop_pushes_candidate_history_final_even_when_planner_crashes_mi
             )
         ],
     )
-    monkeypatch.setattr(server_module, "design_lattice", planner_then_crash)
+    monkeypatch.setattr(
+        server_module, "design_lattice_with_constraint_retry", planner_then_crash
+    )
     run = _make_run()
     run.lattice_design = None
     run.simulation_result = None
