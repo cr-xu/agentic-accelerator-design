@@ -827,6 +827,8 @@ def _sparse_eval_step(run: Run) -> bool:
             lattice=run.lattice_design,
             sparse_result=sparse,
             config=config,
+            attempt_index=len(run.retry_history) + 1,
+            max_attempts=run.max_retries + 1,
         )
     except Exception as exc:
         run.push("step", {"step": "step-preeval", "status": "error"})

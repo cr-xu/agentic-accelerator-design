@@ -130,26 +130,29 @@ _SPARSE_VERDICT_SYSTEM_PROMPT = (
     "topology change the planner could try (add a Q triplet, swap focusing polarity, "
     "add sextupoles for chromaticity, lengthen drifts, etc.). "
     "should_retry tells the outer loop whether to ask the planner for ANOTHER "
-    "design after this one — independent of feasibility. "
-    "IMPORTANT: the outer loop ALWAYS keeps the lowest-loss attempt as the "
-    "winner; if a retry produces a worse design, the prior one stays. That "
-    "means exploration has no downside cost when there's real upside, and you "
-    "should lean toward exploration. Use should_retry as follows: "
-    "(1) when feasible=true, prefer should_retry=true whenever ANY of: "
-    "  (a) the loss is still moderate-to-high (anything beyond ~0.05 for a "
-    "      normalized target-match objective means β/α are still ≥20% off — "
-    "      a different topology might cut that materially); "
-    "  (b) the planner's first guess looks topology-constrained (e.g. a FODO "
-    "      when a triplet might match more cleanly, or just enough quads to "
-    "      match β but no slack for α, or no symmetry where the design wants "
-    "      symmetry); "
-    "  (c) you can articulate a SPECIFIC topology change (different element "
-    "      kinds, different counts, different ordering, different drift "
-    "      spacing) that has a real chance of producing a meaningfully lower "
-    "      loss — and your 'reason' field should name it explicitly. "
-    "Set should_retry=false on a feasible verdict ONLY when the design is "
-    "near-target (loss < ~0.01 for target-match objectives) AND you don't see "
-    "an obvious topology variation that would do better. "
+    "design after this one — independent of feasibility. The outer loop ALWAYS "
+    "keeps the lowest-loss attempt as the winner; you cannot make things worse "
+    "by stopping early, only by burning LLM calls on diminishing returns. "
+    "Use should_retry as follows: "
+    "(1) when feasible=true, DEFAULT to should_retry=FALSE. Accept the design "
+    "and move on. Only set should_retry=true when ALL THREE of the following "
+    "are true: "
+    "  (a) the loss is FAR from target — for a normalized target-match "
+    "      objective this means loss > ~0.5 (i.e. β or α off by ≥50%); "
+    "      for a minimize_final_beta_sum objective, the sum is well above the "
+    "      target value. Marginal losses (0.01 - 0.5) do NOT warrant a retry. "
+    "  (b) the topology has CLEAR structural slack — e.g. a single doublet "
+    "      where the requirements obviously need a triplet, a missing symmetry "
+    "      where the boundary conditions demand it, no waist-control element "
+    "      where one is needed. 'Could be slightly tweaked' is not slack. "
+    "  (c) you can articulate ONE SPECIFIC, NAMED topology change that has a "
+    "      HIGH chance of cutting the loss in half or better — and your "
+    "      'reason' field MUST name it explicitly (e.g. 'try a symmetric "
+    "      triplet with QD1=QD3'). Vague 'maybe a different topology' is not "
+    "      sufficient. "
+    "After 3-4 retries on a single prompt, the marginal benefit of another "
+    "attempt approaches zero — strongly prefer should_retry=false past that "
+    "point even if all three conditions hold. "
     "(2) when feasible=false, set should_retry=true (the usual case) so the "
     "planner can try again. Set should_retry=false ONLY when the user's "
     "requirements are fundamentally unsatisfiable with the available physics "
@@ -166,8 +169,14 @@ def judge_sparse_eval(
     sparse_result: OptimizationResult,
     config: LLMRuntimeConfig,
     completion_client: CompletionClient | None = None,
+    attempt_index: int | None = None,
+    max_attempts: int | None = None,
 ) -> SparseVerdict:
-    """LLM verdict on whether the sparse pre-eval shows a tunable lattice."""
+    """LLM verdict on whether the sparse pre-eval shows a tunable lattice.
+
+    When `attempt_index` and `max_attempts` are provided, the user prompt
+    includes them so the LLM can self-throttle as the retry budget burns down.
+    """
     client = completion_client or _load_litellm_completion()
     response = client(
         model=config.litellm_model,
@@ -178,7 +187,11 @@ def judge_sparse_eval(
             {
                 "role": "user",
                 "content": _build_sparse_verdict_prompt(
-                    requirements, lattice, sparse_result
+                    requirements,
+                    lattice,
+                    sparse_result,
+                    attempt_index=attempt_index,
+                    max_attempts=max_attempts,
                 ),
             },
         ],
@@ -198,19 +211,35 @@ def _build_sparse_verdict_prompt(
     requirements: ParsedRequirements,
     lattice: LatticeDesign,
     sparse_result: OptimizationResult,
+    attempt_index: int | None = None,
+    max_attempts: int | None = None,
 ) -> str:
     loss_trace = [it.loss for it in sparse_result.iterations]
-    return (
-        "Requirements:\n"
-        + requirements.model_dump_json(indent=2)
-        + "\n\nLattice:\n"
-        + lattice.model_dump_json(indent=2)
-        + f"\n\nSparse pre-eval pass — {len(loss_trace)} evaluations.\n"
-        + f"Loss trace (iter 0 = planner's initial): {loss_trace}\n"
-        + f"Initial loss: {sparse_result.initial_loss}\n"
-        + f"Best loss so far: {sparse_result.best_loss}\n"
-        + f"Best params found: {sparse_result.best_params}"
+    parts = []
+    if attempt_index is not None and max_attempts is not None:
+        used = attempt_index
+        remaining = max_attempts - attempt_index
+        parts.append(
+            f"RETRY BUDGET — this is attempt {attempt_index} of {max_attempts} "
+            f"({used} used, {remaining} remaining). When the budget is largely "
+            f"intact (early attempts), bias toward exploration on borderline "
+            f"cases. When few attempts remain (or when 3+ attempts have already "
+            f"run on this prompt), bias toward accepting the current design — "
+            f"diminishing returns kick in fast and the winner is preserved "
+            f"regardless of when you stop."
+        )
+    parts.extend(
+        [
+            "Requirements:\n" + requirements.model_dump_json(indent=2),
+            "Lattice:\n" + lattice.model_dump_json(indent=2),
+            f"Sparse pre-eval pass — {len(loss_trace)} evaluations.\n"
+            f"Loss trace (iter 0 = planner's initial): {loss_trace}\n"
+            f"Initial loss: {sparse_result.initial_loss}\n"
+            f"Best loss so far: {sparse_result.best_loss}\n"
+            f"Best params found: {sparse_result.best_params}",
+        ]
     )
+    return "\n\n".join(parts)
 
 
 class LiteLLMReporter:

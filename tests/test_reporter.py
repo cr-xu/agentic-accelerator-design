@@ -203,6 +203,80 @@ def test_judge_sparse_eval_parses_feasible_verdict():
     assert "0.5" in verdict.reason
 
 
+def test_judge_sparse_eval_includes_attempt_context_when_provided():
+    requirements, lattice, sim, opt = _v2_inputs()
+    config = LLMRuntimeConfig(
+        model="p/m", provider=None, api_key="k", api_base="https://x/v1"
+    )
+    captured: dict = {}
+
+    def fake(**kwargs):
+        captured["messages"] = kwargs["messages"]
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "feasible": True,
+                                "reason": "Loss is near target; accept.",
+                                "confidence": "high",
+                                "should_retry": False,
+                            }
+                        )
+                    }
+                }
+            ]
+        }
+
+    judge_sparse_eval(
+        requirements,
+        lattice,
+        opt,
+        config,
+        fake,
+        attempt_index=4,
+        max_attempts=25,
+    )
+
+    user_msg = captured["messages"][1]["content"]
+    assert "RETRY BUDGET" in user_msg
+    assert "attempt 4 of 25" in user_msg
+    assert "21 remaining" in user_msg
+
+
+def test_judge_sparse_eval_omits_attempt_context_when_not_provided():
+    requirements, lattice, sim, opt = _v2_inputs()
+    config = LLMRuntimeConfig(
+        model="p/m", provider=None, api_key="k", api_base="https://x/v1"
+    )
+    captured: dict = {}
+
+    def fake(**kwargs):
+        captured["messages"] = kwargs["messages"]
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "feasible": True,
+                                "reason": "ok",
+                                "confidence": "medium",
+                                "should_retry": False,
+                            }
+                        )
+                    }
+                }
+            ]
+        }
+
+    judge_sparse_eval(requirements, lattice, opt, config, fake)
+
+    user_msg = captured["messages"][1]["content"]
+    assert "RETRY BUDGET" not in user_msg
+
+
 def test_judge_sparse_eval_strips_json_fences_and_marks_infeasible():
     requirements, lattice, sim, opt = _v2_inputs()
     config = LLMRuntimeConfig(
