@@ -366,3 +366,73 @@ def test_extract_json_json_fences():
 
 def test_extract_json_bare_fences():
     assert _extract_json('```\n{"a": 1}\n```') == {"a": 1}
+
+
+def test_design_lattice_retries_on_validation_error_then_succeeds():
+    """A planner LLM that first emits an invalid Dipole (equal min/max bounds)
+    and then a valid lattice on retry should succeed end-to-end rather than
+    crashing the run."""
+    invalid_then_valid = iter(
+        [
+            json.dumps(
+                {
+                    "name": "bad_dipole",
+                    "elements": [
+                        {
+                            "kind": "dipole",
+                            "name": "B1",
+                            "length_m": 0.5,
+                            "bend_angle_rad": 0.1,
+                            "bend_angle_rad_min": 0.15707963,
+                            "bend_angle_rad_max": 0.15707963,
+                        }
+                    ],
+                }
+            ),
+            json.dumps(_valid_design()),
+        ]
+    )
+    captured_prompts: list[str] = []
+
+    def fake(**kwargs):
+        captured_prompts.append(kwargs["messages"][-1]["content"])
+        return {"choices": [{"message": {"content": next(invalid_then_valid)}}]}
+
+    design, violations = design_lattice_with_constraint_retry(
+        _requirements(), CONFIG, fake
+    )
+
+    assert design.name == "FODO cell"
+    assert violations == []
+    assert len(captured_prompts) == 2
+    assert "schema validation" in captured_prompts[1]
+    assert "min must be strictly less than max" in captured_prompts[1]
+
+
+def test_design_lattice_raises_validation_error_after_budget_exhausted():
+    """If the planner keeps emitting invalid JSON, we give up after the
+    retry budget rather than looping forever."""
+    bad = json.dumps(
+        {
+            "name": "bad",
+            "elements": [
+                {
+                    "kind": "dipole",
+                    "name": "B1",
+                    "length_m": 0.5,
+                    "bend_angle_rad": 0.1,
+                    "bend_angle_rad_min": 0.15707963,
+                    "bend_angle_rad_max": 0.15707963,
+                }
+            ],
+        }
+    )
+    call_count = {"n": 0}
+
+    def always_bad(**kwargs):
+        call_count["n"] += 1
+        return {"choices": [{"message": {"content": bad}}]}
+
+    with pytest.raises(ValidationError):
+        design_lattice_with_constraint_retry(_requirements(), CONFIG, always_bad)
+    assert call_count["n"] == 3  # MAX_VALIDATION_RETRIES

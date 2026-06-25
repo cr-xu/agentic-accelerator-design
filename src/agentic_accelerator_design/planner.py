@@ -7,6 +7,8 @@ import re
 from collections.abc import Callable
 from typing import Any
 
+from pydantic import ValidationError
+
 from .config import LLMRuntimeConfig
 from .models import LatticeDesign, ParsedRequirements, RetryAttempt
 from .simulation import MissingDependencyError
@@ -254,6 +256,64 @@ def check_lattice_against_constraints(
     return violations
 
 
+MAX_VALIDATION_RETRIES = 3
+
+
+def _design_lattice_handling_validation(
+    requirements: ParsedRequirements,
+    config: LLMRuntimeConfig,
+    completion_client: CompletionClient | None,
+    attempts: list[RetryAttempt],
+) -> tuple[LatticeDesign, list[RetryAttempt]]:
+    """Call design_lattice; on Pydantic ValidationError feed the error back to the
+    planner as a synthetic prior attempt and retry. Bounded by MAX_VALIDATION_RETRIES
+    so a persistently-malformed LLM doesn't burn the whole loop.
+
+    Returns the design and the (possibly extended) attempts list. Raises if the
+    planner can't produce a valid LatticeDesign within the retry budget.
+    """
+    working = list(attempts)
+    last_error: ValidationError | None = None
+    for _ in range(MAX_VALIDATION_RETRIES):
+        try:
+            design = design_lattice(
+                requirements,
+                config,
+                completion_client,
+                prior_attempts=working or None,
+            )
+            return design, working
+        except ValidationError as exc:
+            last_error = exc
+            working = working + [_synthetic_attempt_for_validation_error(working, exc)]
+    raise last_error  # type: ignore[misc]
+
+
+def _synthetic_attempt_for_validation_error(
+    prior: list[RetryAttempt], exc: ValidationError
+) -> RetryAttempt:
+    issues = "; ".join(
+        f"{'.'.join(str(p) for p in e['loc'])}: {e['msg']}" for e in exc.errors()
+    )
+    placeholder = LatticeDesign(name="invalid_attempt", elements=[])
+    reason = (
+        "Previous LatticeDesign JSON failed schema validation: "
+        + issues
+        + ". Produce a NEW LatticeDesign that passes validation. Common pitfalls: "
+        "min must be strictly less than max (never equal) for every *_min/_max "
+        "field pair; initial values must lie strictly inside any bounds you set; "
+        "every element kind requires its mandatory strength field (e.g. Sextupole "
+        "needs k2_1_per_m3 OR gradient2_T_per_m2)."
+    )
+    return RetryAttempt(
+        attempt_index=(len(prior) + 1),
+        lattice=placeholder,
+        sim_status="failed",
+        verdict_reason=reason[:800],
+        verdict_confidence="high",
+    )
+
+
 def design_lattice_with_constraint_retry(
     requirements: ParsedRequirements,
     config: LLMRuntimeConfig,
@@ -271,8 +331,8 @@ def design_lattice_with_constraint_retry(
     )
     attempts: list[RetryAttempt] = list(prior_attempts or [])
 
-    design = design_lattice(
-        requirements, config, completion_client, prior_attempts=attempts or None
+    design, attempts = _design_lattice_handling_validation(
+        requirements, config, completion_client, attempts
     )
     violations = check_lattice_against_constraints(design, constraints)
     if not violations:
@@ -294,8 +354,8 @@ def design_lattice_with_constraint_retry(
             verdict_confidence="high",
         )
         attempts = attempts + [synthetic_prior]
-        design = design_lattice(
-            requirements, config, completion_client, prior_attempts=attempts
+        design, attempts = _design_lattice_handling_validation(
+            requirements, config, completion_client, attempts
         )
         violations = check_lattice_against_constraints(design, constraints)
         if not violations:
