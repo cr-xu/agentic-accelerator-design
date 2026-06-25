@@ -361,6 +361,34 @@ def test_simulate_design_detects_diverged_beam():
     )
 
 
+def test_simulate_design_populates_dispersion_through_dipole():
+    """Per-element dispersion must be populated on TwissPoint after a Dipole
+    so the chromaticity metric and planner-guard have a real eta_x to read."""
+    pytest.importorskip("cheetah")
+    lattice = LatticeDesign(
+        name="dispersive",
+        elements=[
+            Drift(name="D0", length_m=0.2),
+            Dipole(name="B1", length_m=0.5, bend_angle_rad=0.1),
+            Drift(name="D1", length_m=1.0),
+        ],
+    )
+    beam = BeamInput(
+        particle="electron",
+        energy_eV=1.0e9,
+        energy_spread=1.0e-3,
+        twiss_x=TwissPlane(beta_m=5.0),
+        twiss_y=TwissPlane(beta_m=5.0),
+        emittance_x_normalized_m_rad=1.0e-6,
+        emittance_y_normalized_m_rad=1.0e-6,
+    )
+    result = simulate_design(beam, lattice, seed=11, num_particles=2000)
+    assert result.status == "ok"
+    # Entry-of-lattice dispersion is zero; exit must be nonzero after the bend.
+    assert result.incoming.dispersion_x_m == pytest.approx(0.0, abs=1e-3)
+    assert abs(result.outgoing.dispersion_x_m) > 0.05
+
+
 def test_simulate_design_is_deterministic_with_seed():
     """Two simulate_design calls with the same seed produce bit-identical Twiss."""
     pytest.importorskip("cheetah")

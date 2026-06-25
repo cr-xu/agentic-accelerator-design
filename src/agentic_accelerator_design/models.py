@@ -91,6 +91,12 @@ class TwissPoint(BaseModel):
     sigma_x_m: float
     sigma_y_m: float
     energy_eV: float
+    # Defaults so artifacts written before per-element dispersion existed
+    # still deserialize. Populated by simulate_design going forward;
+    # consumed by the chromaticity metric and the planner-guard for
+    # sextupoles in non-dispersive regions.
+    dispersion_x_m: float = 0.0
+    dispersion_y_m: float = 0.0
 
 
 class SimulationResult(BaseModel):

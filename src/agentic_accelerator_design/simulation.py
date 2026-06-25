@@ -518,4 +518,18 @@ def _twiss_point(beam: Any, s: float) -> TwissPoint:
         sigma_x_m=_as_float(beam.sigma_x),
         sigma_y_m=_as_float(beam.sigma_y),
         energy_eV=_as_float(beam.energy),
+        dispersion_x_m=_safe_dispersion(beam, "dispersion_x"),
+        dispersion_y_m=_safe_dispersion(beam, "dispersion_y"),
     )
+
+
+def _safe_dispersion(beam: Any, attr: str) -> float:
+    """Read per-attribute dispersion from a Cheetah beam; ParticleBeam exposes
+    it as a sample moment, ParameterBeam as the matrix entry. Either way,
+    nan/inf collapses to 0.0 — better to drop the dispersion than poison the
+    downstream chromaticity metric with a junk value."""
+    value = getattr(beam, attr, None)
+    if value is None:
+        return 0.0
+    v = _as_float(value)
+    return v if math.isfinite(v) else 0.0
