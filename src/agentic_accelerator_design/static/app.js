@@ -764,6 +764,16 @@ function connectSSE(runId) {
     state.lastSimulation = JSON.parse(e.data);
   });
 
+  src.addEventListener('chromaticity', e => {
+    state.lastChromaticity = JSON.parse(e.data);
+    renderPreEvalChromaticity(state.lastChromaticity);
+  });
+
+  src.addEventListener('variables_skipped', e => {
+    const data = JSON.parse(e.data);
+    renderSkippedVariables(data.skipped || {});
+  });
+
   src.addEventListener('best_solution', e => {
     const best = JSON.parse(e.data);
     state.lastBestSolution = best;
@@ -1488,11 +1498,38 @@ function renderSparseEval({ status }) {
     verdictBlock = `<div class="sim-status">${judging}<span>${iterations.length}${total ? ' / ' + total : ''} evaluations</span></div>`;
   }
 
+  const chromBlock = renderChromaticityBlock(state.lastChromaticity);
+  const skippedBlock = renderSkippedVariablesBlock(state.lastSkippedVariables);
+
   body.innerHTML = `
     ${verdictBlock}
+    ${chromBlock}
+    ${skippedBlock}
     ${renderLossChart(iterations, initialLoss, bestLoss)}
     ${renderOptimizationSummary(initialLoss, bestLoss, iterations.length)}
   `;
+}
+
+function renderPreEvalChromaticity(chrom) {
+  state.lastChromaticity = chrom;
+  // Re-render the preeval card so the chromaticity row appears under the verdict.
+  renderSparseEval({ status: state.sparseResult ? 'final' : 'live' });
+}
+
+function renderSkippedVariables(skipped) {
+  state.lastSkippedVariables = skipped;
+  renderSparseEval({ status: state.sparseResult ? 'final' : 'live' });
+}
+
+function renderSkippedVariablesBlock(skipped) {
+  if (!skipped || Object.keys(skipped).length === 0) return '';
+  const rows = Object.entries(skipped).map(([name, reason]) =>
+    `<li><code>${esc(name)}</code> — ${esc(reason)}</li>`
+  ).join('');
+  return `<details class="skipped-variables">
+    <summary>${Object.keys(skipped).length} variable(s) skipped by the optimizer</summary>
+    <ul>${rows}</ul>
+  </details>`;
 }
 
 function renderOptimizationSkipped(reason) {
@@ -1634,7 +1671,7 @@ function boundSourceBadge(source) {
   return '';
 }
 
-function renderBestSolution({ tuned_lattice, tuned_simulation, initial_loss, best_loss, best_params }) {
+function renderBestSolution({ tuned_lattice, tuned_simulation, initial_loss, best_loss, best_params, chromaticity }) {
   const body = document.getElementById('best-solution-body');
   const ok = tuned_simulation.status === 'ok';
   const improvement = (Number.isFinite(initial_loss) && Number.isFinite(best_loss) && initial_loss > 0)
@@ -1644,6 +1681,7 @@ function renderBestSolution({ tuned_lattice, tuned_simulation, initial_loss, bes
     ? '<span class="badge badge-success">Re-simulated</span>'
     : '<span class="badge badge-failure">Re-sim failed</span>';
   const improvementText = improvement == null ? '' : ` · ${improvement.toFixed(1)}% loss reduction`;
+  const chromBlock = renderChromaticityBlock(chromaticity);
 
   const elements = tuned_lattice.elements || [];
   const overlay = state.lastSimulation
@@ -1668,11 +1706,26 @@ function renderBestSolution({ tuned_lattice, tuned_simulation, initial_loss, bes
   body.innerHTML = `
     <div class="sim-status">${statusBadge}<span>Loss ${fmtLoss(initial_loss)} → ${fmtLoss(best_loss)}${improvementText}</span></div>
     ${errorBlock}
+    ${chromBlock}
     ${overlay}
     ${compare}
     ${renderBestParamsTable(best_params, state.optimizationProblem)}
     ${perElement}
   `;
+}
+
+function renderChromaticityBlock(chrom) {
+  if (!chrom) return '';
+  const modeBadge = `<span class="badge">${esc(chrom.mode)} mode</span>`;
+  if (!chrom.well_defined) {
+    return `<div class="chromaticity-row">${modeBadge}<span class="muted">Chromaticity undefined — cell unstable at perturbed momentum.</span></div>`;
+  }
+  const fmt = v => (v == null || !Number.isFinite(v)) ? '—' : (v >= 0 ? '+' : '') + v.toFixed(3);
+  return `<div class="chromaticity-row">
+    ${modeBadge}
+    <span>ξ_x = <strong>${fmt(chrom.xi_x)}</strong></span>
+    <span>ξ_y = <strong>${fmt(chrom.xi_y)}</strong></span>
+  </div>`;
 }
 
 function renderOverlayBetaPlot(initialPoints, tunedPoints, elements) {

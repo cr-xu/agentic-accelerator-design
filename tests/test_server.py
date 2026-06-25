@@ -890,3 +890,35 @@ def test_emit_best_solution_re_simulates_with_tuned_params():
     assert qf.gradient_T_per_m is not None
     assert run.tuned_simulation is not None
     assert run.tuned_simulation.status == "ok"
+    # No sextupoles and no chromaticity target — gate should keep us from
+    # paying the 3x tracking cost.
+    assert run.tuned_chromaticity is None
+
+
+def test_emit_best_solution_includes_chromaticity_when_target_set():
+    """When the user asked for a chromaticity target the best-solution
+    artifact must carry the tuned chromaticity so the UI can show it."""
+    pytest.importorskip("cheetah")
+    run = _make_run()
+    # Switch the target to one that requests chromaticity correction so the
+    # _maybe_compute_chromaticity_on gate fires.
+    run.confirmed_requirements = run.confirmed_requirements.model_copy(
+        update={
+            "target": TargetTwiss(
+                beta_x_m=3.0, beta_y_m=3.0, chromaticity_x=0.0, chromaticity_y=0.0
+            )
+        }
+    )
+    result = OptimizationResult(
+        status="ok",
+        initial_loss=10.0,
+        best_loss=1.0,
+        best_params={"QF.k1_1_per_m2": 1.5, "QD.k1_1_per_m2": -1.5},
+        iterations=[],
+        total_iterations=0,
+    )
+
+    _emit_best_solution(run, result)
+
+    assert run.tuned_chromaticity is not None
+    assert run.tuned_chromaticity.mode in ("ring", "transport")

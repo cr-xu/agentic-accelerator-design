@@ -912,6 +912,8 @@ def _judge_via_llm(run: Run) -> SparseVerdict | None:
     # tracking cost on every plain Twiss-match retry.
     chrom = _maybe_compute_chromaticity(run)
     run.chromaticity = chrom
+    if chrom is not None:
+        run.push("chromaticity", chrom.model_dump(mode="json"))
     run.push("thinking", {"active": True, "step": "step-preeval"})
     try:
         config = resolve_report_llm_config()
@@ -1094,18 +1096,41 @@ def _emit_best_solution(run: Run, result: OptimizationResult) -> None:
     tuned_sim = simulate_design(run.confirmed_requirements.beam, tuned, seed=run.seed)
     run.tuned_lattice = tuned
     run.tuned_simulation = tuned_sim
-    best_payload = {
+    best_payload: dict = {
         "tuned_lattice": tuned.model_dump(mode="json"),
         "tuned_simulation": tuned_sim.model_dump(mode="json"),
         "initial_loss": result.initial_loss,
         "best_loss": result.best_loss,
         "best_params": result.best_params,
     }
+    # Recompute chromaticity on the TUNED lattice (only when meaningful — same
+    # gate as _maybe_compute_chromaticity) so the user sees what they got.
+    tuned_chrom = _maybe_compute_chromaticity_on(run, tuned)
+    if tuned_chrom is not None:
+        run.tuned_chromaticity = tuned_chrom
+        best_payload["chromaticity"] = tuned_chrom.model_dump(mode="json")
     _save_artifact(run, "best_solution.json", best_payload)
     run.push("section", {"id": "sec-best-solution"})
     run.push("best_solution", best_payload)
     status = "done" if tuned_sim.status == "ok" else "error"
     run.push("step", {"step": "step-best", "status": status})
+
+
+def _maybe_compute_chromaticity_on(
+    run: Run, lattice: LatticeDesign
+) -> Chromaticity | None:
+    assert run.confirmed_requirements is not None
+    target = run.confirmed_requirements.target
+    has_target = target is not None and (
+        target.chromaticity_x is not None or target.chromaticity_y is not None
+    )
+    has_sext = any(el.kind == "sextupole" for el in lattice.elements)
+    if not has_target and not has_sext:
+        return None
+    try:
+        return compute_chromaticity(run.confirmed_requirements, lattice, seed=run.seed)
+    except Exception:
+        return None
 
 
 def _report_step(run: Run) -> None:

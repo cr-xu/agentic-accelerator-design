@@ -803,6 +803,30 @@ circle.opt-plot-dot    { fill: var(--text-muted); opacity: .55; }
   font-size: 11px; color: var(--text-muted);
   text-transform: uppercase; letter-spacing: .04em;
 }
+
+/* ── Chromaticity readout ──────────────────────────────────────────────── */
+.chromaticity-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 14px;
+  padding: 8px 12px;
+  margin: 8px 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  font-size: 13px;
+}
+.chromaticity-row .muted { color: var(--text-muted); font-style: italic; }
+
+/* ── Skipped-variables (sextupoles in non-dispersive regions) ──────────── */
+.skipped-variables {
+  margin: 10px 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+.skipped-variables summary { cursor: pointer; }
+.skipped-variables ul { margin: 6px 0 0 18px; padding: 0; }
+.skipped-variables li { margin: 4px 0; }
 .preeval-reason { font-size: 14px; line-height: 1.55; color: var(--text); }
 .sim-warn {
   background: var(--yellow-lt);
