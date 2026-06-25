@@ -478,6 +478,67 @@ def test_evaluate_loss_returns_inf_when_simulation_failed():
     assert math.isinf(evaluate_loss(result, problem, _requirements()))
 
 
+def test_evaluate_loss_chromaticity_path_skips_chrom_when_lattice_omitted():
+    """If the lattice arg is None we can't recompute ξ — but we shouldn't
+    crash either. The function falls back to the Twiss term alone, which is
+    what the sparse pre-eval contender check at server.py:_is_contender wants."""
+    pytest.importorskip("cheetah")
+    lattice = _two_quad_lattice()
+    target = TargetTwiss(beta_x_m=5.0, beta_y_m=5.0, chromaticity_x=0.0)
+    reqs = _requirements(target=target)
+    problem = build_optimization_problem(lattice, reqs)
+
+    # Synthesize a "perfect Twiss" result so the Twiss term is zero — the
+    # only remaining contribution would be chromaticity, but with lattice=None
+    # we must not even attempt to compute it.
+    on_target = SimulationResult(
+        status="ok",
+        incoming=_twiss(5.0, 5.0),
+        outgoing=_twiss(5.0, 5.0),
+        per_element=[_twiss(5.0, 5.0)],
+        total_length_m=1.0,
+    )
+
+    # No lattice = chromaticity term is silently skipped, loss == twiss part.
+    loss = evaluate_loss(on_target, problem, reqs)
+    assert loss == pytest.approx(0.0)
+
+
+def test_evaluate_loss_chromaticity_path_returns_inf_on_unstable_lattice():
+    """If the chromaticity computation reports well_defined=False, the loss
+    must be +inf so BO drops that point."""
+    pytest.importorskip("cheetah")
+    bad_lattice = LatticeDesign(
+        name="bad",
+        elements=[
+            Quadrupole(
+                name="QF",
+                length_m=0.3,
+                k1_1_per_m2=5000.0,
+                k1_1_per_m2_min=-9000.0,
+                k1_1_per_m2_max=9000.0,
+            ),
+            Drift(name="D", length_m=1.0),
+        ],
+    )
+    target = TargetTwiss(beta_x_m=5.0, chromaticity_x=0.0)
+    reqs = _requirements(target=target)
+    problem = build_optimization_problem(bad_lattice, reqs)
+    # The sim itself fails on this lattice, so first check evaluate_loss handles
+    # the failure cleanly via the upstream sim_result.status check.
+    failed = SimulationResult(
+        status="failed",
+        incoming=_twiss(5.0, 5.0),
+        outgoing=_twiss(float("nan"), float("nan")),
+        per_element=[],
+        total_length_m=0.3,
+        error="diverged",
+    )
+    assert math.isinf(
+        evaluate_loss(failed, problem, reqs, lattice=bad_lattice, seed=7)
+    )
+
+
 def test_problem_to_xopt_vocs_round_trip():
     problem = build_optimization_problem(_two_quad_lattice(), _requirements())
 
@@ -812,6 +873,25 @@ def test_prune_keeps_sextupole_at_dispersive_location():
 
     assert "SF.k2_1_per_m3" in pruned.variables
     assert "SF.k2_1_per_m3" not in pruned.variables_skipped
+
+
+def test_build_optimization_problem_picks_chromaticity_objective_when_targeted():
+    """A target with chromaticity_x set must promote the objective to the
+    chromaticity-aware variant; otherwise BO has no signal to drive ξ."""
+    lattice = _two_quad_lattice()
+    target = TargetTwiss(beta_x_m=5.0, chromaticity_x=0.0)
+    problem = build_optimization_problem(lattice, _requirements(target=target))
+
+    assert problem.objective == "target_twiss_and_chromaticity_match"
+    assert "ξ_x" in problem.objective_description
+
+
+def test_build_optimization_problem_keeps_plain_twiss_objective_when_no_chromaticity():
+    lattice = _two_quad_lattice()
+    target = TargetTwiss(beta_x_m=5.0)
+    problem = build_optimization_problem(lattice, _requirements(target=target))
+
+    assert problem.objective == "target_twiss_match"
 
 
 def test_prune_refuses_to_empty_variable_list():

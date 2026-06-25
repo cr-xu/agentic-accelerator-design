@@ -205,6 +205,24 @@ def test_parse_requirements_unknown_topology_defaults_to_transport_without_keywo
     assert reqs.lattice_topology == "transport"
 
 
+def test_parse_requirements_picks_up_chromaticity_target():
+    payload = _valid_payload()
+    payload["target"] = {
+        "beta_x_m": 3.0,
+        "beta_y_m": 3.0,
+        "chromaticity_x": 0.0,
+        "chromaticity_y": 0.0,
+    }
+
+    def fake_completion(**kwargs):
+        return {"choices": [{"message": {"content": json.dumps(payload)}}]}
+
+    reqs = parse_requirements("correct chromaticity to zero", CONFIG, fake_completion)
+
+    assert reqs.target.chromaticity_x == 0.0
+    assert reqs.target.chromaticity_y == 0.0
+
+
 def test_infer_lattice_topology_transport_keywords_beat_ring():
     payload = _valid_payload()
     reqs = ParsedRequirements.model_validate(

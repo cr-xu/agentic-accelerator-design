@@ -137,9 +137,13 @@ def build_optimization_problem(
             "default. Add Quadrupole/Sextupole/Solenoid/Corrector elements, or "
             "emit *_min/_max on a Dipole or Cavity."
         )
-    if requirements.target is not None and _has_any_target(requirements.target):
+    target = requirements.target
+    if target is not None and _has_chromaticity_target(target):
+        objective = "target_twiss_and_chromaticity_match"
+        description = _describe_target_match(target) + _describe_chromaticity(target)
+    elif target is not None and _has_any_target(target):
         objective = "target_twiss_match"
-        description = _describe_target_match(requirements.target)
+        description = _describe_target_match(target)
     else:
         objective = "minimize_final_beta_sum"
         description = "Minimize β_x + β_y at the lattice exit (no target Twiss given)."
@@ -220,12 +224,32 @@ def apply_parameters(
     return lattice.model_copy(update={"elements": new_elements})
 
 
+def _twiss_match_terms(out, target) -> list[float]:
+    terms: list[float] = []
+    if target.beta_x_m is not None:
+        terms.append(((out.beta_x_m - target.beta_x_m) / target.beta_x_m) ** 2)
+    if target.beta_y_m is not None:
+        terms.append(((out.beta_y_m - target.beta_y_m) / target.beta_y_m) ** 2)
+    if target.alpha_x is not None:
+        terms.append((out.alpha_x - target.alpha_x) ** 2)
+    if target.alpha_y is not None:
+        terms.append((out.alpha_y - target.alpha_y) ** 2)
+    return terms
+
+
 def evaluate_loss(
     result: SimulationResult,
     problem: OptimizationProblem,
     requirements: ParsedRequirements,
+    lattice: LatticeDesign | None = None,
+    seed: int = 0,
 ) -> float:
-    """Returns +inf when tracking failed or diverged."""
+    """Returns +inf when tracking failed or diverged.
+
+    The chromaticity-objective path needs the lattice to recompute ξ via
+    three-energy tracking. Older callers that pass only ``requirements`` keep
+    working as long as they aren't using ``target_twiss_and_chromaticity_match``.
+    """
     if result.status != "ok":
         return float("inf")
     out = result.outgoing
@@ -233,18 +257,33 @@ def evaluate_loss(
         target = requirements.target
         if target is None:
             return 0.0
-        terms = []
-        if target.beta_x_m is not None:
-            terms.append(((out.beta_x_m - target.beta_x_m) / target.beta_x_m) ** 2)
-        if target.beta_y_m is not None:
-            terms.append(((out.beta_y_m - target.beta_y_m) / target.beta_y_m) ** 2)
-        if target.alpha_x is not None:
-            terms.append((out.alpha_x - target.alpha_x) ** 2)
-        if target.alpha_y is not None:
-            terms.append((out.alpha_y - target.alpha_y) ** 2)
-        return sum(terms)
+        return sum(_twiss_match_terms(out, target))
     if problem.objective == "minimize_final_beta_sum":
         return float(out.beta_x_m + out.beta_y_m)
+    if problem.objective == "target_twiss_and_chromaticity_match":
+        target = requirements.target
+        if target is None:
+            return 0.0
+        terms = _twiss_match_terms(out, target)
+        if lattice is None:
+            # Caller didn't supply the lattice — skip the chromaticity term
+            # rather than crashing. Sparse pre-eval can still rank attempts
+            # by the Twiss part alone.
+            return sum(terms)
+        from .chromaticity import compute_chromaticity
+
+        chrom = compute_chromaticity(requirements, lattice, seed=seed)
+        if not chrom.well_defined:
+            return float("inf")
+        # Normalize by max(|target|, 0.1) so a target of 0 stays well-scaled
+        # (otherwise dividing by 0 explodes).
+        if target.chromaticity_x is not None and chrom.xi_x is not None:
+            denom = max(abs(target.chromaticity_x), 0.1)
+            terms.append(((chrom.xi_x - target.chromaticity_x) / denom) ** 2)
+        if target.chromaticity_y is not None and chrom.xi_y is not None:
+            denom = max(abs(target.chromaticity_y), 0.1)
+            terms.append(((chrom.xi_y - target.chromaticity_y) / denom) ** 2)
+        return sum(terms)
     raise ValueError(f"Unknown objective {problem.objective!r}")
 
 
@@ -289,7 +328,24 @@ def _describe_target_match(target: TargetTwiss) -> str:
         parts.append(f"α_x → {target.alpha_x:g}")
     if target.alpha_y is not None:
         parts.append(f"α_y → {target.alpha_y:g}")
+    if not parts:
+        return ""
     return "Match target Twiss: " + ", ".join(parts) + "."
+
+
+def _has_chromaticity_target(target: TargetTwiss) -> bool:
+    return target.chromaticity_x is not None or target.chromaticity_y is not None
+
+
+def _describe_chromaticity(target: TargetTwiss) -> str:
+    parts = []
+    if target.chromaticity_x is not None:
+        parts.append(f"ξ_x → {target.chromaticity_x:g}")
+    if target.chromaticity_y is not None:
+        parts.append(f"ξ_y → {target.chromaticity_y:g}")
+    if not parts:
+        return ""
+    return " Correct chromaticity: " + ", ".join(parts) + "."
 
 
 def run_optimization(
@@ -350,7 +406,7 @@ def run_optimization(
     def evaluate_at(params: dict[str, float]) -> float:
         tuned = apply_parameters(lattice, params)
         sim = simulate_design(beam, tuned, seed=seed, num_particles=num_particles)
-        return evaluate_loss(sim, problem, requirements)
+        return evaluate_loss(sim, problem, requirements, lattice=tuned, seed=seed)
 
     initial_params = {k: float(v) for k, v in problem.initial_point.items()}
     record(initial_params, evaluate_at(initial_params))

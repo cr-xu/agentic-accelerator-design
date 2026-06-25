@@ -70,6 +70,11 @@ class TargetTwiss(BaseModel):
     alpha_y: float | None = None
     dispersion_x_m: float | None = None
     dispersion_y_m: float | None = None
+    # Target chromaticity (chromatic beta-beat slope, our ParticleBeam metric).
+    # When set the loss includes a chromaticity term and the optimizer can
+    # drive sextupoles to satisfy it. Common value is 0.0 for full correction.
+    chromaticity_x: float | None = None
+    chromaticity_y: float | None = None
 
 
 class NotesBundle(BaseModel):
@@ -346,7 +351,11 @@ class OptimizationProblem(BaseModel):
     """Search-space + objective derived from a LatticeDesign and ParsedRequirements."""
 
     variables: dict[str, "DesignVariable"]
-    objective: Literal["target_twiss_match", "minimize_final_beta_sum"]
+    objective: Literal[
+        "target_twiss_match",
+        "minimize_final_beta_sum",
+        "target_twiss_and_chromaticity_match",
+    ]
     objective_description: str
     # Variables the planner emitted that we deliberately removed from BO,
     # with the human-readable reason. Today this is only sextupoles whose
