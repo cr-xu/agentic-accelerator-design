@@ -2034,7 +2034,13 @@ function formatTick(v) {
 }
 
 function collectEdits() {
-  const result = {};
+  // Seed from the parsed payload so fields the form doesn't render
+  // (chromaticity_x/y, lattice_topology, ...) survive the round-trip.
+  // Otherwise the parser sets them but the user's Confirm strips them,
+  // and the optimizer silently runs without them.
+  const result = state.lastRequirements
+    ? JSON.parse(JSON.stringify(state.lastRequirements))
+    : {};
   document.querySelectorAll('#requirements-body [data-path]').forEach(el => {
     const path = el.dataset.path;
     const type = el.dataset.type;
@@ -2043,7 +2049,12 @@ function collectEdits() {
       return;
     }
     const raw = el.value.trim();
-    if (raw === '') return;
+    if (raw === '') {
+      // Now that the seed carries values forward, an empty input must
+      // actively clear the seeded value rather than be silently skipped.
+      setByPath(result, path, null);
+      return;
+    }
     if (type === 'number') {
       const num = parseFloat(raw);
       if (Number.isNaN(num)) return;
