@@ -1,10 +1,4 @@
-"""Regression tests for the chromaticity metric.
-
-Several of these are gating tests: a future regression to linear-only
-sextupole tracking (the original broken state) would fail
-``test_sextupole_correction_changes_chromaticity`` instead of silently
-showing ξ ≈ 0 forever.
-"""
+"""Regression tests for the chromaticity metric."""
 
 from __future__ import annotations
 
@@ -53,9 +47,7 @@ def _reqs(
 
 
 def test_drift_only_lattice_has_negligible_chromaticity():
-    """A pure-drift line has no chromatic effect to first order — CRN should
-    make this read as essentially zero. If sample noise dominates here, the
-    metric is useless for everything else."""
+    """A pure-drift line has no chromatic effect to first order; CRN should drive sample noise below the metric's resolution."""
     pytest.importorskip("cheetah")
     lattice = LatticeDesign(
         name="drift",
@@ -70,9 +62,6 @@ def test_drift_only_lattice_has_negligible_chromaticity():
 
 
 def test_pure_fodo_has_finite_natural_chromaticity():
-    """A FODO with no dispersion still has a tiny chromatic signal from
-    the quad focusing scaling. The point is not the sign or magnitude but
-    that the metric is well-defined and finite."""
     pytest.importorskip("cheetah")
     lattice = LatticeDesign(
         name="fodo",
@@ -94,10 +83,7 @@ def test_pure_fodo_has_finite_natural_chromaticity():
 
 
 def test_sextupole_correction_changes_chromaticity():
-    """The gating test: a Sextupole in a dispersive region must measurably
-    change the chromaticity metric vs the same lattice with k2=0. Under
-    the previous tracking_method='linear' override (or any future regression
-    that turns sextupoles into drifts) this would silently read identical."""
+    """Gating test: a sextupole in a dispersive region must measurably change chromaticity vs the same lattice with k2=0, else sextupoles are being tracked as drifts."""
     pytest.importorskip("cheetah")
 
     def lattice(k2: float) -> LatticeDesign:
@@ -120,19 +106,14 @@ def test_sextupole_correction_changes_chromaticity():
     c1 = compute_chromaticity(reqs, lattice(5000.0), seed=7)
 
     assert c0.well_defined and c1.well_defined
-    # |Δξ| > 0.01 is ~10× the empirical noise floor (the drift-only test
-    # shows |ξ| < 1e-3) and represents a real sextupole-driven chromatic
-    # signal that the optimizer can drive. A regression that restores
-    # linear-only sextupole tracking would silently report Δξ ≈ 0.
+    # 0.01 threshold is ~10x the drift-only noise floor (|ξ| < 1e-3).
     delta_xi_x = abs(c1.xi_x - c0.xi_x)
     delta_xi_y = abs(c1.xi_y - c0.xi_y)
     assert max(delta_xi_x, delta_xi_y) > 0.01
 
 
 def test_unstable_cell_returns_well_defined_false():
-    """A wildly over-focused quad makes the perturbed-energy tracks
-    diverge. The metric must report well_defined=False rather than
-    silently emitting nan/inf to the loss path."""
+    """Unstable optics must surface as well_defined=False rather than leak nan/inf into the loss path."""
     pytest.importorskip("cheetah")
     lattice = LatticeDesign(
         name="bad",
@@ -150,7 +131,6 @@ def test_unstable_cell_returns_well_defined_false():
 
 
 def test_seed_determinism():
-    """Same seed → identical chromaticity numbers, same as for simulate_design."""
     pytest.importorskip("cheetah")
     lattice = LatticeDesign(
         name="dispersive",
@@ -174,8 +154,6 @@ def test_seed_determinism():
 
 
 def test_dispatch_records_mode_field():
-    """The mode field flows through unchanged so the reporter / UI can
-    label the metric correctly for the user."""
     pytest.importorskip("cheetah")
     lattice = LatticeDesign(
         name="drift",
@@ -190,8 +168,7 @@ def test_dispatch_records_mode_field():
 
 
 def test_default_num_particles_auto_bumps_for_sextupole_lattices():
-    """A sextupole present should silently raise num_particles to keep the
-    chromatic signal above the second-moment noise floor."""
+    """Sextupole presence must auto-raise num_particles so the chromatic signal stays above the second-moment noise floor."""
     pytest.importorskip("cheetah")
     lattice = LatticeDesign(
         name="x",
@@ -203,9 +180,6 @@ def test_default_num_particles_auto_bumps_for_sextupole_lattices():
         ],
     )
 
-    # Run the metric — we can't directly assert num_particles from outside,
-    # but we can verify it doesn't raise and the result is well-defined.
-    # The 5000-particle bump is exercised inside compute_chromaticity.
     result = compute_chromaticity(_reqs(), lattice, seed=7, delta=DEFAULT_DELTA)
 
     assert result.well_defined

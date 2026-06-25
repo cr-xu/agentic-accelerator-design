@@ -80,9 +80,8 @@ function showThinkingFor(step) {
   showSection(sectionId);
   const body = document.getElementById(bodyId);
   if (!body) return;
-  // If the body already has real content (e.g., the prior attempt's chart in
-  // preeval-body), don't overwrite it with a spinner — let the prior data stay
-  // visible until the next attempt's real data starts streaming in.
+  // Preserve prior attempt's real content (e.g. previous chart) until the next
+  // attempt's data starts streaming in, rather than replacing it with a spinner.
   const first = body.firstElementChild;
   const hasRealContent =
     body.children.length > 0 && !(first && first.classList.contains('thinking-placeholder'));
@@ -94,9 +93,8 @@ function showThinkingFor(step) {
 }
 
 function clearThinkingPlaceholders(step) {
-  // Without `step`, clear all placeholders globally (used on reset paths).
-  // With `step`, only clear the placeholder inside that step's body — so a
-  // step-planner thinking-off event doesn't wipe the step-preeval placeholder.
+  // Scoped to one step's body so a thinking-off event from one step doesn't
+  // wipe another step's still-active placeholder. Omit `step` to clear all.
   if (step) {
     const bodyId = STEP_TO_BODY[step];
     const body = bodyId ? document.getElementById(bodyId) : null;
@@ -292,7 +290,7 @@ function _groupHeaderHTML(group) {
   const promptPreview = group.prompt === '__no_prompt__'
     ? '(no prompt)'
     : group.prompt.length > 100 ? group.prompt.slice(0, 100) + '…' : group.prompt;
-  const latest = group.runs[0]; // sorted by date desc by the server
+  const latest = group.runs[0]; // server returns runs sorted by date desc
   const latestBadge = statusBadge(latest.status);
   const chevron = isExpanded ? '▾' : '▸';
   return `<tr data-group-key="${esc(group.prompt)}" class="run-group-header${isExpanded ? ' expanded' : ''}">
@@ -635,9 +633,6 @@ async function confirmRun() {
   applyMode();
   setRunning(true);
   stepDone('step-parser');
-  // Pre-eval now stands in as the "the pipeline is working" indicator across
-  // the whole design loop — replaces the per-attempt thinking that used to
-  // appear on the Beamline Layout (which only reveals once the winner is in).
   showThinkingFor('step-preeval');
 
   try {
@@ -856,9 +851,8 @@ function connectSSE(runId) {
   src.addEventListener('retry_attempting', e => {
     const data = JSON.parse(e.data);
     state.retryHistory.push(data.prior);
-    // Keep the prior attempt's chart visible until the next attempt's first
-    // sparse iter actually arrives — the lazy reset happens in the
-    // sparse_eval_iter handler when it sees iter index 0.
+    // Lazy reset: keep prior attempt's chart until the next attempt's first
+    // sparse iter actually arrives (handled in sparse_eval_iter at index 0).
     state.sparseResetPending = true;
     showRetryBanner(data.attempt, data.max_attempts, data.prior);
     renderRetryHistory();
@@ -1512,7 +1506,6 @@ function renderSparseEval({ status }) {
 
 function renderPreEvalChromaticity(chrom) {
   state.lastChromaticity = chrom;
-  // Re-render the preeval card so the chromaticity row appears under the verdict.
   renderSparseEval({ status: state.sparseResult ? 'final' : 'live' });
 }
 

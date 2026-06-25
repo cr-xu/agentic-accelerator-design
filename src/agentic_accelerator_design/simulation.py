@@ -7,9 +7,9 @@ import os
 from collections.abc import Mapping
 from typing import Any
 
-# Steer cuBLAS toward a deterministic workspace before any torch/cheetah work
-# imports it; combined with torch.use_deterministic_algorithms below, this is
-# what lets us promise reproducible best_loss within a single host.
+# Must run BEFORE any torch/cheetah import; combined with
+# torch.use_deterministic_algorithms below, gives reproducible best_loss
+# within a single host.
 os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 
 from .models import (
@@ -39,20 +39,16 @@ _C_GeV_per_T_m = 0.299792458
 
 
 class MissingDependencyError(RuntimeError):
-    """Raised when a runtime dependency has not been installed."""
+    pass
 
 
 def beta_loss(beta_x_m: float, beta_y_m: float, target: TargetBeta) -> float:
-    """Return normalized squared beta mismatch for two planes."""
-
     x_error = (beta_x_m - target.beta_x_m) / target.beta_x_m
     y_error = (beta_y_m - target.beta_y_m) / target.beta_y_m
     return x_error * x_error + y_error * y_error
 
 
 def build_simulation_spec(request: DesignRequest) -> SimulationSpec:
-    """Build serializable metadata for the fixed FODO Cheetah lattice."""
-
     template = request.template
     elements = [
         {"type": "Drift", "name": "D1", "length_m": template.drift_length_m},
@@ -83,15 +79,11 @@ def build_simulation_spec(request: DesignRequest) -> SimulationSpec:
 
 
 class FodoSimulation:
-    """Build and evaluate the fixed Cheetah FODO lattice."""
-
     def __init__(self, request: DesignRequest):
         self.request = request
         self.spec = build_simulation_spec(request)
 
     def evaluate(self, parameters: Mapping[str, float]) -> EvaluationResult:
-        """Track the incoming beam and compute beta mismatch."""
-
         try:
             import cheetah
             import torch
@@ -216,7 +208,7 @@ def corrector_field_integral_to_angle(
 
 
 def augment_lattice_units(beam: BeamInput, lattice: LatticeDesign) -> LatticeDesign:
-    """Return a copy of the lattice with both normalized and physical magnet strengths populated on every quad/sext/oct/dipole/solenoid/corrector."""
+    """Fill in whichever of (normalized, physical) magnet strength is missing on each element."""
     total_e = total_energy_eV(beam.particle, beam.energy_eV)
     rho = magnetic_rigidity_T_m(total_e, beam.particle)
     new_elements = []
@@ -302,14 +294,7 @@ def simulate_design(
     seed: int = 0,
     num_particles: int = DEFAULT_NUM_PARTICLES,
 ) -> SimulationResult:
-    """Track BeamInput through the LatticeDesign and return Twiss at every element boundary.
-
-    Uses Cheetah's ParticleBeam with second-order tracking on Sextupoles so
-    chromatic effects are present. `seed` is fed to ``torch.manual_seed`` so
-    same-input simulations are bit-reproducible on the same host (cross-host
-    reproducibility is not guaranteed). `num_particles` controls the ensemble
-    size; verified noise floor at the default is below 0.1% on linear lattices.
-    """
+    """Track BeamInput through the LatticeDesign and return Twiss at every element boundary."""
     try:
         import cheetah
         import torch
@@ -318,8 +303,7 @@ def simulate_design(
             "Simulation requires `cheetah-accelerator`; run `uv sync`."
         ) from exc
 
-    # warn_only=True so ops without a deterministic kernel emit a warning
-    # instead of refusing to run (botorch hits a few of these).
+    # warn_only=True because botorch uses a few ops without a deterministic kernel.
     try:
         torch.use_deterministic_algorithms(True, warn_only=True)
     except RuntimeError, AttributeError:
@@ -338,10 +322,8 @@ def simulate_design(
     eps_x = beam.emittance_x_normalized_m_rad / (beta_rel * gamma)
     eps_y = beam.emittance_y_normalized_m_rad / (beta_rel * gamma)
 
-    # Floor sigma_p so the 6x6 covariance stays positive-definite (Cholesky
-    # is used inside Cheetah's matched-moment sampler). 1e-12 is numerically
-    # zero for any downstream Twiss / sigma reading but keeps the linear-algebra
-    # path well-conditioned.
+    # Floor sigma_p so the 6x6 covariance stays positive-definite for Cheetah's
+    # Cholesky-based sampler; 1e-12 is numerically negligible downstream.
     sigma_p_floor = max(float(beam.energy_spread), 1.0e-12)
     incoming = cheetah.ParticleBeam.from_twiss(
         num_particles=num_particles,
@@ -434,9 +416,8 @@ def _build_cheetah_element(
                 el.gradient2_T_per_m2, total_energy_eV_, particle
             )
         )
-        # Use Cheetah's default 'second_order' tracking so sextupole k2 actually
-        # affects the beam — at linear order a Sextupole is a drift, which is
-        # why earlier runs saw zero chromatic correction no matter the k2.
+        # At linear order a Sextupole is a drift; rely on Cheetah's default
+        # second-order tracking so k2 actually affects the beam.
         return (
             cheetah.Sextupole(length=L, k2=torch.tensor(k2), name=name),
             None,
@@ -524,10 +505,8 @@ def _twiss_point(beam: Any, s: float) -> TwissPoint:
 
 
 def _safe_dispersion(beam: Any, attr: str) -> float:
-    """Read per-attribute dispersion from a Cheetah beam; ParticleBeam exposes
-    it as a sample moment, ParameterBeam as the matrix entry. Either way,
-    nan/inf collapses to 0.0 — better to drop the dispersion than poison the
-    downstream chromaticity metric with a junk value."""
+    # Collapse nan/inf to 0.0 rather than poisoning downstream chromaticity
+    # metrics; ParticleBeam exposes it as a sample moment and can return junk.
     value = getattr(beam, attr, None)
     if value is None:
         return 0.0

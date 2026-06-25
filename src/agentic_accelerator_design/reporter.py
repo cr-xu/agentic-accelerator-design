@@ -49,7 +49,6 @@ def generate_report(
     sparse_verdict: SparseVerdict | None = None,
     chromaticity: Chromaticity | None = None,
 ) -> ReportOutput:
-    """Return {name, report} for the pipeline's Results card via the LLM."""
     client = completion_client or _load_litellm_completion()
     response = client(
         model=config.litellm_model,
@@ -183,7 +182,6 @@ def judge_sparse_eval(
     completion_client: CompletionClient | None = None,
     chromaticity: Chromaticity | None = None,
 ) -> SparseVerdict:
-    """LLM verdict on whether the sparse pre-eval shows a tunable lattice."""
     client = completion_client or _load_litellm_completion()
     response = client(
         model=config.litellm_model,
@@ -243,8 +241,6 @@ def _build_sparse_verdict_prompt(
 
 
 class LiteLLMReporter:
-    """Generate a concise report from a result record using LiteLLM."""
-
     def __init__(self, completion_client: CompletionClient | None = None):
         self._completion_client = completion_client
 
@@ -275,7 +271,7 @@ class LiteLLMReporter:
 def _load_litellm_completion() -> CompletionClient:
     try:
         from litellm import completion
-    except ImportError as exc:  # pragma: no cover - depends on uv sync.
+    except ImportError as exc:  # pragma: no cover
         raise MissingDependencyError(
             "LLM reporting requires `litellm`; run `uv sync`."
         ) from exc

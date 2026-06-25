@@ -202,15 +202,12 @@ def test_build_optimization_problem_blends_one_sided_planner_bound_with_physics(
     problem = build_optimization_problem(lattice, _requirements())
 
     var = problem.variables["QF.k1_1_per_m2"]
-    assert var.lower == 1.0  # planner-supplied
-    assert var.upper == pytest.approx(30.0 / (1.0e9 / 2.99792458e8))  # physics
+    assert var.lower == 1.0
+    assert var.upper == pytest.approx(30.0 / (1.0e9 / 2.99792458e8))
     assert var.bound_source == "physics-default"
 
 
 def test_build_optimization_problem_widens_physics_bounds_to_include_initial():
-    # A 1 GeV electron with a quad initial of k1=50 sits well outside the
-    # physics-default range (~±9); the optimizer should still accept it by
-    # widening the bounds instead of refusing the lattice.
     lattice = LatticeDesign(
         name="L",
         elements=[Quadrupole(name="QF", length_m=0.2, k1_1_per_m2=50.0)],
@@ -224,8 +221,7 @@ def test_build_optimization_problem_widens_physics_bounds_to_include_initial():
 
 
 def test_build_optimization_problem_raises_when_no_field_is_tunable():
-    # Cavity has no physics-default fallback; without planner bounds it stays
-    # fixed. A cavity-only lattice should refuse to optimize.
+    # Cavity has no physics-default fallback; without planner bounds it stays fixed.
     lattice = LatticeDesign(
         name="L",
         elements=[
@@ -479,18 +475,15 @@ def test_evaluate_loss_returns_inf_when_simulation_failed():
 
 
 def test_evaluate_loss_chromaticity_path_skips_chrom_when_lattice_omitted():
-    """If the lattice arg is None we can't recompute ξ — but we shouldn't
-    crash either. The function falls back to the Twiss term alone, which is
-    what the sparse pre-eval contender check at server.py:_is_contender wants."""
+    """Without a lattice the chromaticity term must be skipped, not crash."""
     pytest.importorskip("cheetah")
     lattice = _two_quad_lattice()
     target = TargetTwiss(beta_x_m=5.0, beta_y_m=5.0, chromaticity_x=0.0)
     reqs = _requirements(target=target)
     problem = build_optimization_problem(lattice, reqs)
 
-    # Synthesize a "perfect Twiss" result so the Twiss term is zero — the
-    # only remaining contribution would be chromaticity, but with lattice=None
-    # we must not even attempt to compute it.
+    # Perfect-Twiss result so the Twiss term is zero; any non-zero loss would
+    # mean chromaticity was computed despite lattice=None.
     on_target = SimulationResult(
         status="ok",
         incoming=_twiss(5.0, 5.0),
@@ -499,14 +492,12 @@ def test_evaluate_loss_chromaticity_path_skips_chrom_when_lattice_omitted():
         total_length_m=1.0,
     )
 
-    # No lattice = chromaticity term is silently skipped, loss == twiss part.
     loss = evaluate_loss(on_target, problem, reqs)
     assert loss == pytest.approx(0.0)
 
 
 def test_evaluate_loss_chromaticity_path_returns_inf_on_unstable_lattice():
-    """If the chromaticity computation reports well_defined=False, the loss
-    must be +inf so BO drops that point."""
+    """A simulation failure must propagate as +inf so BO drops the point."""
     pytest.importorskip("cheetah")
     bad_lattice = LatticeDesign(
         name="bad",
@@ -524,8 +515,6 @@ def test_evaluate_loss_chromaticity_path_returns_inf_on_unstable_lattice():
     target = TargetTwiss(beta_x_m=5.0, chromaticity_x=0.0)
     reqs = _requirements(target=target)
     problem = build_optimization_problem(bad_lattice, reqs)
-    # The sim itself fails on this lattice, so first check evaluate_loss handles
-    # the failure cleanly via the upstream sim_result.status check.
     failed = SimulationResult(
         status="failed",
         incoming=_twiss(5.0, 5.0),
@@ -617,13 +606,8 @@ def test_run_optimization_finds_lower_loss_than_initial():
 
 
 def test_run_optimization_seed_lands_in_xopt_training_data():
-    """Regression: a 3-quad triplet with physics-default wide bounds + a
-    decent seed used to leave Xopt stuck at the initial loss because the
-    GP never saw the seed (it only saw random_evaluate samples, which at
-    wide bounds often diverge and confuse the noise model). The fix in
-    optimization.py adds the seed to xopt.data before BO. This test asserts
-    the optimizer can actually find improvements from a planner seed when
-    the bounds are wide."""
+    """Regression: with wide physics-default bounds, the planner seed must reach
+    Xopt's training data, otherwise BO stays stuck at the initial loss."""
     lattice = LatticeDesign(
         name="triplet",
         elements=[
@@ -681,10 +665,6 @@ def test_run_optimization_seed_lands_in_xopt_training_data():
 
     assert result.status == "ok"
     assert result.best_loss is not None
-    # The seed loss for this triplet at k1=±1 is ~tens; with the seed in
-    # Xopt's training data and a non-trivial BO budget, the optimizer must
-    # find at least SOME improvement. The buggy behavior was best == initial
-    # to many decimal places.
     assert result.best_loss < result.initial_loss
 
 
@@ -793,8 +773,7 @@ def _twiss_at(s: float, eta_x: float = 0.0) -> TwissPoint:
 
 
 def test_prune_drops_sextupole_in_nondispersive_region():
-    """A sextupole sitting in a drift-only region must be removed from BO
-    variables — its k2 cannot affect chromaticity at zero dispersion."""
+    """A sextupole at zero dispersion cannot affect chromaticity, so prune it."""
     lattice = LatticeDesign(
         name="x",
         elements=[
@@ -820,7 +799,6 @@ def test_prune_drops_sextupole_in_nondispersive_region():
     problem = build_optimization_problem(lattice, _requirements())
     assert "SF.k2_1_per_m3" in problem.variables
 
-    # Dispersion zero everywhere — sextupole is decorative.
     simulation = SimulationResult(
         status="ok",
         incoming=_twiss_at(0.0, eta_x=0.0),
@@ -837,7 +815,6 @@ def test_prune_drops_sextupole_in_nondispersive_region():
 
 
 def test_prune_keeps_sextupole_at_dispersive_location():
-    """A sextupole in a region with real dispersion must stay tunable."""
     lattice = LatticeDesign(
         name="x",
         elements=[
@@ -874,8 +851,7 @@ def test_prune_keeps_sextupole_at_dispersive_location():
 
 
 def test_build_optimization_problem_picks_chromaticity_objective_when_targeted():
-    """A target with chromaticity_x set must promote the objective to the
-    chromaticity-aware variant; otherwise BO has no signal to drive ξ."""
+    """A chromaticity target must promote the objective to the ξ-aware variant."""
     lattice = _two_quad_lattice()
     target = TargetTwiss(beta_x_m=5.0, chromaticity_x=0.0)
     problem = build_optimization_problem(lattice, _requirements(target=target))
@@ -893,8 +869,7 @@ def test_build_optimization_problem_keeps_plain_twiss_objective_when_no_chromati
 
 
 def test_prune_refuses_to_empty_variable_list():
-    """If pruning would leave zero variables, leave the problem alone — better
-    to BO a useless surface than crash downstream callers."""
+    """Pruning to zero variables would crash downstream callers, so leave them."""
     lattice = LatticeDesign(
         name="x",
         elements=[
@@ -921,4 +896,4 @@ def test_prune_refuses_to_empty_variable_list():
     )
     pruned = prune_nondispersive_sextupoles(problem, lattice, simulation)
 
-    assert "SF.k2_1_per_m3" in pruned.variables  # left alone
+    assert "SF.k2_1_per_m3" in pruned.variables

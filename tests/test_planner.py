@@ -276,7 +276,7 @@ def test_design_lattice_with_constraint_retry_returns_first_design_when_complian
 
     assert violations == []
     assert len(design.elements) == 2
-    assert call_count["n"] == 1  # no retry needed
+    assert call_count["n"] == 1
 
 
 def test_design_lattice_with_constraint_retry_re_calls_when_first_design_violates():
@@ -311,7 +311,6 @@ def test_design_lattice_with_constraint_retry_re_calls_when_first_design_violate
 
     def fake_completion(**kwargs):
         call_count["n"] += 1
-        # First call non-compliant, second call compliant.
         payload = bad_design if call_count["n"] == 1 else good_design
         return {"choices": [{"message": {"content": json.dumps(payload)}}]}
 
@@ -321,7 +320,7 @@ def test_design_lattice_with_constraint_retry_re_calls_when_first_design_violate
 
     assert violations == []
     assert len(design.elements) == 2
-    assert call_count["n"] == 2  # one retry consumed
+    assert call_count["n"] == 2
 
 
 def test_design_lattice_with_constraint_retry_surfaces_unresolved_violations():
@@ -354,7 +353,7 @@ def test_design_lattice_with_constraint_retry_surfaces_unresolved_violations():
     )
 
     assert design is not None
-    assert violations  # the wrapper returns the latest violation list
+    assert violations
 
 
 def test_extract_json_plain_text():

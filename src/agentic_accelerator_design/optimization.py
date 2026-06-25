@@ -31,12 +31,7 @@ from .simulation import (
 
 
 class TunableField(NamedTuple):
-    """One tunable field on an element class.
-
-    `conjugate` names the paired physical/normalized field that must be cleared
-    when this one is overwritten so a stale value from the other representation
-    doesn't leak into simulation.
-    """
+    """`conjugate` is the paired physical/normalized field cleared on overwrite so a stale value from the other representation can't leak into simulation."""
 
     name: str
     conjugate: str | None = None
@@ -72,11 +67,7 @@ def _magnetic_rigidity_T_m(beam: BeamInput) -> float:
 def _physics_bounds(
     field_name: str, kind: str, beam: BeamInput
 ) -> tuple[float, float] | None:
-    """Conservative tunable range derived from beam rigidity and nominal hardware limits.
-
-    Returns None when no defensible default exists for this (kind, field) and the
-    optimizer should leave the field fixed unless the planner emits bounds.
-    """
+    """Conservative tunable range from beam rigidity × nominal hardware limits; None when no defensible default exists for this (kind, field)."""
     brho = _magnetic_rigidity_T_m(beam)
     if brho <= 0:
         return None
@@ -99,8 +90,7 @@ def _physics_bounds(
 def build_optimization_problem(
     lattice: LatticeDesign, requirements: ParsedRequirements
 ) -> OptimizationProblem:
-    """Emit one Xopt variable per tunable field. Planner-emitted bounds win;
-    otherwise fall back to a physics-derived range from beam rigidity."""
+    """Planner-emitted bounds win; otherwise fall back to a physics-derived range from beam rigidity."""
     variables: dict[str, DesignVariable] = {}
     for el in lattice.elements:
         for field in TUNABLE_FIELDS.get(el.kind, ()):
@@ -124,8 +114,8 @@ def build_optimization_problem(
                 upper = float(planner_hi) if planner_hi is not None else phys_hi
                 source = "physics-default"
             initial = float(value)
-            # Safety net: a planner-chosen initial outside the physics range
-            # widens the bounds rather than rejecting the lattice.
+            # A planner-chosen initial outside the physics range widens the
+            # bounds rather than rejecting the lattice.
             lower = min(lower, initial)
             upper = max(upper, initial)
             variables[f"{el.name}.{field.name}"] = DesignVariable(
@@ -163,26 +153,18 @@ def prune_nondispersive_sextupoles(
     """Drop Sextupole k2 variables whose element sits at |η_x| < threshold.
 
     A sextupole's chromatic kick scales as ``k2 · η_x``, so at zero dispersion
-    its k2 has no effect on the loss surface and BO would just thrash. We
-    move the variable from ``variables`` into ``variables_skipped`` with the
-    reason recorded so the UI can surface it.
-
-    Caller should run one ``simulate_design`` on the planner's lattice first;
-    we look up dispersion at each sextupole's mid-point from ``per_element``.
+    its k2 has no effect on the loss surface and BO would just thrash.
     """
     if simulation.status != "ok" or not simulation.per_element:
         return problem
-    # per_element[i] is the Twiss BEFORE element i (i=0 is the incoming beam);
-    # per_element[i+1] is AFTER element i. The dispersion seen by element i
-    # is best estimated as the mean of those two endpoints.
+    # per_element has len(elements)+1 entries: points[i] is BEFORE element i,
+    # points[i+1] is AFTER. Take the mean to estimate η_x at the element.
     points = simulation.per_element
     dropped: dict[str, str] = dict(problem.variables_skipped)
     new_variables = dict(problem.variables)
     for i, el in enumerate(lattice.elements):
         if el.kind != "sextupole":
             continue
-        # i indexes into the lattice; per_element has len(elements)+1 entries
-        # (points[i] is BEFORE element i, points[i+1] is AFTER).
         before = points[i] if i < len(points) else points[-1]
         after = points[i + 1] if (i + 1) < len(points) else points[-1]
         eta_x = 0.5 * (before.dispersion_x_m + after.dispersion_x_m)
@@ -197,8 +179,7 @@ def prune_nondispersive_sextupoles(
                         "affect chromaticity here."
                     )
     if not new_variables:
-        # If pruning removed every tunable variable, leave the original
-        # problem alone — better to BO a useless surface than crash.
+        # Better to BO a useless surface than crash the run.
         return problem
     return problem.model_copy(
         update={"variables": new_variables, "variables_skipped": dropped}
@@ -208,7 +189,6 @@ def prune_nondispersive_sextupoles(
 def apply_parameters(
     lattice: LatticeDesign, params: Mapping[str, float]
 ) -> LatticeDesign:
-    """Return a copy of the lattice with any matching tunable-field values overwritten."""
     new_elements = []
     for el in lattice.elements:
         updates: dict[str, Any] = {}
@@ -244,12 +224,7 @@ def evaluate_loss(
     lattice: LatticeDesign | None = None,
     seed: int = 0,
 ) -> float:
-    """Returns +inf when tracking failed or diverged.
-
-    The chromaticity-objective path needs the lattice to recompute ξ via
-    three-energy tracking. Older callers that pass only ``requirements`` keep
-    working as long as they aren't using ``target_twiss_and_chromaticity_match``.
-    """
+    """Returns +inf when tracking failed or diverged. The chromaticity objective needs ``lattice`` to recompute ξ via three-energy tracking."""
     if result.status != "ok":
         return float("inf")
     out = result.outgoing
@@ -266,17 +241,13 @@ def evaluate_loss(
             return 0.0
         terms = _twiss_match_terms(out, target)
         if lattice is None:
-            # Caller didn't supply the lattice — skip the chromaticity term
-            # rather than crashing. Sparse pre-eval can still rank attempts
-            # by the Twiss part alone.
             return sum(terms)
         from .chromaticity import compute_chromaticity
 
         chrom = compute_chromaticity(requirements, lattice, seed=seed)
         if not chrom.well_defined:
             return float("inf")
-        # Normalize by max(|target|, 0.1) so a target of 0 stays well-scaled
-        # (otherwise dividing by 0 explodes).
+        # Floor the denominator at 0.1 so a target of 0 stays well-scaled.
         if target.chromaticity_x is not None and chrom.xi_x is not None:
             denom = max(abs(target.chromaticity_x), 0.1)
             terms.append(((chrom.xi_x - target.chromaticity_x) / denom) ** 2)
@@ -297,13 +268,12 @@ def problem_to_xopt_vocs(problem: OptimizationProblem) -> dict[str, Any]:
 
 
 def suggest_budget(problem: OptimizationProblem) -> int:
-    """Default total evaluation count when the user didn't specify one."""
     n = len(problem.variables)
     return max(20, min(100, 10 * n))
 
 
 def split_budget(total: int) -> tuple[int, int]:
-    """Split a total budget into (random_evaluations, bayes_evaluations). Reserves 1 for the planner's initial point so 1 + random + bayes == total."""
+    """Reserves 1 slot for the planner's initial point so 1 + random + bayes == total."""
     total = max(4, total)
     remaining = total - 1
     random = max(2, remaining // 5)
@@ -360,12 +330,7 @@ def run_optimization(
     stop_event: threading.Event | None = None,
     num_particles: int = DEFAULT_NUM_PARTICLES,
 ) -> OptimizationResult:
-    """Run Xopt over `problem`; iteration 0 is always the planner's initial design.
-
-    `seed` is reused for every per-evaluation simulation so the particle
-    realization is fixed across BO steps — without that the BO surface picks
-    up sampling noise that masks the real signal.
-    """
+    """`seed` is reused for every per-evaluation simulation so the particle realization is fixed across BO steps; otherwise sampling noise drowns the real signal in the BO surface."""
     state: dict[str, Any] = {
         "i": 0,
         "best_loss": float("inf"),
@@ -436,9 +401,8 @@ def run_optimization(
             loss = evaluate_at(params)
             record(params, loss)
             # Clip divergent/NaN losses to a large-but-finite ceiling so the GP
-            # noise model stays coherent. The earlier 1e30 clamp drowned out
-            # variance among merely-bad random samples and prevented EI from
-            # locating the seed's basin when random_evaluate hit wild k values.
+            # noise model stays coherent — a huge clamp drowns out variance
+            # among merely-bad samples and prevents EI from locating the basin.
             return {"loss": float(loss) if math.isfinite(loss) else 1.0e6}
 
         vocs = VOCS(**problem_to_xopt_vocs(problem))
@@ -447,9 +411,8 @@ def run_optimization(
         xopt = Xopt(generator=generator, evaluator=evaluator_obj, vocs=vocs)
         _seed_generator(generator, seed)
 
-        # Push the planner's seed point into Xopt's training data BEFORE BO
-        # starts. Without this, Xopt's GP starts empty and EI can never locate
-        # the seed's basin.
+        # Seed Xopt's training data with the planner's initial point — without
+        # this the GP starts empty and EI can never locate the seed's basin.
         seed_loss_recorded = state["best_loss"]
         if math.isfinite(seed_loss_recorded):
             try:
@@ -463,16 +426,12 @@ def run_optimization(
             except Exception:
                 pass
 
-        # Replace Xopt's random_evaluate with PERTURBED-SEED exploration: N
-        # samples drawn from a Gaussian centered on the planner's seed,
-        # clamped to bounds. Random sampling across wide physics-default
-        # bounds (e.g. k1 ∈ [-9, 9] for a 1 GeV quad) tends to land in
-        # divergent regions where the simulation blows up; the loss gets
-        # clamped to 1e6 and the GP variance becomes dominated by
-        # catastrophe, preventing EI from refining around the seed.
-        # Local perturbations give the GP useful gradient information near
-        # the known-good basin while letting BO's acquisition function
-        # explore further out from there.
+        # Perturbed-seed exploration instead of uniform random_evaluate:
+        # random sampling across wide physics-default bounds (k1 ∈ [-9, 9]
+        # for a 1 GeV quad) lands in divergent regions where the loss clamps
+        # to 1e6 and GP variance becomes dominated by catastrophe. Local
+        # Gaussian perturbations give the GP useful gradient info near the
+        # known-good basin while EI still explores further out.
         try:
             import numpy as _np
 
@@ -488,7 +447,6 @@ def run_optimization(
             if random_evaluations > 0:
                 xopt.evaluate_data(perturbed)
         except Exception:
-            # Fallback: original random_evaluate behavior.
             xopt.random_evaluate(random_evaluations)
 
         try:
@@ -537,8 +495,6 @@ def _sanitize_loss(loss: float | None) -> float | None:
 
 
 def build_optimization_spec(request: DesignRequest) -> OptimizationSpec:
-    """Build an Xopt Expected Improvement config for beta matching."""
-
     vocs = {
         "variables": {
             name: [variable.lower, variable.upper]
@@ -561,8 +517,6 @@ def build_optimization_spec(request: DesignRequest) -> OptimizationSpec:
 
 
 class XoptRunner:
-    """Run the v1 optimization using Xopt."""
-
     def run(
         self,
         request: DesignRequest,

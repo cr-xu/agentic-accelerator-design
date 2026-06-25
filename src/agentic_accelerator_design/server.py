@@ -1,7 +1,4 @@
-"""Web server for the Agentic Accelerator Design dashboard.
-
-Start with:  aad serve --port 8080 --runs-dir runs/
-"""
+"""Web server for the Agentic Accelerator Design dashboard."""
 
 from __future__ import annotations
 
@@ -131,28 +128,16 @@ class Run:
         self.tuned_simulation: SimulationResult | None = None
         self.report_name: str | None = None
         self.retry_history: list[RetryAttempt] = []
-        # Backstop against runaway re-planning. The verdict LLM controls early
-        # exit via SparseVerdict.should_retry; this is only the safety ceiling.
+        # Backstop against runaway re-planning; verdict LLM controls early exit.
         self.max_retries: int = 24
-        # Diminishing-returns cap: end the design loop once this many
-        # consecutive attempts fail to improve best_sparse_loss. Triggers
-        # well before max_retries when the LLM keeps proposing topologies
-        # that don't beat what we already have.
         self.max_no_improvement_streak: int = 4
-        # Lowest-sparse-loss design across all loop attempts. When the loop
-        # ends, the winning lattice (not necessarily the most recent attempt)
-        # is what we hand off to the full optimization.
         self.best_lattice: LatticeDesign | None = None
         self.best_simulation: SimulationResult | None = None
         self.best_sparse_result: OptimizationResult | None = None
         self.best_sparse_verdict: SparseVerdict | None = None
         self.best_sparse_loss: float | None = None
         self.best_attempt_index: int | None = None
-        # Set once the design loop emits its candidate_history_final event so
-        # the finally-block backstop doesn't double-push on normal exit.
         self._history_finalized: bool = False
-        # Chromaticity of the planner's initial lattice (computed once per
-        # design attempt for the verdict LLM) and of the tuned best solution.
         self.chromaticity: Chromaticity | None = None
         self.tuned_chromaticity: Chromaticity | None = None
 
@@ -166,7 +151,7 @@ class Run:
         self._loop.call_soon_threadsafe(self._close)
 
     def subscribe(self) -> asyncio.Queue[dict | None]:
-        """Replays buffered history so late subscribers don't miss early events."""
+        """Replay buffered history so late subscribers don't miss early events."""
         q: asyncio.Queue[dict | None] = asyncio.Queue()
         for event in self._history:
             q.put_nowait(event)
@@ -397,7 +382,7 @@ def _run_pipeline(run: Run, prefilled: ParsedRequirements | None) -> None:
 
 
 def _save_artifact(run: Run, filename: str, payload) -> None:
-    """Write one artifact to runs/<run_id>/<filename>; payload is str or JSON-serializable."""
+    """Write one artifact; payload is str or JSON-serializable."""
     run_dir = _runs_dir / run.run_id
     run_dir.mkdir(parents=True, exist_ok=True)
     path = run_dir / filename
@@ -408,13 +393,8 @@ def _save_artifact(run: Run, filename: str, payload) -> None:
 
 
 def _finalize_run(run: Run, error: str | None) -> None:
-    """Write the result.json index that /api/runs reads.
-
-    Parse-only runs (the user clicked Run but never Confirm) don't get
-    persisted — they're drafts that shouldn't pollute Past Runs. A real
-    run is one where the user confirmed parsed requirements OR the pipeline
-    crashed AFTER confirmation, in which case confirmed_requirements is set.
-    """
+    """Write the result.json index that /api/runs reads."""
+    # Parse-only drafts (no user confirmation) are not persisted.
     if run.confirmed_requirements is None:
         return
     artifacts: dict[str, str] = {"prompt": "prompt.txt"}
@@ -506,19 +486,9 @@ def _design_step(run: Run) -> None:
 
 
 def _design_loop(run: Run) -> bool:
-    """Run design → simulate → preeval up to max_retries+1 times.
-
-    The LLM verdict drives the loop: when feasible AND should_retry, we record
-    this attempt as a candidate and try again to find something better; when
-    feasible AND not should_retry, we stop and use the best-loss lattice seen;
-    when infeasible AND should_retry, we re-plan; when infeasible AND not
-    should_retry, the LLM has declared the requirements unsalvageable and we
-    stop. Across all attempts we track the one with the lowest sparse-pass
-    best_loss and hand THAT lattice to the full optimization, even if it
-    wasn't the most recent attempt.
-
-    Returns True iff the loop ended with a feasible winner.
-    """
+    """Run design → simulate → preeval until the verdict LLM declares done or
+    the no-improvement / max-retries ceiling is hit. Returns True iff the loop
+    ended with a feasible winner."""
     max_attempts = run.max_retries + 1
     no_improvement_streak = 0
     try:
@@ -564,16 +534,15 @@ def _design_loop(run: Run) -> bool:
                     continue
                 return _finalize_winner(run)
 
-            # Sparse eval pass first (no LLM judge yet).
             if not _run_sparse_pass(run):
                 return _finalize_winner(run)
 
             sparse = run.sparse_eval_result
             sparse_loss = sparse.best_loss if sparse is not None else None
 
-            # E: skip the LLM judge when this attempt clearly can't be the
-            # winner. We still record it as a candidate and the loop continues,
-            # but we don't burn an LLM call asking about an obvious loser.
+            # Skip the LLM judge when this attempt clearly can't win — saves a
+            # call on an obvious loser without removing it from the candidate
+            # history.
             best_before = run.best_sparse_loss
             if _is_contender(sparse_loss, best_before):
                 verdict = _judge_via_llm(run)
@@ -605,7 +574,6 @@ def _design_loop(run: Run) -> bool:
                 sparse_best_loss=sparse_loss,
             )
 
-            # B: track consecutive attempts that don't improve the best loss.
             if improved:
                 no_improvement_streak = 0
             else:
@@ -618,13 +586,9 @@ def _design_loop(run: Run) -> bool:
                 return _finalize_winner(run)
             if attempt >= max_attempts or run.stop_event.is_set():
                 return _finalize_winner(run)
-            # Continue to next attempt looking for a feasible (or better) design.
     finally:
-        # Always push the final candidate history so the frontend can hide the
-        # retry banner reliably. If an exception escapes mid-iteration (e.g. the
-        # planner's LLM call crashes), the loop never reaches a _finalize_winner
-        # return — without this finally block the UI would be stuck on
-        # "Attempt N of 25" forever.
+        # On exception mid-iteration the loop never reaches _finalize_winner;
+        # without this push the UI would be stuck on "Attempt N of 25".
         if not getattr(run, "_history_finalized", False):
             _persist_retry_history(run)
             if run.retry_history:
@@ -666,16 +630,12 @@ def _record_attempt(
 
 
 def _update_best_if_better(run: Run, attempt: int, sparse_loss: float | None) -> bool:
-    """Track the best attempt seen across the loop.
+    """Track the best attempt across the loop. Returns True iff this attempt
+    became the new winner.
 
-    Preference order: feasible always beats infeasible, regardless of loss
-    (we'd rather optimize a feasible design that scored badly than a tightly-
-    converged infeasible one). Within the same feasibility class, lower
-    sparse_loss wins. With no comparable loss, the earliest attempt with a
-    valid lattice wins so we always have *something* to hand downstream.
-
-    Returns True iff this attempt became the new winner (caller uses this to
-    reset the no-improvement streak counter).
+    Preference order: feasible always beats infeasible (a feasible design that
+    scored badly is more useful downstream than a tightly-converged infeasible
+    one); within the same feasibility class, lower sparse_loss wins.
     """
     if run.lattice_design is None:
         return False
@@ -691,7 +651,6 @@ def _update_best_if_better(run: Run, attempt: int, sparse_loss: float | None) ->
     elif (not new_feasible) and cur_feasible:
         should_update = False
     else:
-        # Same feasibility class — compare losses.
         if sparse_loss is None:
             should_update = False
         elif run.best_sparse_loss is None or sparse_loss < run.best_sparse_loss:
@@ -710,9 +669,9 @@ def _update_best_if_better(run: Run, attempt: int, sparse_loss: float | None) ->
 
 
 def _finalize_winner(run: Run) -> bool:
-    """Restore the winning lattice/simulation/sparse data as the run's active
-    state and persist the candidate history. Returns True iff the winner is a
-    feasible lattice ready for full optimization."""
+    """Promote the winning lattice/simulation/sparse data to active state and
+    persist the candidate history. Returns True iff the winner is a feasible
+    lattice ready for full optimization."""
     _persist_retry_history(run)
     if run.retry_history:
         run.push(
@@ -758,9 +717,8 @@ def _finalize_winner(run: Run) -> bool:
             "sparse_best_loss": run.best_sparse_loss,
         },
     )
-    # Reveal the Beamline Layout only now, with the winning lattice — the
-    # per-attempt designs aren't shown so the diagram represents "the chosen
-    # design" rather than "whatever just got tried".
+    # The Beamline Layout shows the chosen design, not the latest attempt, so
+    # we reveal it only once the winner is known.
     run.push("section", {"id": "sec-lattice"})
     run.push("lattice", run.best_lattice.model_dump(mode="json"))
     if winner_changed and run.best_simulation is not None:
@@ -777,11 +735,9 @@ def _finalize_winner(run: Run) -> bool:
                 "verdict": run.best_sparse_verdict.model_dump(mode="json"),
             },
         )
-    # Rebuild the optimization problem from the winning lattice so the budget
-    # and optimizer steps tune the right variable names. Without this the
-    # problem reflects the LAST-iterated lattice (which may be a non-winner),
-    # and apply_parameters writes to magnets that don't exist on the displayed
-    # lattice — Xopt then runs for N evals making zero progress.
+    # Rebuild the optimization problem against the winning lattice; otherwise
+    # variable names reference the last-iterated lattice and apply_parameters
+    # writes to non-existent magnets.
     if run.lattice_design is not None and run.confirmed_requirements is not None:
         try:
             problem = build_optimization_problem(
@@ -839,13 +795,8 @@ def _simulation_step(run: Run) -> None:
 
 
 def _run_sparse_pass(run: Run) -> bool:
-    """Build the optimization problem and run 5 quick evaluations on the
-    current lattice. Sets run.optimization_problem and run.sparse_eval_result.
-
-    Returns True iff the pass produced a sparse_eval_result that downstream
-    can use (the lattice was tunable and sim ok); False if it skipped early
-    (sim failed, no tunable elements, stop event).
-    """
+    """Build the optimization problem and run 5 quick evaluations. Returns
+    True iff downstream got a usable sparse_eval_result."""
     assert run.confirmed_requirements is not None
     assert run.lattice_design is not None
     if run.simulation_result is None or run.simulation_result.status != "ok":
@@ -859,9 +810,8 @@ def _run_sparse_pass(run: Run) -> bool:
         run.push("step", {"step": "step-preeval", "status": "skipped"})
         run.push("preeval_skipped", {"reason": str(exc)})
         return False
-    # Prune sextupoles whose chromatic kick is zero by construction (the
-    # planner placed them outside any dispersive region). The Twiss data
-    # from _simulation_step already includes per-element dispersion.
+    # Drop sextupoles with zero chromatic kick by construction (placed outside
+    # any dispersive region) so Xopt doesn't waste evals on dead variables.
     if run.simulation_result is not None:
         problem = prune_nondispersive_sextupoles(
             problem, run.lattice_design, run.simulation_result
@@ -902,14 +852,11 @@ def _run_sparse_pass(run: Run) -> bool:
 
 
 def _judge_via_llm(run: Run) -> SparseVerdict | None:
-    """Call the LLM judge with the current sparse_eval_result. Returns None
-    on judge error (caller decides what to do)."""
+    """Call the LLM judge with the current sparse_eval_result; returns None on
+    judge error."""
     assert run.confirmed_requirements is not None
     assert run.lattice_design is not None
     assert run.sparse_eval_result is not None
-    # Only compute chromaticity when it's relevant — either the user asked
-    # for a chromaticity target, or the planner placed sextupoles. Avoids 3x
-    # tracking cost on every plain Twiss-match retry.
     chrom = _maybe_compute_chromaticity(run)
     run.chromaticity = chrom
     if chrom is not None:
@@ -948,16 +895,13 @@ def _maybe_compute_chromaticity(run: Run) -> Chromaticity | None:
             run.confirmed_requirements, run.lattice_design, seed=run.seed
         )
     except Exception:
-        # Chromaticity is advisory context for the verdict LLM; never let it
-        # crash the pipeline if Cheetah barfs on a pathological lattice.
+        # Advisory context for the verdict LLM; never crash the pipeline.
         return None
 
 
 def _is_contender(sparse_loss: float | None, best_so_far: float | None) -> bool:
-    """An attempt is a contender (worth asking the LLM about) when there's
-    no baseline yet OR its sparse loss is within 20% of the best-so-far.
-    Clearly-worse attempts get a synthesized verdict to save the LLM call —
-    they aren't going to win anyway."""
+    """True when this attempt is worth asking the LLM about: no baseline yet,
+    or sparse loss is within 20% of the best-so-far."""
     if best_so_far is None:
         return True
     if sparse_loss is None:
@@ -966,7 +910,6 @@ def _is_contender(sparse_loss: float | None, best_so_far: float | None) -> bool:
 
 
 def _record_verdict_and_pushes(run: Run, verdict: SparseVerdict) -> None:
-    """Persist the verdict to disk and push the preeval_done SSE event."""
     assert run.sparse_eval_result is not None
     run.sparse_verdict = verdict
     _save_artifact(run, "sparse_verdict.json", verdict.model_dump(mode="json"))
@@ -984,10 +927,8 @@ def _record_verdict_and_pushes(run: Run, verdict: SparseVerdict) -> None:
 
 
 def _sparse_eval_step(run: Run) -> bool:
-    """Standalone wrapper kept for direct testing — runs the sparse pass AND
-    judges via the LLM. _design_loop uses the split functions directly so it
-    can skip the judge call when the attempt is clearly not a contender.
-    """
+    """Test-only wrapper: sparse pass + LLM judge. The design loop calls the
+    two halves directly so it can skip the judge on non-contender attempts."""
     if not _run_sparse_pass(run):
         return False
     verdict = _judge_via_llm(run)
@@ -1003,7 +944,7 @@ def _mark_downstream_skipped(run: Run) -> None:
 
 
 def _budget_step(run: Run) -> bool:
-    """Pause for the user to set an optimization budget. Returns True if the worker should continue to _optimization_step."""
+    """Block until the user sets an optimization budget; True to continue."""
     assert run.confirmed_requirements is not None
     assert run.lattice_design is not None
     if run.simulation_result is None or run.simulation_result.status != "ok":
@@ -1103,8 +1044,6 @@ def _emit_best_solution(run: Run, result: OptimizationResult) -> None:
         "best_loss": result.best_loss,
         "best_params": result.best_params,
     }
-    # Recompute chromaticity on the TUNED lattice (only when meaningful — same
-    # gate as _maybe_compute_chromaticity) so the user sees what they got.
     tuned_chrom = _maybe_compute_chromaticity_on(run, tuned)
     if tuned_chrom is not None:
         run.tuned_chromaticity = tuned_chrom
@@ -1170,7 +1109,7 @@ def _report_step(run: Run) -> None:
 
 
 class _NoCacheStatic(StaticFiles):
-    """Force revalidation so a cached app.js doesn't silently drop new SSE event handlers."""
+    """Force revalidation so a cached app.js can't silently drop new SSE handlers."""
 
     async def get_response(self, path: str, scope: Scope):
         response = await super().get_response(path, scope)
@@ -1188,7 +1127,7 @@ def _asset_version() -> str:
 @app.get("/", response_class=HTMLResponse)
 @app.get("/index.html", response_class=HTMLResponse)
 def index():
-    """Serve index.html with a hash-versioned ?v= on asset URLs so a stale cached HTML can't keep pulling a stale app.js."""
+    """Serve index.html with hash-versioned ?v= on asset URLs."""
     html = (STATIC_DIR / "index.html").read_text()
     v = _asset_version()
     html = html.replace('"/app.js"', f'"/app.js?v={v}"').replace(

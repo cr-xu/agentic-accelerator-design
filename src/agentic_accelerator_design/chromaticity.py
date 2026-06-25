@@ -1,25 +1,18 @@
 """Chromaticity metric via three-energy ParticleBeam tracking.
 
-Two design notes that matter:
+Two invariants worth preserving:
 
-1. We track second-order through ``Sextupole`` (Cheetah's default since the
-   previous commit). The earlier "extract tune from a linear transfer matrix
-   at three momenta" idea would be blind to sextupole k2 — Cheetah's first-
-   order Sextupole map is a drift, so the optimizer would converge to k2=0
-   against a metric that cannot see what sextupoles correct.
+1. Tracking goes through ``Sextupole`` second-order. A linear transfer-matrix
+   proxy would be blind to k2 — Cheetah's first-order Sextupole map is a
+   drift — so the optimizer would converge to k2=0 against a metric that
+   cannot see what sextupoles correct.
 
-2. The three perturbed-energy tracks share the same ``seed`` and
-   ``num_particles``. That gives common random numbers across the three
-   ensembles — the same Gaussian draws, only the energy differs — so
-   ``Δβ`` between them isolates the chromatic signal instead of measuring
-   sample noise three times.
+2. The three perturbed-energy tracks share ``seed`` and ``num_particles``
+   (common random numbers), so ``Δβ`` isolates the chromatic signal instead
+   of measuring sample noise three times.
 
-Both ``ring`` and ``transport`` modes compute the same chromatic β-beat
-slope ``(β(+δ) − β(−δ)) / (2·β(0)·δ)``. The mode field is preserved on the
-return value so the reporter and UI can describe it correctly to the user
-(tune-chromaticity proxy for a periodic cell vs literal exit β-beat for a
-transport line), but the numerics are identical — sextupoles in dispersion
-reduce the same quantity in both interpretations.
+Ring and transport modes compute the same slope numerically; the mode field
+is preserved only so the reporter can describe it correctly.
 """
 
 from __future__ import annotations
@@ -37,13 +30,7 @@ SEXTUPOLE_NUM_PARTICLES = 5000
 
 
 class Chromaticity(BaseModel):
-    """Chromatic β-beat slope, one number per plane.
-
-    ``xi_x`` and ``xi_y`` are ``None`` when ``well_defined`` is False — that
-    happens whenever one of the three perturbed simulations diverged or
-    returned non-finite β. The loss path treats those as +inf (the lattice
-    isn't viable at the requested momentum range).
-    """
+    """Chromatic β-beat slope per plane; xi_* is None when well_defined is False."""
 
     xi_x: float | None
     xi_y: float | None
@@ -58,9 +45,8 @@ def _has_sextupole(lattice: LatticeDesign) -> bool:
 def _resolve_mode(
     requirements: ParsedRequirements,
 ) -> Literal["ring", "transport"]:
-    """``ParsedRequirements`` may still carry the "unknown" placeholder if the
-    caller constructed it without going through ``parse_requirements`` (e.g.
-    in tests). Fall back to transport, which is the safer default."""
+    # ParsedRequirements may carry the "unknown" placeholder when built
+    # outside parse_requirements; transport is the safer default.
     topology = requirements.lattice_topology
     if topology == "ring":
         return "ring"
@@ -74,12 +60,9 @@ def compute_chromaticity(
     delta: float = DEFAULT_DELTA,
     num_particles: int | None = None,
 ) -> Chromaticity:
-    """Three-energy CRN tracking. Returns the chromatic β-beat slope per plane.
-
-    When ``num_particles`` is left at None it auto-bumps to 5000 in the
-    presence of sextupoles, where second-moment sample noise on a single
-    track can otherwise swamp the chromatic signal at δ = 1e-3.
-    """
+    """Three-energy CRN tracking of the chromatic β-beat slope per plane."""
+    # Auto-bump particle count with sextupoles: at δ=1e-3 the second-moment
+    # sample noise on a single track otherwise swamps the chromatic signal.
     mode = _resolve_mode(requirements)
     if num_particles is None:
         num_particles = (

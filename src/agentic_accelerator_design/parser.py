@@ -53,7 +53,7 @@ _RING_KEYWORDS = (
     "collider",
     "closed orbit",
     "one-turn",
-    "recirculat",  # matches recirculate, recirculating
+    "recirculat",
     "arc cell",
     "fodo cell",
 )
@@ -74,11 +74,7 @@ _TRANSPORT_KEYWORDS = (
 def infer_lattice_topology(
     parsed: ParsedRequirements,
 ) -> Literal["ring", "transport"]:
-    """Keyword-scan fallback when the LLM left lattice_topology='unknown'.
-
-    Default is 'transport' — it's the safer assumption (the transport-mode
-    chromaticity metric is well-defined on any lattice, while ring-mode
-    only makes sense for a periodic cell)."""
+    """Default 'transport': its chromaticity metric is well-defined on any lattice; ring-mode requires periodicity."""
     parts = [
         parsed.objective or "",
         parsed.summary or "",
@@ -100,7 +96,6 @@ def parse_requirements(
     config: LLMRuntimeConfig,
     completion_client: CompletionClient | None = None,
 ) -> ParsedRequirements:
-    """Parse a natural-language prompt into ParsedRequirements via LiteLLM."""
     client = completion_client or _load_litellm_completion()
     response = client(
         model=config.litellm_model,
@@ -132,7 +127,6 @@ def _build_user_prompt(prompt: str) -> str:
 
 
 def _extract_json(text: str) -> dict:
-    """Strip optional ```json fences and parse the rest as JSON."""
     text = text.strip()
     if text.startswith("```"):
         text = text.split("```", 2)[1]

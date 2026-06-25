@@ -79,11 +79,6 @@ def design_lattice(
     completion_client: CompletionClient | None = None,
     prior_attempts: list[RetryAttempt] | None = None,
 ) -> LatticeDesign:
-    """Generate a validated LatticeDesign from parsed requirements via LiteLLM.
-
-    When `prior_attempts` is non-empty, the user prompt also includes each
-    failed attempt and its failure reason, and instructs the model to produce
-    a meaningfully different topology rather than tweaking strengths."""
     client = completion_client or _load_litellm_completion()
     user_prompt = (
         _build_retry_prompt(requirements, prior_attempts)
@@ -148,8 +143,6 @@ _NUMBER_WORDS = {
     "ten": 10,
 }
 
-# Maps user-facing phrasing to internal element-kind discriminators. Plurals
-# are stripped before lookup so "quadrupoles" matches "quadrupole".
 _KIND_ALIASES = {
     "quadrupole": "quadrupole",
     "quad": "quadrupole",
@@ -175,26 +168,18 @@ _KIND_ALIASES = {
     "corrector": "_any_corrector",
 }
 
-# Named topologies expand to required minimum element-count signatures.
-# These are MINIMUMS — a "triplet" requires at least 3 quadrupoles, but the
-# planner can add drifts, BPMs, markers, etc. on top.
+# Named topologies expand to minimum element counts; planner may add drifts,
+# BPMs, markers on top.
 _TOPOLOGY_SIGNATURES = {
     "triplet": {"quadrupole": 3},
     "doublet": {"quadrupole": 2},
-    "fodo": {"quadrupole": 2},  # one F + one D
+    "fodo": {"quadrupole": 2},
     "chicane": {"dipole": 4},
 }
 
 
 def extract_lattice_constraints(notes_lattice: str | None) -> dict:
-    """Parse user's free-form notes.lattice for hard structural constraints.
-
-    Returns a dict with three optional keys:
-      exact_counts: {kind -> int} — element must appear EXACTLY this many times
-      forbidden_kinds: list[kind] — element must NOT appear at all
-      min_counts: {kind -> int} — element must appear AT LEAST this many times
-                                  (used for named topologies like 'triplet')
-    """
+    """Parse free-form notes.lattice into exact_counts / forbidden_kinds / min_counts."""
     if not notes_lattice:
         return {}
     text = notes_lattice.lower()
@@ -204,7 +189,6 @@ def extract_lattice_constraints(notes_lattice: str | None) -> dict:
 
     digits = r"(\d+|one|two|three|four|five|six|seven|eight|nine|ten)"
     kinds_pattern = r"([a-z][a-z\- ]*?)"
-    # "(?:exactly )? <N> <kind>s?" → exact_counts
     for match in re.finditer(rf"(?:exactly\s+)?{digits}\s+{kinds_pattern}s?\b", text):
         n_str, kind_str = match.group(1), match.group(2).strip()
         n = int(n_str) if n_str.isdigit() else _NUMBER_WORDS.get(n_str)
@@ -213,10 +197,8 @@ def extract_lattice_constraints(notes_lattice: str | None) -> dict:
         kind = _KIND_ALIASES.get(kind_str.rstrip("s"))
         if kind is None or kind.startswith("_"):
             continue
-        # Prefer the most explicit count for this kind — "exactly N" wins.
         exact_counts[kind] = n
 
-    # "no <kind>", "without <kind>", "use only <kinds>"
     for match in re.finditer(r"\bno\s+([a-z][a-z\- ]+?)s?\b", text):
         kind = _KIND_ALIASES.get(match.group(1).strip().rstrip("s"))
         if kind is not None and not kind.startswith("_"):
@@ -226,7 +208,6 @@ def extract_lattice_constraints(notes_lattice: str | None) -> dict:
         if kind is not None and not kind.startswith("_"):
             forbidden.append(kind)
 
-    # Named topologies (triplet, doublet, FODO, chicane) → min counts
     for topology, signature in _TOPOLOGY_SIGNATURES.items():
         if re.search(rf"\b{topology}\b", text):
             for kind, count in signature.items():
@@ -245,7 +226,6 @@ def extract_lattice_constraints(notes_lattice: str | None) -> dict:
 def check_lattice_against_constraints(
     lattice: LatticeDesign, constraints: dict
 ) -> list[str]:
-    """Return a list of human-readable violation messages, or [] if compliant."""
     if not constraints:
         return []
     counts: dict[str, int] = {}
@@ -281,13 +261,10 @@ def design_lattice_with_constraint_retry(
     prior_attempts: list[RetryAttempt] | None = None,
     max_constraint_retries: int = 2,
 ) -> tuple[LatticeDesign, list[str]]:
-    """Design a lattice and re-call the planner up to N times if its output
-    violates hard structural constraints extracted from notes.lattice.
+    """Design a lattice, re-calling the planner up to N times on constraint violations.
 
-    Returns (final_lattice, remaining_violations). If the LLM never produces a
-    compliant lattice after max_constraint_retries+1 tries, the latest lattice
-    is returned with the remaining violations so the caller can decide whether
-    to proceed and warn the user or abort.
+    Returns (final_lattice, remaining_violations) so the caller can decide
+    whether to proceed and warn or abort when violations persist.
     """
     constraints = extract_lattice_constraints(
         requirements.notes.lattice if requirements.notes else None
@@ -327,7 +304,6 @@ def design_lattice_with_constraint_retry(
 
 
 def _extract_json(text: str) -> dict:
-    """Strip optional ```json fences and parse the rest as JSON."""
     text = text.strip()
     if text.startswith("```"):
         text = text.split("```", 2)[1]
@@ -352,7 +328,7 @@ def _response_text(response: Any) -> str:
 def _load_litellm_completion() -> CompletionClient:
     try:
         from litellm import completion
-    except ImportError as exc:  # pragma: no cover - depends on uv sync.
+    except ImportError as exc:  # pragma: no cover
         raise MissingDependencyError(
             "Lattice design requires `litellm`; run `uv sync`."
         ) from exc

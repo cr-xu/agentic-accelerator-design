@@ -342,9 +342,6 @@ def test_simulate_design_detects_diverged_beam():
     pytest.importorskip("cheetah")
     lattice = LatticeDesign(
         name="over-focused",
-        # Wildly over-strong quad — ParticleBeam picks up nan/inf on the
-        # sample moments under tracking. The earlier ParameterBeam-era
-        # threshold (k1=500) is no longer divergent enough.
         elements=[
             Quadrupole(name="QF", length_m=0.3, k1_1_per_m2=5000.0),
             Drift(name="D1", length_m=1.0),
@@ -362,8 +359,7 @@ def test_simulate_design_detects_diverged_beam():
 
 
 def test_simulate_design_populates_dispersion_through_dipole():
-    """Per-element dispersion must be populated on TwissPoint after a Dipole
-    so the chromaticity metric and planner-guard have a real eta_x to read."""
+    """Per-element dispersion must be populated on TwissPoint after a Dipole so chromaticity metrics have a real eta_x."""
     pytest.importorskip("cheetah")
     lattice = LatticeDesign(
         name="dispersive",
@@ -384,13 +380,11 @@ def test_simulate_design_populates_dispersion_through_dipole():
     )
     result = simulate_design(beam, lattice, seed=11, num_particles=2000)
     assert result.status == "ok"
-    # Entry-of-lattice dispersion is zero; exit must be nonzero after the bend.
     assert result.incoming.dispersion_x_m == pytest.approx(0.0, abs=1e-3)
     assert abs(result.outgoing.dispersion_x_m) > 0.05
 
 
 def test_simulate_design_is_deterministic_with_seed():
-    """Two simulate_design calls with the same seed produce bit-identical Twiss."""
     pytest.importorskip("cheetah")
     lattice = LatticeDesign(
         name="fodo",
@@ -417,12 +411,7 @@ def test_simulate_design_is_deterministic_with_seed():
 
 
 def test_simulate_design_sextupole_second_order_produces_chromatic_effect():
-    """A Sextupole placed downstream of a Dipole (so it sees real dispersion)
-    visibly shifts the exit Twiss vs the same lattice with k2=0. The chromatic
-    kick scales as k2 * eta_x * sigma_p, so a dipole upstream is required —
-    on a pure FODO with no dispersion, even k2=1000 has no measurable effect.
-    Under the previous tracking_method='linear' override this was identically
-    zero in every configuration."""
+    """Sextupole kick scales as k2 * eta_x * sigma_p, so a dipole upstream is required for any measurable effect."""
     pytest.importorskip("cheetah")
 
     def lattice_with_sext(k2: float) -> LatticeDesign:
@@ -459,15 +448,7 @@ def test_simulate_design_sextupole_second_order_produces_chromatic_effect():
 
 
 def test_simulate_design_noise_floor_with_sextupole_below_five_percent():
-    """At the default num_particles, the sample-moment beta on a sextupole-in-
-    dispersion lattice with energy spread must be stable enough across
-    independent particle realizations that BO can resolve chromatic signals
-    well above this floor. This is the canary that tells us if num_particles
-    needs bumping for future commits.
-
-    Threshold is 5%, not 2%, because we deliberately use a non-trivial
-    dispersive lattice (dipole + sextupole + quad doublet) where second-order
-    moments are intrinsically wider than on a linear FODO."""
+    """Canary: sample-moment beta noise across seeds must stay under 5% so BO can resolve chromatic signals above it."""
     pytest.importorskip("cheetah")
     import statistics
 
@@ -493,8 +474,6 @@ def test_simulate_design_noise_floor_with_sextupole_below_five_percent():
         emittance_x_normalized_m_rad=1.0e-6,
         emittance_y_normalized_m_rad=1.0e-6,
     )
-    # Different seeds = different particle realizations; this exercises the
-    # noise floor BO would actually see across consecutive evaluations.
     bx = [simulate_design(beam, lattice, seed=s).outgoing.beta_x_m for s in range(8)]
     mean = sum(bx) / len(bx)
     spread = statistics.pstdev(bx) / mean

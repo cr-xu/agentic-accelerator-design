@@ -43,8 +43,6 @@ def write_history_csv(path: Path, history: list[dict[str, Any]]) -> None:
 
 
 def planned_artifact_paths(output_dir: Path) -> dict[str, str]:
-    """Return the artifact paths a v1 run will produce."""
-
     artifact_paths = {
         "request_copy": output_dir / "request.yaml",
         "validated_config": output_dir / "validated_config.json",

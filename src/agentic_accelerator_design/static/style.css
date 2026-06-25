@@ -1,4 +1,3 @@
-/* ── Design tokens ──────────────────────────────────────────────────────── */
 :root {
   --bg:         #f6f8fa;
   --surface:    #ffffff;
@@ -18,17 +17,14 @@
   --font:       'Inter', system-ui, sans-serif;
 }
 
-/* ── Reset ──────────────────────────────────────────────────────────────── */
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 body { font-family: var(--font); background: var(--bg); color: var(--text); font-size: 14px; line-height: 1.5; }
 button { cursor: pointer; font-family: inherit; font-size: 13px; }
 textarea, input, select { font-family: inherit; font-size: 14px; }
 
-/* ── Layout ─────────────────────────────────────────────────────────────── */
 .container { max-width: 1200px; margin: 0 auto; padding: 0 20px; }
 main { max-width: 1200px; margin: 0 auto; padding: 20px; display: flex; flex-direction: column; gap: 16px; }
 
-/* ── Header ─────────────────────────────────────────────────────────────── */
 header {
   background: var(--surface);
   border-bottom: 1px solid var(--border);
@@ -48,7 +44,6 @@ header {
 .logo { font-weight: 700; font-size: 15px; }
 .header-spacer { flex: 1; }
 
-/* ── Pipeline bar ────────────────────────────────────────────────────────── */
 .pipeline-bar {
   background: var(--surface);
   border-bottom: 1px solid var(--border);
@@ -83,7 +78,6 @@ header {
 .pipe-step.warning { color: var(--yellow); border-color: var(--yellow); }
 .pipe-arrow { color: var(--border); font-size: 12px; }
 
-/* ── Cards ──────────────────────────────────────────────────────────────── */
 .card {
   background: var(--surface);
   border: 1px solid var(--border);
@@ -102,7 +96,6 @@ header {
 .card-subtitle { font-size: 13px; color: var(--text-muted); margin-bottom: 12px; }
 .card-actions { display: flex; align-items: center; gap: 10px; margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--border); }
 
-/* ── Buttons ────────────────────────────────────────────────────────────── */
 .btn {
   padding: 6px 14px;
   border-radius: var(--radius);
@@ -118,7 +111,6 @@ header {
 .btn-danger  { background: var(--red); color: #fff; border-color: var(--red); }
 .btn-danger:hover:not(:disabled) { opacity: .85; }
 
-/* ── Prompt section ─────────────────────────────────────────────────────── */
 textarea#prompt-input {
   width: 100%;
   min-height: 100px;
@@ -139,11 +131,9 @@ textarea#prompt-input:read-only { background: var(--bg); cursor: not-allowed; }
   padding: 4px 0;
 }
 
-/* ── Sections ───────────────────────────────────────────────────────────── */
 .section { display: none; }
 .section.visible { display: block; }
 
-/* ── Requirements card ──────────────────────────────────────────────────── */
 .req-summary-input {
   width: 100%;
   padding: 8px 14px;
@@ -244,7 +234,6 @@ textarea#prompt-input:read-only { background: var(--bg); cursor: not-allowed; }
   box-shadow: 0 0 0 2px var(--blue-lt);
 }
 
-/* ── Lattice diagram ────────────────────────────────────────────────────── */
 .lat-header { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 6px; }
 .lat-name { font-weight: 600; font-size: 14px; }
 .lat-meta { font-size: 12px; color: var(--text-muted); }
@@ -316,7 +305,6 @@ textarea#prompt-input:read-only { background: var(--bg); cursor: not-allowed; }
   color: rgba(0,0,0,.75);
 }
 
-/* ── Simulation card ────────────────────────────────────────────────────── */
 .sim-status {
   display: flex; align-items: center; gap: 10px;
   margin-bottom: 14px;
@@ -435,7 +423,6 @@ circle.sim-plot-dot-y { fill: var(--red); }
 .sim-table td:first-child { text-align: left; }
 .sim-table tbody tr:last-child td { border-bottom: none; }
 
-/* ── Results / Report ────────────────────────────────────────────────────── */
 .report-hero {
   display: flex; align-items: center; gap: 12px;
   padding-bottom: 14px;
@@ -516,7 +503,6 @@ circle.sim-plot-dot-y { fill: var(--red); }
 .report-narrative li { margin-bottom: 4px; font-size: 14px; line-height: 1.6; }
 .report-narrative code { font-family: ui-monospace, monospace; font-size: 13px; background: var(--bg); padding: 1px 4px; border-radius: 3px; }
 
-/* ── Best Solution overlay plot ──────────────────────────────────────────── */
 polyline.sim-plot-betax.best-initial,
 line.sim-plot-betax.best-initial    { stroke: var(--blue); stroke-width: 1.25; opacity: .35; stroke-dasharray: 4 3; }
 polyline.sim-plot-betay.best-initial,
@@ -526,7 +512,6 @@ line.sim-plot-betax.best-tuned      { stroke: var(--blue); stroke-width: 2; }
 polyline.sim-plot-betay.best-tuned,
 line.sim-plot-betay.best-tuned      { stroke: var(--red);  stroke-width: 2; }
 
-/* ── Budget card ─────────────────────────────────────────────────────────── */
 .opt-budget-source {
   margin: 0 0 6px;
   font-size: 14px;
@@ -571,7 +556,6 @@ line.sim-plot-betay.best-tuned      { stroke: var(--red);  stroke-width: 2; }
   font-size: 13px;
 }
 
-/* ── Optimization card ───────────────────────────────────────────────────── */
 .opt-progress { font-variant-numeric: tabular-nums; }
 .opt-objective {
   margin: 0 0 12px;
@@ -663,7 +647,6 @@ circle.opt-plot-dot    { fill: var(--text-muted); opacity: .55; }
 .bound-source-planner { background: var(--blue-lt); color: var(--blue); }
 .bound-source-physics { background: var(--bg);      color: var(--text-muted); border: 1px solid var(--border); }
 
-/* ── Error banner ───────────────────────────────────────────────────────── */
 .error-banner {
   background: var(--red-lt);
   border: 1px solid var(--red);
@@ -672,7 +655,6 @@ circle.opt-plot-dot    { fill: var(--text-muted); opacity: .55; }
   color: var(--red);
 }
 
-/* ── Past runs panel ────────────────────────────────────────────────────── */
 .runs-panel {
   position: fixed;
   top: 52px;
@@ -781,7 +763,6 @@ circle.opt-plot-dot    { fill: var(--text-muted); opacity: .55; }
 .badge-running { background: var(--blue-lt);  color: var(--blue); }
 .badge-warning { background: var(--yellow-lt); color: var(--yellow); }
 
-/* ── Pre-eval verdict card ──────────────────────────────────────────────── */
 .preeval-verdict {
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -804,7 +785,6 @@ circle.opt-plot-dot    { fill: var(--text-muted); opacity: .55; }
   text-transform: uppercase; letter-spacing: .04em;
 }
 
-/* ── Chromaticity readout ──────────────────────────────────────────────── */
 .chromaticity-row {
   display: inline-flex;
   align-items: center;
@@ -818,7 +798,6 @@ circle.opt-plot-dot    { fill: var(--text-muted); opacity: .55; }
 }
 .chromaticity-row .muted { color: var(--text-muted); font-style: italic; }
 
-/* ── Skipped-variables (sextupoles in non-dispersive regions) ──────────── */
 .skipped-variables {
   margin: 10px 0;
   font-size: 12px;
@@ -836,7 +815,6 @@ circle.opt-plot-dot    { fill: var(--text-muted); opacity: .55; }
   font-size: 13px;
 }
 
-/* ── Retry banner + history ─────────────────────────────────────────────── */
 .retry-banner {
   display: flex;
   align-items: center;
@@ -906,7 +884,6 @@ circle.opt-plot-dot    { fill: var(--text-muted); opacity: .55; }
   white-space: nowrap;
 }
 
-/* ── Utilities ──────────────────────────────────────────────────────────── */
 .hidden { display: none !important; }
 .spinner {
   width: 13px; height: 13px;

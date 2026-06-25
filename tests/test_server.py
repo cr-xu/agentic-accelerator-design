@@ -189,13 +189,10 @@ def test_save_and_finalize_writes_result_index_with_artifact_pointers(
 
 
 def test_finalize_run_skips_persistence_for_parse_only_runs(tmp_path, monkeypatch):
-    # Parse-only runs (Run clicked, Confirm not clicked) shouldn't pollute
-    # Past Runs. _make_run() sets confirmed_requirements by default, so clear
-    # it to simulate the parse-only state.
     monkeypatch.setattr(server_module, "_runs_dir", tmp_path)
     run = _make_run()
     run.confirmed_requirements = None
-    run.parsed_requirements = run.confirmed_requirements  # already None too
+    run.parsed_requirements = run.confirmed_requirements
     _save_artifact(run, "prompt.txt", "x")
 
     _finalize_run(run, error=None)
@@ -290,8 +287,6 @@ def test_sparse_eval_step_produces_verdict_even_when_infeasible(tmp_path, monkey
 
     proceed = _sparse_eval_step(run)
 
-    # _sparse_eval_step now returns True iff a verdict was produced; the
-    # feasible-vs-infeasible decision belongs to _design_loop.
     assert proceed is True
     assert run.sparse_verdict is not None and not run.sparse_verdict.feasible
     assert run.sparse_eval_result is not None
@@ -517,12 +512,12 @@ def test_design_loop_exhausts_retries_and_returns_false(tmp_path, monkeypatch):
     run = _make_run()
     run.lattice_design = None
     run.simulation_result = None
-    run.max_retries = 2  # cap at 3 total attempts so this test stays fast
+    run.max_retries = 2
 
     proceed = _design_loop(run)
 
     assert proceed is False
-    assert len(run.retry_history) == 3  # every attempt is recorded now
+    assert len(run.retry_history) == 3
     assert run.sparse_verdict is not None and not run.sparse_verdict.feasible
 
 
@@ -591,10 +586,6 @@ def test_design_loop_keeps_looking_when_feasible_verdict_asks_for_alternatives(
 def test_design_loop_pushes_candidate_history_final_even_when_planner_crashes_mid_iteration(
     tmp_path, monkeypatch
 ):
-    # Attempt 1 succeeds (records itself), attempt 2's planner LLM call raises.
-    # The finally-block backstop must still push candidate_history_final so the
-    # frontend can hide the retry banner instead of getting stuck on
-    # "Attempt 2 of 25".
     call_count = {"i": 0}
 
     def planner_then_crash(*args, **kwargs):
@@ -646,9 +637,6 @@ def test_design_loop_pushes_candidate_history_final_even_when_planner_crashes_mi
 def test_design_loop_winner_is_lowest_sparse_loss_not_latest_attempt(
     tmp_path, monkeypatch
 ):
-    # Attempt 2 has the best sparse loss (0.1); attempt 3 ends the loop with
-    # a worse loss (3.0). The winner — and the lattice handed to full
-    # optimization — must be attempt 2's lattice ("B"), not attempt 3's ("C").
     _install_design_loop_stubs(
         monkeypatch,
         tmp_path,
@@ -673,19 +661,18 @@ def test_design_loop_winner_is_lowest_sparse_loss_not_latest_attempt(
             ),
         ],
         sparse_losses_per_attempt=[
-            [10.0, 8.0, 6.0, 5.0, 4.0, 3.0],  # attempt 1 best 3.0
-            [5.0, 3.0, 1.5, 0.8, 0.3, 0.1],  # attempt 2 best 0.1 ← winner
-            [10.0, 8.0, 6.0, 5.0, 4.0, 3.0],  # attempt 3 best 3.0
+            [10.0, 8.0, 6.0, 5.0, 4.0, 3.0],
+            [5.0, 3.0, 1.5, 0.8, 0.3, 0.1],
+            [10.0, 8.0, 6.0, 5.0, 4.0, 3.0],
         ],
     )
     run = _make_run()
     run.lattice_design = None
     run.simulation_result = None
-    # With the no-improvement cap (B) on the default value of 4, attempt 3's
-    # auto-synthesized verdict (judge skipped via E because 3.0 > 1.2×0.1)
-    # would keep the loop alive past the test's provided lattices. Drop the
-    # streak cap to 1 so the loop terminates on the first non-improving
-    # attempt — that's exactly when the winner-selection check is meaningful.
+    # Drop the no-improvement streak cap to 1 so the loop terminates on the
+    # first non-improving attempt — otherwise the synthesized verdict for
+    # attempt 3 (judge skipped because 3.0 > 1.2× best 0.1) would keep the
+    # loop alive past the test's provided lattices.
     run.max_no_improvement_streak = 1
 
     proceed = _design_loop(run)
@@ -696,9 +683,7 @@ def test_design_loop_winner_is_lowest_sparse_loss_not_latest_attempt(
     assert run.best_sparse_loss == pytest.approx(0.1)
     # The optimization problem must reflect the WINNING lattice's variables,
     # not the last-iterated lattice's — otherwise the full optimizer would
-    # tune knobs that don't exist on the displayed lattice and make zero
-    # progress. With Quadrupole-only lattices the keys are derived from
-    # element name, so winner B's variables exist.
+    # tune knobs that don't exist on the displayed lattice.
     assert run.optimization_problem is not None
     winner_element_names = {el.name for el in run.lattice_design.elements}
     variable_element_names = {
@@ -708,15 +693,10 @@ def test_design_loop_winner_is_lowest_sparse_loss_not_latest_attempt(
 
 
 def test_design_loop_skips_judge_for_clearly_worse_attempts(tmp_path, monkeypatch):
-    """E: the LLM judge isn't called for attempts whose sparse loss is
-    materially worse than the best-so-far (the threshold is 1.2× best).
-    A synthesized verdict keeps the loop alive without burning an LLM call
-    on an obvious loser. The no-improvement cap is what eventually stops it."""
     judge_calls: list[dict] = []
 
     def counting_judge(**kwargs):
         judge_calls.append(kwargs)
-        # First attempt: feasible, want to keep exploring.
         return SparseVerdict(
             feasible=True,
             reason="ok",
@@ -747,8 +727,6 @@ def test_design_loop_skips_judge_for_clearly_worse_attempts(tmp_path, monkeypatc
 
     monkeypatch.setattr(server_module, "simulate_design", fake_sim)
 
-    # Attempt 1: sparse_best_loss=10 (becomes baseline).
-    # Attempts 2..: sparse_best_loss=100 (way worse → judge skipped).
     sparse_call = {"i": 0}
 
     def fake_run_optimization(**kwargs):
@@ -762,15 +740,12 @@ def test_design_loop_skips_judge_for_clearly_worse_attempts(tmp_path, monkeypatc
     run = _make_run()
     run.lattice_design = None
     run.simulation_result = None
-    run.max_no_improvement_streak = 3  # exits after 1 good + 3 losers
+    run.max_no_improvement_streak = 3
 
     _design_loop(run)
 
-    # Judge should have been called exactly ONCE — for the first (baseline)
-    # attempt. The subsequent non-contender attempts got synthesized verdicts.
     assert len(judge_calls) == 1
-    assert len(run.retry_history) == 4  # 1 good + 3 no-improves
-    # The non-contender attempts carry the synthesized reason.
+    assert len(run.retry_history) == 4
     for a in run.retry_history[1:]:
         assert "judge LLM skipped" in a.verdict_reason
 
@@ -778,8 +753,6 @@ def test_design_loop_skips_judge_for_clearly_worse_attempts(tmp_path, monkeypatc
 def test_design_loop_exits_on_no_improvement_streak_even_when_llm_says_retry(
     tmp_path, monkeypatch
 ):
-    """B: the deterministic no-improvement cap fires even if the LLM keeps
-    saying should_retry=True forever."""
     monkeypatch.setattr(server_module, "_runs_dir", tmp_path)
     monkeypatch.setattr(server_module, "resolve_report_llm_config", lambda: object())
     monkeypatch.setattr(
@@ -808,8 +781,8 @@ def test_design_loop_exits_on_no_improvement_streak_even_when_llm_says_retry(
         )
 
     monkeypatch.setattr(server_module, "simulate_design", fake_sim)
-    # All attempts produce IDENTICAL sparse loss so none improves on the
-    # baseline. The cap should fire even though every verdict says retry.
+    # All attempts produce identical sparse loss so none improves on the
+    # baseline; the cap should fire even though every verdict says retry.
     monkeypatch.setattr(
         server_module,
         "run_optimization",
@@ -823,7 +796,6 @@ def test_design_loop_exits_on_no_improvement_streak_even_when_llm_says_retry(
 
     _design_loop(run)
 
-    # 1 baseline attempt + 3 no-improves = 4 total before cap fires.
     assert len(run.retry_history) == 4
 
 
@@ -896,12 +868,8 @@ def test_emit_best_solution_re_simulates_with_tuned_params():
 
 
 def test_emit_best_solution_includes_chromaticity_when_target_set():
-    """When the user asked for a chromaticity target the best-solution
-    artifact must carry the tuned chromaticity so the UI can show it."""
     pytest.importorskip("cheetah")
     run = _make_run()
-    # Switch the target to one that requests chromaticity correction so the
-    # _maybe_compute_chromaticity_on gate fires.
     run.confirmed_requirements = run.confirmed_requirements.model_copy(
         update={
             "target": TargetTwiss(
