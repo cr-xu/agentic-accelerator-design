@@ -492,6 +492,10 @@ function hydrateFromRun(data) {
     state.lastSimulation = a.simulation;
   }
 
+  if (a.optimization_problem?.variables_skipped) {
+    state.lastSkippedVariables = a.optimization_problem.variables_skipped;
+  }
+
   if (a.sparse_eval) {
     state.sparseResult = a.sparse_eval;
     state.sparseIterations = a.sparse_eval.iterations || [];
