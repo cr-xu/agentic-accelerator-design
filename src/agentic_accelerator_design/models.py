@@ -120,6 +120,11 @@ class ParsedRequirements(BaseModel):
     objective: str | None = None
     notes: NotesBundle = Field(default_factory=NotesBundle)
     optimization_budget: int | None = Field(default=None, ge=4, le=500)
+    # "ring" / "transport" tells the chromaticity dispatcher which definition
+    # to use (tune chromaticity vs exit beta-beat). Default is "unknown" so
+    # old artifacts deserialize; parse_requirements resolves to one of the
+    # other two via heuristic fallback.
+    lattice_topology: Literal["ring", "transport", "unknown"] = "unknown"
 
 
 def _check_bounds_consistency(

@@ -5,7 +5,11 @@ from pydantic import ValidationError
 
 from agentic_accelerator_design.config import LLMRuntimeConfig
 from agentic_accelerator_design.models import ParsedRequirements
-from agentic_accelerator_design.parser import _extract_json, parse_requirements
+from agentic_accelerator_design.parser import (
+    _extract_json,
+    infer_lattice_topology,
+    parse_requirements,
+)
 from agentic_accelerator_design.server import _format_validation_error
 
 CONFIG = LLMRuntimeConfig(
@@ -148,3 +152,68 @@ def test_format_validation_error_required_fields():
     msg = _format_validation_error(exc_info.value)
 
     assert "is required" in msg
+
+
+def test_parse_requirements_preserves_explicit_ring_topology():
+    payload = _valid_payload()
+    payload["lattice_topology"] = "ring"
+
+    def fake_completion(**kwargs):
+        return {"choices": [{"message": {"content": json.dumps(payload)}}]}
+
+    reqs = parse_requirements("design a storage ring", CONFIG, fake_completion)
+
+    assert reqs.lattice_topology == "ring"
+
+
+def test_parse_requirements_preserves_explicit_transport_topology():
+    payload = _valid_payload()
+    payload["lattice_topology"] = "transport"
+
+    def fake_completion(**kwargs):
+        return {"choices": [{"message": {"content": json.dumps(payload)}}]}
+
+    reqs = parse_requirements("design a transfer line", CONFIG, fake_completion)
+
+    assert reqs.lattice_topology == "transport"
+
+
+def test_parse_requirements_unknown_topology_falls_back_via_keywords_to_ring():
+    payload = _valid_payload()
+    payload["lattice_topology"] = "unknown"
+    payload["notes"] = {"lattice": "12-cell storage ring, periodic boundary"}
+
+    def fake_completion(**kwargs):
+        return {"choices": [{"message": {"content": json.dumps(payload)}}]}
+
+    reqs = parse_requirements("anything", CONFIG, fake_completion)
+
+    assert reqs.lattice_topology == "ring"
+
+
+def test_parse_requirements_unknown_topology_defaults_to_transport_without_keywords():
+    payload = _valid_payload()
+    payload["lattice_topology"] = "unknown"
+    payload["notes"] = {"lattice": "a few drifts and a couple of quads"}
+    payload["objective"] = "make beta nice"
+
+    def fake_completion(**kwargs):
+        return {"choices": [{"message": {"content": json.dumps(payload)}}]}
+
+    reqs = parse_requirements("anything", CONFIG, fake_completion)
+
+    assert reqs.lattice_topology == "transport"
+
+
+def test_infer_lattice_topology_transport_keywords_beat_ring():
+    payload = _valid_payload()
+    reqs = ParsedRequirements.model_validate(
+        {
+            **payload,
+            "notes": {"lattice": "Linac transfer line for injection, one-pass beam"},
+            "objective": "deliver beam to dump",
+            "lattice_topology": "unknown",
+        }
+    )
+
+    assert infer_lattice_topology(reqs) == "transport"

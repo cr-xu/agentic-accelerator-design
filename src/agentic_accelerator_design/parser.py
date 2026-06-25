@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Literal
 
 from .config import LLMRuntimeConfig
 from .models import ParsedRequirements
@@ -26,9 +26,68 @@ _SYSTEM_PROMPT = (
     "names a count of optimization trials / evaluations / iterations / loops "
     "(e.g. 'run 50 trials', '30 iterations', 'optimize for 100 evaluations'), "
     "set 'optimization_budget' to that integer (minimum 4); otherwise leave it null and "
-    "the system will choose. Return ONLY a JSON object — no markdown fences, "
+    "the system will choose. "
+    "LATTICE TOPOLOGY — set 'lattice_topology' to 'ring' for closed-orbit "
+    "systems (storage ring, synchrotron, collider, periodic cell, recirculating "
+    "linac); to 'transport' for one-pass systems (transfer line, beamline, "
+    "linac, injection, extraction); to 'unknown' only when the request is "
+    "genuinely ambiguous about whether the beam closes back on itself. "
+    "Default to 'transport' if the user simply names a beamline without "
+    "saying it's periodic; default to 'ring' if they say 'cell' or 'periodic' "
+    "even once. "
+    "Return ONLY a JSON object — no markdown fences, "
     "no commentary."
 )
+
+
+_RING_KEYWORDS = (
+    "ring",
+    "periodic",
+    "storage",
+    "synchrotron",
+    "collider",
+    "closed orbit",
+    "one-turn",
+    "recirculat",  # matches recirculate, recirculating
+    "arc cell",
+    "fodo cell",
+)
+
+_TRANSPORT_KEYWORDS = (
+    "transport",
+    "transfer line",
+    "beamline",
+    "beam line",
+    "linac",
+    "one-pass",
+    "injection",
+    "extraction",
+    "transferline",
+)
+
+
+def infer_lattice_topology(
+    parsed: ParsedRequirements,
+) -> Literal["ring", "transport"]:
+    """Keyword-scan fallback when the LLM left lattice_topology='unknown'.
+
+    Default is 'transport' — it's the safer assumption (the transport-mode
+    chromaticity metric is well-defined on any lattice, while ring-mode
+    only makes sense for a periodic cell)."""
+    parts = [
+        parsed.objective or "",
+        parsed.summary or "",
+        parsed.notes.lattice if parsed.notes else "",
+        parsed.notes.goal if parsed.notes else "",
+    ]
+    text = " ".join(p for p in parts if p).lower()
+    if not text:
+        return "transport"
+    ring_hits = sum(1 for kw in _RING_KEYWORDS if kw in text)
+    transport_hits = sum(1 for kw in _TRANSPORT_KEYWORDS if kw in text)
+    if ring_hits > transport_hits:
+        return "ring"
+    return "transport"
 
 
 def parse_requirements(
@@ -49,7 +108,12 @@ def parse_requirements(
     )
     text = _response_text(response)
     data = _extract_json(text)
-    return ParsedRequirements.model_validate(data)
+    parsed = ParsedRequirements.model_validate(data)
+    if parsed.lattice_topology == "unknown":
+        parsed = parsed.model_copy(
+            update={"lattice_topology": infer_lattice_topology(parsed)}
+        )
+    return parsed
 
 
 def _build_user_prompt(prompt: str) -> str:
