@@ -890,3 +890,64 @@ def test_emit_best_solution_includes_chromaticity_when_target_set():
 
     assert run.tuned_chromaticity is not None
     assert run.tuned_chromaticity.mode in ("ring", "transport")
+
+
+def test_design_loop_continues_when_judge_llm_errors_midway(tmp_path, monkeypatch):
+    """A transient verdict-LLM error on attempt 2 should NOT end the whole
+    design loop. Without this fix one flaky judge call costs the user every
+    subsequent topology — they get a winner from attempt 1 only."""
+    monkeypatch.setattr(server_module, "_runs_dir", tmp_path)
+    monkeypatch.setattr(server_module, "resolve_report_llm_config", lambda: object())
+    monkeypatch.setattr(
+        server_module,
+        "design_lattice_with_constraint_retry",
+        lambda *args, **kwargs: (_make_quad_lattice("L", 1.0), []),
+    )
+
+    def fake_sim(beam, lattice, *, seed=0, num_particles=2000):
+        return SimulationResult(
+            status="ok",
+            incoming=_twiss(),
+            outgoing=_twiss(),
+            per_element=[_twiss()],
+            total_length_m=0.4,
+        )
+
+    monkeypatch.setattr(server_module, "simulate_design", fake_sim)
+    monkeypatch.setattr(
+        server_module,
+        "run_optimization",
+        lambda **kwargs: _stub_sparse_result([10.0, 8.0, 6.0, 4.0, 2.0, 1.0]),
+    )
+
+    verdict_call = {"i": 0}
+
+    def flaky_judge(**kwargs):
+        verdict_call["i"] += 1
+        if verdict_call["i"] == 2:
+            raise RuntimeError("simulated LLM timeout on the 2nd judge call")
+        return SparseVerdict(
+            feasible=True, reason="ok", confidence="medium", should_retry=True
+        )
+
+    monkeypatch.setattr(server_module, "judge_sparse_eval", flaky_judge)
+
+    run = _make_run()
+    run.lattice_design = None
+    run.simulation_result = None
+    run.max_no_improvement_streak = 5
+    run.max_retries = 3
+
+    proceed = _design_loop(run)
+
+    assert proceed is True
+    assert len(run.retry_history) >= 3, (
+        f"loop should have kept trying after the flaky judge call, "
+        f"got {len(run.retry_history)} attempts"
+    )
+    placeholder = next(
+        (a for a in run.retry_history if "Verdict LLM call failed" in a.verdict_reason),
+        None,
+    )
+    assert placeholder is not None
+    assert placeholder.verdict_confidence == "low"

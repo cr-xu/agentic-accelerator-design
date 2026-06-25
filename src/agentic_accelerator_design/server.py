@@ -547,7 +547,20 @@ def _design_loop(run: Run) -> bool:
             if _is_contender(sparse_loss, best_before):
                 verdict = _judge_via_llm(run)
                 if verdict is None:
-                    return _finalize_winner(run)
+                    # Judge LLM failed (timeout, rate limit, malformed JSON).
+                    # Synthesize a placeholder verdict so this attempt is still
+                    # recorded and the loop continues to the next planner try
+                    # instead of bailing on one transient error.
+                    verdict = SparseVerdict(
+                        feasible=True,
+                        reason=(
+                            f"Verdict LLM call failed for sparse loss "
+                            f"{sparse_loss:.3g}; treating as feasible-unknown "
+                            "and continuing to the next attempt."
+                        ),
+                        confidence="low",
+                        should_retry=True,
+                    )
                 _record_verdict_and_pushes(run, verdict)
             else:
                 ratio = sparse_loss / best_before if best_before else float("inf")
