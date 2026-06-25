@@ -29,6 +29,7 @@ from agentic_accelerator_design.optimization import (
     build_optimization_spec,
     evaluate_loss,
     problem_to_xopt_vocs,
+    prune_nondispersive_sextupoles,
     run_optimization,
     split_budget,
     suggest_budget,
@@ -715,3 +716,131 @@ def test_parsed_requirements_rejects_nonsense_budget():
     for bad in [0, 3, 1000]:
         with pytest.raises(ValueError):
             ParsedRequirements(summary="x", beam=_beam(), optimization_budget=bad)
+
+
+def _twiss_at(s: float, eta_x: float = 0.0) -> TwissPoint:
+    return TwissPoint(
+        s_m=s,
+        beta_x_m=5.0,
+        alpha_x=0.0,
+        beta_y_m=5.0,
+        alpha_y=0.0,
+        sigma_x_m=1e-4,
+        sigma_y_m=1e-4,
+        energy_eV=1.0e9,
+        dispersion_x_m=eta_x,
+        dispersion_y_m=0.0,
+    )
+
+
+def test_prune_drops_sextupole_in_nondispersive_region():
+    """A sextupole sitting in a drift-only region must be removed from BO
+    variables — its k2 cannot affect chromaticity at zero dispersion."""
+    lattice = LatticeDesign(
+        name="x",
+        elements=[
+            Drift(name="D1", length_m=0.5),
+            Quadrupole(
+                name="QF",
+                length_m=0.2,
+                k1_1_per_m2=2.0,
+                k1_1_per_m2_min=-4.0,
+                k1_1_per_m2_max=4.0,
+            ),
+            Drift(name="D2", length_m=0.3),
+            Sextupole(
+                name="SF",
+                length_m=0.2,
+                k2_1_per_m3=5.0,
+                k2_1_per_m3_min=-50.0,
+                k2_1_per_m3_max=50.0,
+            ),
+            Drift(name="D3", length_m=0.5),
+        ],
+    )
+    problem = build_optimization_problem(lattice, _requirements())
+    assert "SF.k2_1_per_m3" in problem.variables
+
+    # Dispersion zero everywhere — sextupole is decorative.
+    simulation = SimulationResult(
+        status="ok",
+        incoming=_twiss_at(0.0, eta_x=0.0),
+        outgoing=_twiss_at(1.7, eta_x=0.0),
+        per_element=[_twiss_at(s, eta_x=0.0) for s in (0.0, 0.5, 0.7, 1.0, 1.2, 1.7)],
+        total_length_m=1.7,
+    )
+    pruned = prune_nondispersive_sextupoles(problem, lattice, simulation)
+
+    assert "SF.k2_1_per_m3" not in pruned.variables
+    assert "QF.k1_1_per_m2" in pruned.variables
+    assert "SF.k2_1_per_m3" in pruned.variables_skipped
+    assert "η_x" in pruned.variables_skipped["SF.k2_1_per_m3"]
+
+
+def test_prune_keeps_sextupole_at_dispersive_location():
+    """A sextupole in a region with real dispersion must stay tunable."""
+    lattice = LatticeDesign(
+        name="x",
+        elements=[
+            Drift(name="D1", length_m=0.5),
+            Sextupole(
+                name="SF",
+                length_m=0.2,
+                k2_1_per_m3=5.0,
+                k2_1_per_m3_min=-50.0,
+                k2_1_per_m3_max=50.0,
+            ),
+            Drift(name="D2", length_m=0.5),
+        ],
+    )
+    problem = build_optimization_problem(lattice, _requirements())
+
+    # 5 cm dispersion at the sextupole — well above the 1 cm threshold.
+    simulation = SimulationResult(
+        status="ok",
+        incoming=_twiss_at(0.0, eta_x=0.0),
+        outgoing=_twiss_at(1.2, eta_x=0.05),
+        per_element=[
+            _twiss_at(0.0, eta_x=0.0),
+            _twiss_at(0.5, eta_x=0.05),
+            _twiss_at(0.7, eta_x=0.05),
+            _twiss_at(1.2, eta_x=0.05),
+        ],
+        total_length_m=1.2,
+    )
+    pruned = prune_nondispersive_sextupoles(problem, lattice, simulation)
+
+    assert "SF.k2_1_per_m3" in pruned.variables
+    assert "SF.k2_1_per_m3" not in pruned.variables_skipped
+
+
+def test_prune_refuses_to_empty_variable_list():
+    """If pruning would leave zero variables, leave the problem alone — better
+    to BO a useless surface than crash downstream callers."""
+    lattice = LatticeDesign(
+        name="x",
+        elements=[
+            Drift(name="D1", length_m=0.5),
+            Sextupole(
+                name="SF",
+                length_m=0.2,
+                k2_1_per_m3=5.0,
+                k2_1_per_m3_min=-50.0,
+                k2_1_per_m3_max=50.0,
+            ),
+            Drift(name="D2", length_m=0.5),
+        ],
+    )
+    problem = build_optimization_problem(lattice, _requirements())
+    assert "SF.k2_1_per_m3" in problem.variables
+
+    simulation = SimulationResult(
+        status="ok",
+        incoming=_twiss_at(0.0, eta_x=0.0),
+        outgoing=_twiss_at(1.2, eta_x=0.0),
+        per_element=[_twiss_at(s, eta_x=0.0) for s in (0.0, 0.5, 0.7, 1.2)],
+        total_length_m=1.2,
+    )
+    pruned = prune_nondispersive_sextupoles(problem, lattice, simulation)
+
+    assert "SF.k2_1_per_m3" in pruned.variables  # left alone

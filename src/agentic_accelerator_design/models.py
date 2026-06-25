@@ -348,6 +348,10 @@ class OptimizationProblem(BaseModel):
     variables: dict[str, "DesignVariable"]
     objective: Literal["target_twiss_match", "minimize_final_beta_sum"]
     objective_description: str
+    # Variables the planner emitted that we deliberately removed from BO,
+    # with the human-readable reason. Today this is only sextupoles whose
+    # chromatic kick is zero by construction (η_x ≈ 0 at the element).
+    variables_skipped: dict[str, str] = Field(default_factory=dict)
 
     @property
     def initial_point(self) -> dict[str, float]:

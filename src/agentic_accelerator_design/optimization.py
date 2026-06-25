@@ -150,6 +150,57 @@ def build_optimization_problem(
     )
 
 
+def prune_nondispersive_sextupoles(
+    problem: OptimizationProblem,
+    lattice: LatticeDesign,
+    simulation: SimulationResult,
+    threshold_m: float = 0.01,
+) -> OptimizationProblem:
+    """Drop Sextupole k2 variables whose element sits at |η_x| < threshold.
+
+    A sextupole's chromatic kick scales as ``k2 · η_x``, so at zero dispersion
+    its k2 has no effect on the loss surface and BO would just thrash. We
+    move the variable from ``variables`` into ``variables_skipped`` with the
+    reason recorded so the UI can surface it.
+
+    Caller should run one ``simulate_design`` on the planner's lattice first;
+    we look up dispersion at each sextupole's mid-point from ``per_element``.
+    """
+    if simulation.status != "ok" or not simulation.per_element:
+        return problem
+    # per_element[i] is the Twiss BEFORE element i (i=0 is the incoming beam);
+    # per_element[i+1] is AFTER element i. The dispersion seen by element i
+    # is best estimated as the mean of those two endpoints.
+    points = simulation.per_element
+    dropped: dict[str, str] = dict(problem.variables_skipped)
+    new_variables = dict(problem.variables)
+    for i, el in enumerate(lattice.elements):
+        if el.kind != "sextupole":
+            continue
+        # i indexes into the lattice; per_element has len(elements)+1 entries
+        # (points[i] is BEFORE element i, points[i+1] is AFTER).
+        before = points[i] if i < len(points) else points[-1]
+        after = points[i + 1] if (i + 1) < len(points) else points[-1]
+        eta_x = 0.5 * (before.dispersion_x_m + after.dispersion_x_m)
+        if abs(eta_x) < threshold_m:
+            for field in TUNABLE_FIELDS.get("sextupole", ()):
+                key = f"{el.name}.{field.name}"
+                if key in new_variables:
+                    new_variables.pop(key)
+                    dropped[key] = (
+                        f"η_x≈{eta_x:.3g} m at this sextupole is below the "
+                        f"{threshold_m:g}-m dispersion threshold; k2 cannot "
+                        "affect chromaticity here."
+                    )
+    if not new_variables:
+        # If pruning removed every tunable variable, leave the original
+        # problem alone — better to BO a useless surface than crash.
+        return problem
+    return problem.model_copy(
+        update={"variables": new_variables, "variables_skipped": dropped}
+    )
+
+
 def apply_parameters(
     lattice: LatticeDesign, params: Mapping[str, float]
 ) -> LatticeDesign:

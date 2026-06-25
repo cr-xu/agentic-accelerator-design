@@ -36,6 +36,7 @@ from .models import (
 from .optimization import (
     apply_parameters,
     build_optimization_problem,
+    prune_nondispersive_sextupoles,
     run_optimization,
     split_budget,
     suggest_budget,
@@ -778,9 +779,14 @@ def _finalize_winner(run: Run) -> bool:
     # lattice — Xopt then runs for N evals making zero progress.
     if run.lattice_design is not None and run.confirmed_requirements is not None:
         try:
-            run.optimization_problem = build_optimization_problem(
+            problem = build_optimization_problem(
                 run.lattice_design, run.confirmed_requirements
             )
+            if run.simulation_result is not None:
+                problem = prune_nondispersive_sextupoles(
+                    problem, run.lattice_design, run.simulation_result
+                )
+            run.optimization_problem = problem
             _save_artifact(
                 run,
                 "optimization_problem.json",
@@ -848,6 +854,18 @@ def _run_sparse_pass(run: Run) -> bool:
         run.push("step", {"step": "step-preeval", "status": "skipped"})
         run.push("preeval_skipped", {"reason": str(exc)})
         return False
+    # Prune sextupoles whose chromatic kick is zero by construction (the
+    # planner placed them outside any dispersive region). The Twiss data
+    # from _simulation_step already includes per-element dispersion.
+    if run.simulation_result is not None:
+        problem = prune_nondispersive_sextupoles(
+            problem, run.lattice_design, run.simulation_result
+        )
+        if problem.variables_skipped:
+            run.push(
+                "variables_skipped",
+                {"skipped": problem.variables_skipped},
+            )
     run.optimization_problem = problem
     _save_artifact(run, "optimization_problem.json", problem.model_dump(mode="json"))
 
