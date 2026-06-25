@@ -110,6 +110,11 @@ class Run:
         self._history: list[dict] = []
         self._done = False
         self.stop_event = threading.Event()
+        # Deterministic per-run seed: distinct across runs, reproducible within
+        # a run. Cross-host reproducibility is not promised.
+        self.seed: int = int.from_bytes(
+            hashlib.sha256(run_id.encode()).digest()[:4], "big"
+        )
         self.parsed_requirements: ParsedRequirements | None = None
         self.confirmed_requirements: ParsedRequirements | None = None
         self.lattice_design: LatticeDesign | None = None
@@ -809,7 +814,9 @@ def _simulation_step(run: Run) -> None:
     assert run.confirmed_requirements is not None
     assert run.lattice_design is not None
     run.push("step", {"step": "step-sim", "status": "running"})
-    result = simulate_design(run.confirmed_requirements.beam, run.lattice_design)
+    result = simulate_design(
+        run.confirmed_requirements.beam, run.lattice_design, seed=run.seed
+    )
     run.simulation_result = result
     _save_artifact(run, "simulation.json", result.model_dump(mode="json"))
     if result.status == "ok":
@@ -859,6 +866,7 @@ def _run_sparse_pass(run: Run) -> bool:
         on_iteration=on_iter,
         random_evaluations=5,
         bayes_evaluations=0,
+        seed=run.seed,
         stop_event=run.stop_event,
     )
     run.sparse_eval_result = sparse
@@ -1014,6 +1022,7 @@ def _optimization_step(run: Run) -> None:
         on_iteration=on_iteration,
         random_evaluations=random_n,
         bayes_evaluations=bayes_n,
+        seed=run.seed,
         stop_event=run.stop_event,
     )
     run.optimization_result = result
@@ -1033,7 +1042,7 @@ def _emit_best_solution(run: Run, result: OptimizationResult) -> None:
     run.push("step", {"step": "step-best", "status": "running"})
     tuned = apply_parameters(run.lattice_design, result.best_params)
     tuned = augment_lattice_units(run.confirmed_requirements.beam, tuned)
-    tuned_sim = simulate_design(run.confirmed_requirements.beam, tuned)
+    tuned_sim = simulate_design(run.confirmed_requirements.beam, tuned, seed=run.seed)
     run.tuned_lattice = tuned
     run.tuned_simulation = tuned_sim
     best_payload = {

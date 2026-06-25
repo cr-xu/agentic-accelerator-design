@@ -22,7 +22,12 @@ from .models import (
     SimulationResult,
     TargetTwiss,
 )
-from .simulation import FodoSimulation, MissingDependencyError, simulate_design
+from .simulation import (
+    DEFAULT_NUM_PARTICLES,
+    FodoSimulation,
+    MissingDependencyError,
+    simulate_design,
+)
 
 
 class TunableField(NamedTuple):
@@ -246,8 +251,14 @@ def run_optimization(
     bayes_evaluations: int = 20,
     seed: int = 42,
     stop_event: threading.Event | None = None,
+    num_particles: int = DEFAULT_NUM_PARTICLES,
 ) -> OptimizationResult:
-    """Run Xopt over `problem`; iteration 0 is always the planner's initial design."""
+    """Run Xopt over `problem`; iteration 0 is always the planner's initial design.
+
+    `seed` is reused for every per-evaluation simulation so the particle
+    realization is fixed across BO steps — without that the BO surface picks
+    up sampling noise that masks the real signal.
+    """
     state: dict[str, Any] = {
         "i": 0,
         "best_loss": float("inf"),
@@ -287,7 +298,7 @@ def run_optimization(
 
     def evaluate_at(params: dict[str, float]) -> float:
         tuned = apply_parameters(lattice, params)
-        sim = simulate_design(beam, tuned)
+        sim = simulate_design(beam, tuned, seed=seed, num_particles=num_particles)
         return evaluate_loss(sim, problem, requirements)
 
     initial_params = {k: float(v) for k, v in problem.initial_point.items()}

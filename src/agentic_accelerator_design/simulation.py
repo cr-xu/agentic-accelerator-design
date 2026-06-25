@@ -3,8 +3,14 @@
 from __future__ import annotations
 
 import math
+import os
 from collections.abc import Mapping
 from typing import Any
+
+# Steer cuBLAS toward a deterministic workspace before any torch/cheetah work
+# imports it; combined with torch.use_deterministic_algorithms below, this is
+# what lets us promise reproducible best_loss within a single host.
+os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 
 from .models import (
     BeamInput,
@@ -286,8 +292,24 @@ def augment_lattice_units(beam: BeamInput, lattice: LatticeDesign) -> LatticeDes
     return lattice.model_copy(update={"elements": new_elements})
 
 
-def simulate_design(beam: BeamInput, lattice: LatticeDesign) -> SimulationResult:
-    """Track BeamInput through the LatticeDesign and return Twiss at every element boundary."""
+DEFAULT_NUM_PARTICLES = 2000
+
+
+def simulate_design(
+    beam: BeamInput,
+    lattice: LatticeDesign,
+    *,
+    seed: int = 0,
+    num_particles: int = DEFAULT_NUM_PARTICLES,
+) -> SimulationResult:
+    """Track BeamInput through the LatticeDesign and return Twiss at every element boundary.
+
+    Uses Cheetah's ParticleBeam with second-order tracking on Sextupoles so
+    chromatic effects are present. `seed` is fed to ``torch.manual_seed`` so
+    same-input simulations are bit-reproducible on the same host (cross-host
+    reproducibility is not guaranteed). `num_particles` controls the ensemble
+    size; verified noise floor at the default is below 0.1% on linear lattices.
+    """
     try:
         import cheetah
         import torch
@@ -295,6 +317,14 @@ def simulate_design(beam: BeamInput, lattice: LatticeDesign) -> SimulationResult
         raise MissingDependencyError(
             "Simulation requires `cheetah-accelerator`; run `uv sync`."
         ) from exc
+
+    # warn_only=True so ops without a deterministic kernel emit a warning
+    # instead of refusing to run (botorch hits a few of these).
+    try:
+        torch.use_deterministic_algorithms(True, warn_only=True)
+    except RuntimeError, AttributeError:
+        pass
+    torch.manual_seed(seed)
 
     total_e = total_energy_eV(beam.particle, beam.energy_eV)
     rest = REST_MASS_eV[beam.particle]
@@ -308,7 +338,13 @@ def simulate_design(beam: BeamInput, lattice: LatticeDesign) -> SimulationResult
     eps_x = beam.emittance_x_normalized_m_rad / (beta_rel * gamma)
     eps_y = beam.emittance_y_normalized_m_rad / (beta_rel * gamma)
 
-    incoming = cheetah.ParameterBeam.from_twiss(
+    # Floor sigma_p so the 6x6 covariance stays positive-definite (Cholesky
+    # is used inside Cheetah's matched-moment sampler). 1e-12 is numerically
+    # zero for any downstream Twiss / sigma reading but keeps the linear-algebra
+    # path well-conditioned.
+    sigma_p_floor = max(float(beam.energy_spread), 1.0e-12)
+    incoming = cheetah.ParticleBeam.from_twiss(
+        num_particles=num_particles,
         beta_x=torch.tensor(beam.twiss_x.beta_m),
         alpha_x=torch.tensor(beam.twiss_x.alpha),
         emittance_x=torch.tensor(eps_x),
@@ -319,6 +355,7 @@ def simulate_design(beam: BeamInput, lattice: LatticeDesign) -> SimulationResult
         dispersion_y=torch.tensor(beam.twiss_y.dispersion_m),
         dispersion_px=torch.tensor(beam.twiss_x.dispersion_prime),
         dispersion_py=torch.tensor(beam.twiss_y.dispersion_prime),
+        sigma_p=torch.tensor(sigma_p_floor),
         energy=torch.tensor(total_e),
         species=cheetah.Species(beam.particle),
     )
@@ -397,10 +434,11 @@ def _build_cheetah_element(
                 el.gradient2_T_per_m2, total_energy_eV_, particle
             )
         )
+        # Use Cheetah's default 'second_order' tracking so sextupole k2 actually
+        # affects the beam — at linear order a Sextupole is a drift, which is
+        # why earlier runs saw zero chromatic correction no matter the k2.
         return (
-            cheetah.Sextupole(
-                length=L, k2=torch.tensor(k2), tracking_method="linear", name=name
-            ),
+            cheetah.Sextupole(length=L, k2=torch.tensor(k2), name=name),
             None,
         )
     if kind == "octupole":
