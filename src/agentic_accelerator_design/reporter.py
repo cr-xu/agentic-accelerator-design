@@ -6,6 +6,7 @@ import json
 from collections.abc import Callable
 from typing import Any
 
+from .chromaticity import Chromaticity
 from .config import LLMRuntimeConfig
 from .models import (
     LatticeDesign,
@@ -46,6 +47,7 @@ def generate_report(
     config: LLMRuntimeConfig,
     completion_client: CompletionClient | None = None,
     sparse_verdict: SparseVerdict | None = None,
+    chromaticity: Chromaticity | None = None,
 ) -> ReportOutput:
     """Return {name, report} for the pipeline's Results card via the LLM."""
     client = completion_client or _load_litellm_completion()
@@ -64,6 +66,7 @@ def generate_report(
                     optimization,
                     tuned_simulation,
                     sparse_verdict,
+                    chromaticity,
                 ),
             },
         ],
@@ -86,6 +89,7 @@ def _build_v2_prompt(
     optimization: OptimizationResult | None,
     tuned_simulation: SimulationResult | None,
     sparse_verdict: SparseVerdict | None = None,
+    chromaticity: Chromaticity | None = None,
 ) -> str:
     parts = [
         "Requirements:\n" + requirements.model_dump_json(indent=2),
@@ -113,6 +117,17 @@ def _build_v2_prompt(
             f"Tuned simulation outgoing β_x={tuned_simulation.outgoing.beta_x_m:.3g} m, "
             f"β_y={tuned_simulation.outgoing.beta_y_m:.3g} m."
         )
+    if chromaticity is not None:
+        if chromaticity.well_defined:
+            parts.append(
+                f"Chromaticity ({chromaticity.mode} mode): "
+                f"ξ_x={chromaticity.xi_x:+.3g}, ξ_y={chromaticity.xi_y:+.3g}."
+            )
+        else:
+            parts.append(
+                f"Chromaticity ({chromaticity.mode} mode): undefined "
+                "(cell unstable at perturbed momentum)."
+            )
     return "\n\n".join(parts)
 
 
@@ -166,6 +181,7 @@ def judge_sparse_eval(
     sparse_result: OptimizationResult,
     config: LLMRuntimeConfig,
     completion_client: CompletionClient | None = None,
+    chromaticity: Chromaticity | None = None,
 ) -> SparseVerdict:
     """LLM verdict on whether the sparse pre-eval shows a tunable lattice."""
     client = completion_client or _load_litellm_completion()
@@ -178,7 +194,7 @@ def judge_sparse_eval(
             {
                 "role": "user",
                 "content": _build_sparse_verdict_prompt(
-                    requirements, lattice, sparse_result
+                    requirements, lattice, sparse_result, chromaticity
                 ),
             },
         ],
@@ -198,19 +214,32 @@ def _build_sparse_verdict_prompt(
     requirements: ParsedRequirements,
     lattice: LatticeDesign,
     sparse_result: OptimizationResult,
+    chromaticity: Chromaticity | None = None,
 ) -> str:
     loss_trace = [it.loss for it in sparse_result.iterations]
-    return (
-        "Requirements:\n"
-        + requirements.model_dump_json(indent=2)
-        + "\n\nLattice:\n"
-        + lattice.model_dump_json(indent=2)
-        + f"\n\nSparse pre-eval pass — {len(loss_trace)} evaluations.\n"
-        + f"Loss trace (iter 0 = planner's initial): {loss_trace}\n"
-        + f"Initial loss: {sparse_result.initial_loss}\n"
-        + f"Best loss so far: {sparse_result.best_loss}\n"
-        + f"Best params found: {sparse_result.best_params}"
-    )
+    parts = [
+        "Requirements:\n" + requirements.model_dump_json(indent=2),
+        "Lattice:\n" + lattice.model_dump_json(indent=2),
+        f"Sparse pre-eval pass — {len(loss_trace)} evaluations.\n"
+        f"Loss trace (iter 0 = planner's initial): {loss_trace}\n"
+        f"Initial loss: {sparse_result.initial_loss}\n"
+        f"Best loss so far: {sparse_result.best_loss}\n"
+        f"Best params found: {sparse_result.best_params}",
+    ]
+    if chromaticity is not None:
+        if chromaticity.well_defined:
+            parts.append(
+                f"Chromaticity ({chromaticity.mode} mode) at the planner's "
+                f"initial lattice: ξ_x={chromaticity.xi_x:+.3g}, "
+                f"ξ_y={chromaticity.xi_y:+.3g}. Natural quad-only chromaticity "
+                "is typically O(-1) per plane; corrected designs land near |ξ|<0.5."
+            )
+        else:
+            parts.append(
+                f"Chromaticity ({chromaticity.mode} mode): undefined — the cell "
+                "is unstable at perturbed momentum. Treat as infeasible."
+            )
+    return "\n\n".join(parts)
 
 
 class LiteLLMReporter:

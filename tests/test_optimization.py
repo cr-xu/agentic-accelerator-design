@@ -534,9 +534,7 @@ def test_evaluate_loss_chromaticity_path_returns_inf_on_unstable_lattice():
         total_length_m=0.3,
         error="diverged",
     )
-    assert math.isinf(
-        evaluate_loss(failed, problem, reqs, lattice=bad_lattice, seed=7)
-    )
+    assert math.isinf(evaluate_loss(failed, problem, reqs, lattice=bad_lattice, seed=7))
 
 
 def test_problem_to_xopt_vocs_round_trip():

@@ -23,6 +23,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ValidationError
 from starlette.types import Scope
 
+from .chromaticity import Chromaticity, compute_chromaticity
 from .config import resolve_report_llm_config
 from .models import (
     LatticeDesign,
@@ -150,6 +151,10 @@ class Run:
         # Set once the design loop emits its candidate_history_final event so
         # the finally-block backstop doesn't double-push on normal exit.
         self._history_finalized: bool = False
+        # Chromaticity of the planner's initial lattice (computed once per
+        # design attempt for the verdict LLM) and of the tuned best solution.
+        self.chromaticity: Chromaticity | None = None
+        self.tuned_chromaticity: Chromaticity | None = None
 
     def push(self, event: str, data: object | None = None) -> None:
         """Safe to call from any thread."""
@@ -902,6 +907,11 @@ def _judge_via_llm(run: Run) -> SparseVerdict | None:
     assert run.confirmed_requirements is not None
     assert run.lattice_design is not None
     assert run.sparse_eval_result is not None
+    # Only compute chromaticity when it's relevant — either the user asked
+    # for a chromaticity target, or the planner placed sextupoles. Avoids 3x
+    # tracking cost on every plain Twiss-match retry.
+    chrom = _maybe_compute_chromaticity(run)
+    run.chromaticity = chrom
     run.push("thinking", {"active": True, "step": "step-preeval"})
     try:
         config = resolve_report_llm_config()
@@ -910,6 +920,7 @@ def _judge_via_llm(run: Run) -> SparseVerdict | None:
             lattice=run.lattice_design,
             sparse_result=run.sparse_eval_result,
             config=config,
+            chromaticity=chrom,
         )
     except Exception as exc:
         run.push("step", {"step": "step-preeval", "status": "error"})
@@ -918,6 +929,26 @@ def _judge_via_llm(run: Run) -> SparseVerdict | None:
     finally:
         run.push("thinking", {"active": False, "step": "step-preeval"})
     return verdict
+
+
+def _maybe_compute_chromaticity(run: Run) -> Chromaticity | None:
+    assert run.confirmed_requirements is not None
+    assert run.lattice_design is not None
+    target = run.confirmed_requirements.target
+    has_target = target is not None and (
+        target.chromaticity_x is not None or target.chromaticity_y is not None
+    )
+    has_sext = any(el.kind == "sextupole" for el in run.lattice_design.elements)
+    if not has_target and not has_sext:
+        return None
+    try:
+        return compute_chromaticity(
+            run.confirmed_requirements, run.lattice_design, seed=run.seed
+        )
+    except Exception:
+        # Chromaticity is advisory context for the verdict LLM; never let it
+        # crash the pipeline if Cheetah barfs on a pathological lattice.
+        return None
 
 
 def _is_contender(sparse_loss: float | None, best_so_far: float | None) -> bool:
@@ -1097,6 +1128,7 @@ def _report_step(run: Run) -> None:
             tuned_simulation=run.tuned_simulation,
             config=config,
             sparse_verdict=run.sparse_verdict,
+            chromaticity=run.tuned_chromaticity or run.chromaticity,
         )
     except Exception as exc:
         run.push("step", {"step": "step-reporter", "status": "error"})
