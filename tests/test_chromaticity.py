@@ -36,14 +36,11 @@ def _beam(energy_eV: float = 1.0e9) -> BeamInput:
     )
 
 
-def _reqs(
-    topology: str = "transport", beam: BeamInput | None = None
-) -> ParsedRequirements:
+def _reqs(beam: BeamInput | None = None) -> ParsedRequirements:
     return ParsedRequirements(
         summary="x",
         beam=beam or _beam(),
         notes=NotesBundle(),
-        lattice_topology=topology,  # type: ignore[arg-type]
     )
 
 
@@ -80,10 +77,9 @@ def test_pure_fodo_natural_chromaticity_matches_hand_calculation():
         ],
     )
 
-    result = compute_chromaticity(_reqs("ring"), lattice)
+    result = compute_chromaticity(_reqs(), lattice)
 
     assert result.well_defined
-    assert result.mode == "ring"
     assert result.xi_x == pytest.approx(-0.059775, abs=1e-4)
     assert result.xi_y == pytest.approx(-0.097122, abs=1e-4)
 
@@ -111,7 +107,7 @@ def test_sextupole_contribution_matches_textbook_prefactor():
             ],
         )
 
-    reqs = _reqs("ring")
+    reqs = _reqs()
     c0 = compute_chromaticity(reqs, lattice(0.0))
     c5 = compute_chromaticity(reqs, lattice(5000.0))
 
@@ -130,7 +126,7 @@ def test_natural_chromaticity_includes_dipole_term():
         elements=[Dipole(name="B1", length_m=0.5, bend_angle_rad=0.1)],
     )
 
-    result = compute_chromaticity(_reqs("ring"), lattice)
+    result = compute_chromaticity(_reqs(), lattice)
 
     assert result.well_defined
     assert result.xi_x == pytest.approx(-0.007958, abs=1e-5)
@@ -168,20 +164,6 @@ def test_back_compat_signature_keeps_seed_delta_num_particles():
     assert "num_particles" in params
 
 
-def test_dispatch_records_mode_field():
-    pytest.importorskip("cheetah")
-    lattice = LatticeDesign(
-        name="drift",
-        elements=[Drift(name="D1", length_m=1.0)],
-    )
-
-    transport_result = compute_chromaticity(_reqs("transport"), lattice)
-    ring_result = compute_chromaticity(_reqs("ring"), lattice)
-
-    assert transport_result.mode == "transport"
-    assert ring_result.mode == "ring"
-
-
 def test_non_dispersive_sextupole_contributes_zero_to_chromaticity():
     """The line-integral formula gives β·η·k2·L; with η=0 at the sextupole, the contribution is exactly zero."""
     pytest.importorskip("cheetah")
@@ -201,7 +183,7 @@ def test_non_dispersive_sextupole_contributes_zero_to_chromaticity():
             ],
         )
 
-    reqs = _reqs("transport")
+    reqs = _reqs()
     c0 = compute_chromaticity(reqs, lattice(0.0))
     c1 = compute_chromaticity(reqs, lattice(10000.0))
 

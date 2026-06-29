@@ -241,14 +241,13 @@ def test_generate_report_includes_chromaticity_in_prompt_when_present():
             ]
         }
 
-    chrom = Chromaticity(xi_x=-0.7, xi_y=-0.4, mode="ring", well_defined=True)
+    chrom = Chromaticity(xi_x=-0.7, xi_y=-0.4, well_defined=True)
     generate_report(
         requirements, lattice, sim, opt, sim, config, fake, chromaticity=chrom
     )
 
     user_msg = captured["messages"][1]["content"]
     assert "Chromaticity" in user_msg
-    assert "ring" in user_msg
     assert "-0.7" in user_msg
 
 
@@ -277,7 +276,7 @@ def test_judge_sparse_eval_receives_chromaticity_in_prompt():
             ]
         }
 
-    chrom = Chromaticity(xi_x=-0.5, xi_y=-0.3, mode="ring", well_defined=True)
+    chrom = Chromaticity(xi_x=-0.5, xi_y=-0.3, well_defined=True)
     judge_sparse_eval(requirements, lattice, opt, config, fake, chromaticity=chrom)
 
     user_msg = captured["messages"][1]["content"]
@@ -310,7 +309,7 @@ def test_judge_sparse_eval_marks_unstable_cell_in_prompt():
             ]
         }
 
-    bad = Chromaticity(xi_x=None, xi_y=None, mode="ring", well_defined=False)
+    bad = Chromaticity(xi_x=None, xi_y=None, well_defined=False)
     judge_sparse_eval(requirements, lattice, opt, config, fake, chromaticity=bad)
 
     user_msg = captured["messages"][1]["content"]

@@ -37,12 +37,11 @@ def _beam(energy_eV: float = 1.0e9) -> BeamInput:
     )
 
 
-def _reqs(topology: str = "ring", beam: BeamInput | None = None) -> ParsedRequirements:
+def _reqs(beam: BeamInput | None = None) -> ParsedRequirements:
     return ParsedRequirements(
         summary="exploratory",
         beam=beam or _beam(),
         notes=NotesBundle(),
-        lattice_topology=topology,  # type: ignore[arg-type]
     )
 
 
@@ -68,7 +67,7 @@ def test_xi_sign_shifts_with_positive_k2_in_dispersive_region():
     formula. A regression that flipped the y-plane sign or dropped one of the
     planes would fail this directional check."""
     pytest.importorskip("cheetah")
-    reqs = _reqs("ring")
+    reqs = _reqs()
     baseline = compute_chromaticity(reqs, _dispersive_sextupole_fodo(k2=0.0))
     with_sext = compute_chromaticity(reqs, _dispersive_sextupole_fodo(k2=5000.0))
 
@@ -79,29 +78,3 @@ def test_xi_sign_shifts_with_positive_k2_in_dispersive_region():
     assert shift_y < 0
     assert abs(shift_x) > 1.0
     assert abs(shift_y) > 1.0
-
-
-def test_mode_field_preserved_for_unstable_lattice():
-    """An unstable lattice must surface well_defined=False with the requested
-    mode label still attached — reporter.py keys off `.mode` even on the failure
-    branch."""
-    pytest.importorskip("cheetah")
-    bad_lattice = LatticeDesign(
-        name="unstable",
-        elements=[
-            Quadrupole(name="QF", length_m=0.3, k1_1_per_m2=5000.0),
-            Drift(name="D", length_m=1.0),
-        ],
-    )
-
-    ring_result = compute_chromaticity(_reqs("ring"), bad_lattice)
-    transport_result = compute_chromaticity(_reqs("transport"), bad_lattice)
-
-    # Precondition: fixture must actually produce an unstable lattice so the
-    # mode-preservation assert below is meaningful. Fail loudly if the fixture
-    # drifts and starts producing a well-defined result.
-    assert ring_result.well_defined is False, "fixture must produce unstable lattice"
-    assert transport_result.well_defined is False
-    assert ring_result.xi_x is None and transport_result.xi_x is None
-    assert ring_result.mode == "ring"
-    assert transport_result.mode == "transport"

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
-from typing import Any, Literal
+from typing import Any
 
 from .config import LLMRuntimeConfig
 from .models import ParsedRequirements
@@ -32,63 +32,9 @@ _SYSTEM_PROMPT = (
     "value, set 'target.chromaticity_x' and/or 'target.chromaticity_y' to "
     "the requested numeric values (commonly 0.0 for full correction). Leave "
     "them null when the user doesn't ask about chromaticity. "
-    "LATTICE TOPOLOGY — set 'lattice_topology' to 'ring' for closed-orbit "
-    "systems (storage ring, synchrotron, collider, periodic cell, recirculating "
-    "linac); to 'transport' for one-pass systems (transfer line, beamline, "
-    "linac, injection, extraction); to 'unknown' only when the request is "
-    "genuinely ambiguous about whether the beam closes back on itself. "
-    "Default to 'transport' if the user simply names a beamline without "
-    "saying it's periodic; default to 'ring' if they say 'cell' or 'periodic' "
-    "even once. "
     "Return ONLY a JSON object — no markdown fences, "
     "no commentary."
 )
-
-
-_RING_KEYWORDS = (
-    "ring",
-    "periodic",
-    "storage",
-    "synchrotron",
-    "collider",
-    "closed orbit",
-    "one-turn",
-    "recirculat",
-    "arc cell",
-    "fodo cell",
-)
-
-_TRANSPORT_KEYWORDS = (
-    "transport",
-    "transfer line",
-    "beamline",
-    "beam line",
-    "linac",
-    "one-pass",
-    "injection",
-    "extraction",
-    "transferline",
-)
-
-
-def infer_lattice_topology(
-    parsed: ParsedRequirements,
-) -> Literal["ring", "transport"]:
-    """Default 'transport': its chromaticity metric is well-defined on any lattice; ring-mode requires periodicity."""
-    parts = [
-        parsed.objective or "",
-        parsed.summary or "",
-        parsed.notes.lattice if parsed.notes else "",
-        parsed.notes.goal if parsed.notes else "",
-    ]
-    text = " ".join(p for p in parts if p).lower()
-    if not text:
-        return "transport"
-    ring_hits = sum(1 for kw in _RING_KEYWORDS if kw in text)
-    transport_hits = sum(1 for kw in _TRANSPORT_KEYWORDS if kw in text)
-    if ring_hits > transport_hits:
-        return "ring"
-    return "transport"
 
 
 def parse_requirements(
@@ -108,12 +54,7 @@ def parse_requirements(
     )
     text = _response_text(response)
     data = _extract_json(text)
-    parsed = ParsedRequirements.model_validate(data)
-    if parsed.lattice_topology == "unknown":
-        parsed = parsed.model_copy(
-            update={"lattice_topology": infer_lattice_topology(parsed)}
-        )
-    return parsed
+    return ParsedRequirements.model_validate(data)
 
 
 def _build_user_prompt(prompt: str) -> str:

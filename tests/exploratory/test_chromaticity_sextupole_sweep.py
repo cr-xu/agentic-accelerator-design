@@ -38,12 +38,11 @@ def _beam(energy_eV: float = 1.0e9) -> BeamInput:
     )
 
 
-def _reqs(topology: str = "ring", beam: BeamInput | None = None) -> ParsedRequirements:
+def _reqs(beam: BeamInput | None = None) -> ParsedRequirements:
     return ParsedRequirements(
         summary="x",
         beam=beam or _beam(),
         notes=NotesBundle(),
-        lattice_topology=topology,  # type: ignore[arg-type]
     )
 
 
@@ -70,7 +69,7 @@ def test_k2_at_plus_5000_pins_absolute_xi():
     y-plane sextupole term would shift these. Linear-in-k2 alone would not
     pin the magnitude — these absolute values do."""
     pytest.importorskip("cheetah")
-    c = compute_chromaticity(_reqs("ring"), _dispersive_with_sextupole(5000.0))
+    c = compute_chromaticity(_reqs(), _dispersive_with_sextupole(5000.0))
     assert c.well_defined
     assert c.xi_x == pytest.approx(+32.075, abs=1e-2)
     assert c.xi_y == pytest.approx(-74.485, abs=1e-2)
@@ -81,7 +80,7 @@ def test_k2_negative_pins_opposite_sign_absolute_xi():
     'sign flips' but the correct prefactor and η magnitude in the negative
     direction."""
     pytest.importorskip("cheetah")
-    c = compute_chromaticity(_reqs("ring"), _dispersive_with_sextupole(-5000.0))
+    c = compute_chromaticity(_reqs(), _dispersive_with_sextupole(-5000.0))
     assert c.well_defined
     assert c.xi_x == pytest.approx(-32.255, abs=1e-2)
     assert c.xi_y == pytest.approx(+74.149, abs=1e-2)
@@ -94,8 +93,8 @@ def test_swept_k2_pins_slope_per_unit_k2():
     this slope; the existing test's 'envelope grows with |k2|' check would not."""
     pytest.importorskip("cheetah")
 
-    c0 = compute_chromaticity(_reqs("ring"), _dispersive_with_sextupole(0.0))
-    c1000 = compute_chromaticity(_reqs("ring"), _dispersive_with_sextupole(1000.0))
+    c0 = compute_chromaticity(_reqs(), _dispersive_with_sextupole(0.0))
+    c1000 = compute_chromaticity(_reqs(), _dispersive_with_sextupole(1000.0))
 
     assert c0.well_defined and c1000.well_defined
     slope_x = (c1000.xi_x - c0.xi_x) / 1000.0
@@ -128,7 +127,7 @@ def test_dual_sextupole_xi_x_pins_to_known_value():
             ],
         )
 
-    reqs = _reqs("ring")
+    reqs = _reqs()
     c0 = compute_chromaticity(reqs, lattice(0.0, 0.0))
     c_both = compute_chromaticity(reqs, lattice(1500.0, 1500.0))
 
@@ -159,7 +158,7 @@ def test_non_dispersive_sextupole_contributes_zero_chromaticity():
             ],
         )
 
-    reqs = _reqs("ring")
+    reqs = _reqs()
     k2 = 3000.0
     nd0 = compute_chromaticity(reqs, non_dispersive(0.0))
     nd_k = compute_chromaticity(reqs, non_dispersive(k2))
@@ -184,7 +183,7 @@ def test_extreme_k2_degrades_gracefully():
     """Extreme |k2| produces a far larger |ξ_x| than a moderate baseline (or signals failure cleanly)."""
     pytest.importorskip("cheetah")
 
-    reqs = _reqs("ring")
+    reqs = _reqs()
     c_moderate = compute_chromaticity(reqs, _dispersive_with_sextupole(1000.0), seed=7)
     c_extreme = compute_chromaticity(reqs, _dispersive_with_sextupole(1.0e6), seed=7)
 
@@ -205,7 +204,7 @@ def test_sextupole_between_fd_pair_moves_both_planes():
     """A sextupole sitting between focusing and defocusing quads in a dispersive section should disturb both xi_x and xi_y (cross-plane coupling via dispersion)."""
     pytest.importorskip("cheetah")
 
-    reqs = _reqs("ring")
+    reqs = _reqs()
     c0 = compute_chromaticity(reqs, _dispersive_with_sextupole(0.0), seed=7)
     c1 = compute_chromaticity(reqs, _dispersive_with_sextupole(4000.0), seed=7)
 
@@ -241,7 +240,7 @@ def test_opposite_sign_sextupoles_partially_cancel():
             ],
         )
 
-    reqs = _reqs("ring")
+    reqs = _reqs()
     k2 = 5000.0
     c0 = compute_chromaticity(reqs, lattice(0.0, 0.0), seed=7)
     c_solo = compute_chromaticity(reqs, lattice(k2, 0.0), seed=7)

@@ -39,12 +39,11 @@ def _beam(particle: str = "electron", energy_eV: float = 1.0e9) -> BeamInput:
     )
 
 
-def _reqs(beam: BeamInput, topology: str = "ring") -> ParsedRequirements:
+def _reqs(beam: BeamInput) -> ParsedRequirements:
     return ParsedRequirements(
         summary="exploratory",
         beam=beam,
         notes=NotesBundle(),
-        lattice_topology=topology,  # type: ignore[arg-type]
     )
 
 

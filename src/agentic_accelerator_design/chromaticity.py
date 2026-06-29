@@ -12,7 +12,6 @@ previous 5000-particle second-moment metric could not deliver.
 from __future__ import annotations
 
 import math
-from typing import Literal
 
 from pydantic import BaseModel
 
@@ -37,19 +36,7 @@ class Chromaticity(BaseModel):
 
     xi_x: float | None
     xi_y: float | None
-    mode: Literal["ring", "transport"]
     well_defined: bool
-
-
-def _resolve_mode(
-    requirements: ParsedRequirements,
-) -> Literal["ring", "transport"]:
-    # ParsedRequirements may carry the "unknown" placeholder when built
-    # outside parse_requirements; transport is the safer default.
-    topology = requirements.lattice_topology
-    if topology == "ring":
-        return "ring"
-    return "transport"
 
 
 def _propagate_twiss(
@@ -157,12 +144,11 @@ def compute_chromaticity(
     propagation, not three perturbed-energy particle tracks.
     """
     del seed, delta, num_particles  # signature-only; no longer used
-    mode = _resolve_mode(requirements)
     beam = requirements.beam
 
     points = _propagate_twiss(beam, lattice)
     if points is None:
-        return Chromaticity(xi_x=None, xi_y=None, mode=mode, well_defined=False)
+        return Chromaticity(xi_x=None, xi_y=None, well_defined=False)
 
     total_e = total_energy_eV(beam.particle, beam.energy_eV)
     xi_x = 0.0
@@ -197,5 +183,5 @@ def compute_chromaticity(
                 xi_x -= _INV_FOUR_PI * beta_x * (angle * angle) / el.length_m
 
     if not (math.isfinite(xi_x) and math.isfinite(xi_y)):
-        return Chromaticity(xi_x=None, xi_y=None, mode=mode, well_defined=False)
-    return Chromaticity(xi_x=xi_x, xi_y=xi_y, mode=mode, well_defined=True)
+        return Chromaticity(xi_x=None, xi_y=None, well_defined=False)
+    return Chromaticity(xi_x=xi_x, xi_y=xi_y, well_defined=True)

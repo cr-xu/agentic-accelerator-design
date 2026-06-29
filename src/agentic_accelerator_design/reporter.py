@@ -119,12 +119,12 @@ def _build_v2_prompt(
     if chromaticity is not None:
         if chromaticity.well_defined:
             parts.append(
-                f"Chromaticity ({chromaticity.mode} mode, ξ = dν/dδ): "
+                f"Chromaticity (ξ = dν/dδ): "
                 f"ξ_x={chromaticity.xi_x:+.3g}, ξ_y={chromaticity.xi_y:+.3g}."
             )
         else:
             parts.append(
-                f"Chromaticity ({chromaticity.mode} mode): undefined "
+                "Chromaticity: undefined "
                 "(Twiss propagation failed — lattice is unstable)."
             )
     return "\n\n".join(parts)
@@ -227,16 +227,15 @@ def _build_sparse_verdict_prompt(
     if chromaticity is not None:
         if chromaticity.well_defined:
             parts.append(
-                f"Chromaticity ({chromaticity.mode} mode, ξ = dν/dδ) at the "
-                f"planner's initial lattice: ξ_x={chromaticity.xi_x:+.3g}, "
-                f"ξ_y={chromaticity.xi_y:+.3g}. Natural quad-only chromaticity "
-                "is typically negative O(1) per plane; corrected designs "
-                "land near |ξ|<0.5."
+                f"Chromaticity (ξ = dν/dδ) at the planner's initial lattice: "
+                f"ξ_x={chromaticity.xi_x:+.3g}, ξ_y={chromaticity.xi_y:+.3g}. "
+                "Natural quad-only chromaticity is typically negative O(1) per "
+                "plane; corrected designs land near |ξ|<0.5."
             )
         else:
             parts.append(
-                f"Chromaticity ({chromaticity.mode} mode): undefined — Twiss "
-                "propagation failed (lattice is unstable). Treat as infeasible."
+                "Chromaticity: undefined — Twiss propagation failed "
+                "(lattice is unstable). Treat as infeasible."
             )
     return "\n\n".join(parts)
 

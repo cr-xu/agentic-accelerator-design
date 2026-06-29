@@ -1713,13 +1713,11 @@ function renderBestSolution({ tuned_lattice, tuned_simulation, initial_loss, bes
 
 function renderChromaticityBlock(chrom) {
   if (!chrom) return '';
-  const modeBadge = `<span class="badge">${esc(chrom.mode)} mode</span>`;
   if (!chrom.well_defined) {
-    return `<div class="chromaticity-row">${modeBadge}<span class="muted">Chromaticity undefined — cell unstable at perturbed momentum.</span></div>`;
+    return `<div class="chromaticity-row"><span class="muted">Chromaticity undefined — cell unstable at perturbed momentum.</span></div>`;
   }
   const fmt = v => (v == null || !Number.isFinite(v)) ? '—' : (v >= 0 ? '+' : '') + v.toFixed(3);
   return `<div class="chromaticity-row">
-    ${modeBadge}
     <span>ξ_x = <strong>${fmt(chrom.xi_x)}</strong></span>
     <span>ξ_y = <strong>${fmt(chrom.xi_y)}</strong></span>
   </div>`;
@@ -2035,9 +2033,9 @@ function formatTick(v) {
 
 function collectEdits() {
   // Seed from the parsed payload so fields the form doesn't render
-  // (chromaticity_x/y, lattice_topology, ...) survive the round-trip.
-  // Otherwise the parser sets them but the user's Confirm strips them,
-  // and the optimizer silently runs without them.
+  // (e.g. chromaticity_x/y) survive the round-trip. Otherwise the parser
+  // sets them but the user's Confirm strips them, and the optimizer
+  // silently runs without them.
   const result = state.lastRequirements
     ? JSON.parse(JSON.stringify(state.lastRequirements))
     : {};

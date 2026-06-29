@@ -46,16 +46,12 @@ def _beam(energy_eV: float = 1.0e9) -> BeamInput:
     )
 
 
-def _reqs(
-    target: TargetTwiss | None = None,
-    topology: str = "ring",
-) -> ParsedRequirements:
+def _reqs(target: TargetTwiss | None = None) -> ParsedRequirements:
     return ParsedRequirements(
         summary="chromaticity-integration",
         beam=_beam(),
         target=target,
         notes=NotesBundle(),
-        lattice_topology=topology,  # type: ignore[arg-type]
     )
 
 
