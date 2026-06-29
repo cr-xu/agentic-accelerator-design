@@ -50,11 +50,50 @@ Direction:
 
 The backend matters more than the frontend. Pydantic validation should do real work, not just shape `notes` blobs.
 
+### Concrete request schema shape (2026-06-29)
+
+A narrower restatement of the field list the user wants for the request, tightening the wider direction above:
+
+- **`goal`** — natural-language description of intent.
+- **`constraints`** — list, mixing structured (equality / inequality / bounds) and free-text entries.
+- **`objectives`** — staged, ordered list: each entry is a quantitative objective for one stage of the design.
+- **`available_elements`** — list of element types (optionally with inventory counts and per-element bounds) the planner may use.
+- **`incoming`** — validates exactly one of three cases:
+  1. A path to a beam distribution file on disk (must `os.path.exists` before accepting).
+  2. A natural-language description of the incoming beam (e.g. "β = 10 m, ...").
+  3. A periodic-solution request (no incoming; the solver finds matched conditions).
+
+  The Pydantic validator must fail the request if none of the three is present, and must not silently fall back to a default beam.
+
+Stages are carried via the ordered `objectives` list rather than a parallel `stages` field; each objective entry owns the stage's variable subset, stopping condition, and self-judgement criteria.
+
+### Optimization-only fast path: user-supplied simulation script
+
+A more concrete version of the optimization-only mode mentioned above:
+
+- The user uploads an existing simulation file or script (Cheetah Python, `elegant` deck, or similar).
+- The pipeline **skips the design stages entirely** and greys them out in the UI.
+- The pipeline **builds the evaluator function** from the supplied script: set variables → run the simulation → extract objective(s) from the output.
+- The pipeline **emits the Xopt VOCS** for the declared variables, objectives, and constraints.
+- The pipeline **starts Xopt** directly on that evaluator.
+
+This is the most direct demonstration of the framework's value — skip planning, optimize someone's real lattice — and should be implementable well before the full multi-stage generative path.
+
 ### Runtime and budget model
 
 - Real runs must be able to run **indefinitely**: start a job on HPC, let it run for days or weeks, the LLM keeps iterating until it finds something or gives up.
 - Dev / test mode needs stopping conditions (small evaluation counts, single-stage caps). Make this a **system-level config** (env var or config object passed into the prompt context), not a hardcoded budget on the schema.
 - Iteration count per design is not the interesting knob. The orchestrator decides; the mode (dev / test / prod) decides whether to cap it.
+
+### Progress delivery modes
+
+Optimizer iteration updates should be a configurable delivery mode, not hardcoded streaming. Different execution backends and run shapes want different cadences:
+
+- **Streamed** — emit every iteration. Right for local runs that are medium-fast.
+- **Batched (interval)** — emit on a wall-clock or iteration-count interval. Right for super-fast remote runs that would otherwise flood the UI.
+- **Final-only** — emit once at the end. Right for super-slow remote runs where intermediate noise has no value.
+
+Pick the mode from a config setting on the run / optimization spec, with a sensible default per execution backend. The streaming layer reads this setting; it does not assume per-iteration emission.
 
 ### Sparse-eval fail-fast does NOT generalize to full-lattice design
 
@@ -74,6 +113,10 @@ Don't over-fix any single stage before the higher-priority pieces exist.
 - Higher-order physics: space charge, image charges from the pipe and magnets. Deferred; focus on easier stages first.
 - Optimization-attempt counters as a tuning surface. Stop fixating on "how many attempts." Plumb iteration to HPC, let the LLM decide.
 - Frontend polish ahead of backend correctness.
+
+### Experiment requests
+
+- **Try `elegant` against the existing test prompts** once the simple-optimization path is solid. Installation is likely to be painful (hours-scale), but it exercises the optimization-only fast path against a real-world script and bridges the framework into the wider accelerator-physics tooling ecosystem.
 
 ### Collaborators and dependencies
 
