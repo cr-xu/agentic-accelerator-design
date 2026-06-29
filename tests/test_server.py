@@ -236,6 +236,37 @@ def test_evaluate_run_quality_returns_ok_when_improved_and_targets_met():
     assert "improved" in reason.lower()
 
 
+def test_finalize_run_marks_partial_runs_replan_recommended(tmp_path, monkeypatch):
+    """The V3 autonomous-loop hook: any 'partial' run must surface
+    replan_recommended=True so the outer loop knows to iterate."""
+    monkeypatch.setattr(server_module, "_runs_dir", tmp_path)
+    run = _make_run()
+    _save_artifact(run, "prompt.txt", "x")
+    run.optimization_result = OptimizationResult(
+        status="ok",
+        initial_loss=10.0,
+        best_loss=10.0,  # 0% improvement → partial
+        best_params={"QF.k1_1_per_m2": 1.0, "QD.k1_1_per_m2": -1.0},
+        iterations=[],
+        total_iterations=20,
+    )
+    run.tuned_simulation = SimulationResult(
+        status="ok",
+        incoming=_twiss(),
+        outgoing=_twiss(),
+        per_element=[_twiss()],
+        total_length_m=0.4,
+    )
+
+    _finalize_run(run, error=None)
+
+    result = __import__("json").loads(
+        (tmp_path / run.run_id / "result.json").read_text()
+    )
+    assert result["status"] == "partial"
+    assert result["replan_recommended"] is True
+
+
 def test_save_and_finalize_writes_result_index_with_artifact_pointers(
     tmp_path, monkeypatch
 ):

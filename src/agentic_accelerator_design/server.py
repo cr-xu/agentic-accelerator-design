@@ -531,6 +531,10 @@ def _finalize_run(run: Run, error: str | None) -> None:
         "name": run.report_name or run.run_id,
         "status": status,
         "quality_reason": quality_reason,
+        # Persistent V3 hook: a "partial" run is exactly the case where the
+        # autonomous outer loop should try again with new planner context.
+        # V2 surfaces this; V3 consumes it.
+        "replan_recommended": status == "partial",
         "best_loss": best_loss,
         "date": _dt.datetime.now().isoformat(timespec="seconds"),
         "prompt": run.prompt,
@@ -1163,6 +1167,13 @@ def _emit_best_solution(run: Run, result: OptimizationResult) -> None:
     quality_status, quality_reason = _evaluate_run_quality(run, None)
     best_payload["quality_status"] = quality_status
     best_payload["quality_reason"] = quality_reason
+    # Hook for V3's autonomous loop: when BO didn't actually improve from the
+    # planner seed, mark the run as a candidate for re-planning so the next
+    # iteration can either try a topologically different design or widen the
+    # search. V2 surfaces the signal; the indefinite-loop wrapper in V3 acts on it.
+    if quality_status == "partial":
+        best_payload["replan_recommended"] = True
+        run.push("bo_replan_recommended", {"reason": quality_reason})
     _save_artifact(run, "best_solution.json", best_payload)
     run.push("section", {"id": "sec-best-solution"})
     run.push("best_solution", best_payload)
