@@ -25,6 +25,7 @@ from agentic_accelerator_design.server import (
     _budget_step,
     _design_loop,
     _emit_best_solution,
+    _evaluate_run_quality,
     _finalize_run,
     _save_artifact,
     _sparse_eval_step,
@@ -157,6 +158,84 @@ def test_budget_step_skips_when_no_tunable_quads():
     assert _budget_step(run) is False
 
 
+def test_evaluate_run_quality_returns_partial_when_bo_did_not_improve():
+    """The exact V2 ship-blocker: BO converges but improvement is 0% so the
+    seed wins. Old logic said 'ok'; honest logic says 'partial'."""
+    run = _make_run()
+    run.optimization_result = OptimizationResult(
+        status="ok",
+        initial_loss=11.43,
+        best_loss=11.43,  # zero improvement
+        best_params={"QF.k1_1_per_m2": 1.0, "QD.k1_1_per_m2": -1.0},
+        iterations=[],
+        total_iterations=100,
+    )
+    run.tuned_simulation = SimulationResult(
+        status="ok",
+        incoming=_twiss(8.0),
+        outgoing=_twiss(7.05),
+        per_element=[_twiss(8.0)],
+        total_length_m=0.4,
+    )
+
+    status, reason = _evaluate_run_quality(run, error=None)
+
+    assert status == "partial"
+    assert "improvement" in reason.lower()
+
+
+def test_evaluate_run_quality_returns_partial_when_targets_missed_despite_improvement():
+    """BO improved meaningfully but final β is still far from target. Honest
+    semantics: 'partial' — useful work happened, but the user's ask wasn't met."""
+    run = _make_run()
+    run.optimization_result = OptimizationResult(
+        status="ok",
+        initial_loss=10.0,
+        best_loss=1.0,  # 90% improvement, well above the 5% threshold
+        best_params={"QF.k1_1_per_m2": 1.5, "QD.k1_1_per_m2": -1.5},
+        iterations=[],
+        total_iterations=20,
+    )
+    # Target is β=3, achieved β=5.27 → 76% off the target
+    run.tuned_simulation = SimulationResult(
+        status="ok",
+        incoming=_twiss(10.0),
+        outgoing=_twiss(5.27),
+        per_element=[_twiss(10.0)],
+        total_length_m=0.4,
+    )
+
+    status, reason = _evaluate_run_quality(run, error=None)
+
+    assert status == "partial"
+    assert "targets missed" in reason.lower()
+
+
+def test_evaluate_run_quality_returns_ok_when_improved_and_targets_met():
+    run = _make_run()
+    run.optimization_result = OptimizationResult(
+        status="ok",
+        initial_loss=10.0,
+        best_loss=1.0,
+        best_params={"QF.k1_1_per_m2": 1.5, "QD.k1_1_per_m2": -1.5},
+        iterations=[],
+        total_iterations=20,
+    )
+    # Target β=3, achieved β=3.1 → within ±20%
+    run.tuned_simulation = SimulationResult(
+        status="ok",
+        incoming=_twiss(10.0),
+        outgoing=_twiss(3.1),
+        per_element=[_twiss(10.0)],
+        total_length_m=0.4,
+    )
+
+    status, reason = _evaluate_run_quality(run, error=None)
+
+    assert status == "ok"
+    assert "improved" in reason.lower()
+
+
 def test_save_and_finalize_writes_result_index_with_artifact_pointers(
     tmp_path, monkeypatch
 ):
@@ -177,7 +256,11 @@ def test_save_and_finalize_writes_result_index_with_artifact_pointers(
     assert (run_dir / "prompt.txt").read_text() == "test prompt"
     result = __import__("json").loads((run_dir / "result.json").read_text())
     assert result["id"] == run.run_id
-    assert result["status"] == "ok"
+    # No optimization_result was set on this fixture, so the honest signal is
+    # "incomplete" — sim ran but the BO step that actually delivers value
+    # never executed.
+    assert result["status"] == "incomplete"
+    assert "optimization" in result["quality_reason"].lower()
     assert result["prompt"] == "x"
     assert result["error"] is None
     assert set(result["artifacts"]) == {
@@ -889,7 +972,7 @@ def test_emit_best_solution_includes_chromaticity_when_target_set():
     _emit_best_solution(run, result)
 
     assert run.tuned_chromaticity is not None
-    assert run.tuned_chromaticity.mode in ("ring", "transport")
+    assert run.tuned_chromaticity.well_defined is True
 
 
 def test_design_loop_continues_when_judge_llm_errors_midway(tmp_path, monkeypatch):

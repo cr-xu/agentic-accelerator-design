@@ -392,6 +392,109 @@ def _save_artifact(run: Run, filename: str, payload) -> None:
         path.write_text(json.dumps(payload, indent=2))
 
 
+# Quality thresholds for the honest success signal. "ok" requires BOTH
+# meaningful BO improvement AND targets within tolerance; anything that
+# falls short of either is "partial" so users (and the autonomous loop
+# in V3) can tell "we got there" from "we tried but didn't get there."
+_MIN_IMPROVEMENT_FRACTION = 0.05
+_BETA_REL_TOLERANCE = 0.20
+_ALPHA_ABS_TOLERANCE = 0.20
+_CHROMATICITY_ABS_TOLERANCE = 0.5
+
+
+def _evaluate_run_quality(run: "Run", error: str | None) -> tuple[str, str]:
+    """Return (status, reason) for the result-quality contract.
+
+    Status taxonomy: failed > infeasible > incomplete > partial > ok. "ok" is
+    reserved for runs that meaningfully improved the seed AND landed within
+    tolerance of the requested targets (when targets exist); everything in
+    between is "partial".
+    """
+    if error is not None:
+        return "failed", error
+    if run.sparse_verdict is not None and not run.sparse_verdict.feasible:
+        return "infeasible", run.sparse_verdict.reason or "verdict marked infeasible"
+    if run.optimization_result is None:
+        return "incomplete", "optimization step did not run"
+    opt = run.optimization_result
+    if opt.status != "ok" or opt.best_loss is None:
+        return "failed", opt.error or "optimization returned no best loss"
+
+    initial = opt.initial_loss or 0.0
+    best = opt.best_loss
+    improvement = (initial - best) / max(abs(initial), 1.0e-9) if initial > 0 else 0.0
+
+    target = run.confirmed_requirements.target if run.confirmed_requirements else None
+    tuned_out = run.tuned_simulation.outgoing if run.tuned_simulation else None
+    misses: list[str] = []
+    if target is not None and tuned_out is not None:
+        if target.beta_x_m is not None and abs(
+            tuned_out.beta_x_m - target.beta_x_m
+        ) / max(target.beta_x_m, 1.0e-9) > _BETA_REL_TOLERANCE:
+            misses.append(
+                f"β_x={tuned_out.beta_x_m:.3g} vs target {target.beta_x_m:.3g}"
+            )
+        if target.beta_y_m is not None and abs(
+            tuned_out.beta_y_m - target.beta_y_m
+        ) / max(target.beta_y_m, 1.0e-9) > _BETA_REL_TOLERANCE:
+            misses.append(
+                f"β_y={tuned_out.beta_y_m:.3g} vs target {target.beta_y_m:.3g}"
+            )
+        if (
+            target.alpha_x is not None
+            and abs(tuned_out.alpha_x - target.alpha_x) > _ALPHA_ABS_TOLERANCE
+        ):
+            misses.append(
+                f"α_x={tuned_out.alpha_x:+.3g} vs target {target.alpha_x:+.3g}"
+            )
+        if (
+            target.alpha_y is not None
+            and abs(tuned_out.alpha_y - target.alpha_y) > _ALPHA_ABS_TOLERANCE
+        ):
+            misses.append(
+                f"α_y={tuned_out.alpha_y:+.3g} vs target {target.alpha_y:+.3g}"
+            )
+    chrom = run.tuned_chromaticity
+    if target is not None and chrom is not None and chrom.well_defined:
+        if (
+            target.chromaticity_x is not None
+            and chrom.xi_x is not None
+            and abs(chrom.xi_x - target.chromaticity_x)
+            > _CHROMATICITY_ABS_TOLERANCE
+        ):
+            misses.append(
+                f"ξ_x={chrom.xi_x:+.3g} vs target {target.chromaticity_x:+.3g}"
+            )
+        if (
+            target.chromaticity_y is not None
+            and chrom.xi_y is not None
+            and abs(chrom.xi_y - target.chromaticity_y)
+            > _CHROMATICITY_ABS_TOLERANCE
+        ):
+            misses.append(
+                f"ξ_y={chrom.xi_y:+.3g} vs target {target.chromaticity_y:+.3g}"
+            )
+
+    if improvement < _MIN_IMPROVEMENT_FRACTION:
+        return (
+            "partial",
+            f"BO improvement {improvement * 100:.1f}% < "
+            f"{_MIN_IMPROVEMENT_FRACTION * 100:.0f}% threshold; "
+            "optimizer returned the planner seed",
+        )
+    if misses:
+        return "partial", "targets missed: " + "; ".join(misses)
+    if target is None:
+        return (
+            "ok",
+            f"BO improved loss by {improvement * 100:.1f}% (no target specified)",
+        )
+    return (
+        "ok",
+        f"BO improved loss by {improvement * 100:.1f}% and tuned outputs hit all targets",
+    )
+
+
 def _finalize_run(run: Run, error: str | None) -> None:
     """Write the result.json index that /api/runs reads."""
     # Parse-only drafts (no user confirmation) are not persisted.
@@ -420,22 +523,14 @@ def _finalize_run(run: Run, error: str | None) -> None:
         artifacts["report"] = "report.json"
         artifacts["report_md"] = "report.md"
 
-    if error is not None:
-        status = "failed"
-    elif run.sparse_verdict is not None and not run.sparse_verdict.feasible:
-        status = "infeasible"
-    elif run.optimization_result is not None:
-        status = run.optimization_result.status
-    elif run.simulation_result is not None:
-        status = run.simulation_result.status
-    else:
-        status = "incomplete"
+    status, quality_reason = _evaluate_run_quality(run, error)
 
     best_loss = run.optimization_result.best_loss if run.optimization_result else None
     summary = {
         "id": run.run_id,
         "name": run.report_name or run.run_id,
         "status": status,
+        "quality_reason": quality_reason,
         "best_loss": best_loss,
         "date": _dt.datetime.now().isoformat(timespec="seconds"),
         "prompt": run.prompt,
@@ -444,6 +539,7 @@ def _finalize_run(run: Run, error: str | None) -> None:
         "attempts": len(run.retry_history) + 1,
     }
     _save_artifact(run, "result.json", summary)
+    run.push("result_quality", {"status": status, "reason": quality_reason})
 
 
 def _parse_step(run: Run) -> None:
@@ -1061,6 +1157,12 @@ def _emit_best_solution(run: Run, result: OptimizationResult) -> None:
     if tuned_chrom is not None:
         run.tuned_chromaticity = tuned_chrom
         best_payload["chromaticity"] = tuned_chrom.model_dump(mode="json")
+    # Quality is computed here (rather than only in _finalize_run) so the
+    # Best Solution card and Results pill render the honest signal before
+    # the report-generation step finishes.
+    quality_status, quality_reason = _evaluate_run_quality(run, None)
+    best_payload["quality_status"] = quality_status
+    best_payload["quality_reason"] = quality_reason
     _save_artifact(run, "best_solution.json", best_payload)
     run.push("section", {"id": "sec-best-solution"})
     run.push("best_solution", best_payload)

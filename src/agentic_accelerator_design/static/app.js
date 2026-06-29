@@ -256,6 +256,7 @@ async function fetchRuns() {
 
 function statusBadge(status) {
   if (status === 'ok' || status === 'success') return '<span class="badge badge-success">Success</span>';
+  if (status === 'partial')                    return '<span class="badge badge-warning">Partial</span>';
   if (status === 'incomplete')                 return '<span class="badge badge-running">Incomplete</span>';
   if (status === 'infeasible')                 return '<span class="badge badge-warning">Infeasible</span>';
   return '<span class="badge badge-failure">Failure</span>';
@@ -1882,13 +1883,23 @@ function renderReport({ name, report }) {
     ? (1 - bestLoss / initial) * 100
     : null;
   const iterations = state.optimizationIterations?.length || null;
-  const status = best?.tuned_simulation?.status === 'ok' ? 'success' : (best ? 'partial' : 'none');
+  // Prefer the server's honest quality verdict (BO improvement + targets met)
+  // over the old client-side heuristic (only "did re-sim succeed"). Fall back
+  // to the heuristic when an older artifact lacks quality_status.
+  let status;
+  if (best?.quality_status) {
+    status = best.quality_status;
+  } else {
+    status = best?.tuned_simulation?.status === 'ok' ? 'ok' : (best ? 'partial' : 'none');
+  }
+  const reason = best?.quality_reason || '';
 
   body.innerHTML = `
     <div class="report-hero">
       <div class="report-hero-name">${esc(name || 'Run')}</div>
       ${reportStatusPill(status)}
     </div>
+    ${reason ? `<div class="report-quality-reason muted">${esc(reason)}</div>` : ''}
     ${renderReportStats(initial, bestLoss, reductionPct, iterations)}
     ${renderReportBetaCompare(target, best?.tuned_simulation?.outgoing)}
     ${renderReportTunedParams(best?.best_params, state.optimizationProblem)}
@@ -1897,8 +1908,10 @@ function renderReport({ name, report }) {
 }
 
 function reportStatusPill(status) {
-  if (status === 'success') return '<span class="report-pill report-pill-ok">✓ Success</span>';
-  if (status === 'partial') return '<span class="report-pill report-pill-partial">Partial</span>';
+  if (status === 'ok' || status === 'success') return '<span class="report-pill report-pill-ok">✓ Success</span>';
+  if (status === 'partial')                    return '<span class="report-pill report-pill-partial">Partial</span>';
+  if (status === 'infeasible')                 return '<span class="report-pill report-pill-partial">Infeasible</span>';
+  if (status === 'failed')                     return '<span class="report-pill report-pill-partial">Failed</span>';
   return '';
 }
 
