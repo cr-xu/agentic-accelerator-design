@@ -22,8 +22,16 @@ from typing import Literal
 
 from pydantic import BaseModel
 
-from .models import LatticeDesign, ParsedRequirements
-from .simulation import DEFAULT_NUM_PARTICLES, simulate_design
+from .models import BeamInput, LatticeDesign, ParsedRequirements, TwissPoint
+from .simulation import (
+    DEFAULT_NUM_PARTICLES,
+    REST_MASS_eV,
+    _as_float,
+    _build_cheetah_element,
+    _safe_dispersion,
+    simulate_design,
+    total_energy_eV,
+)
 
 DEFAULT_DELTA = 1.0e-3
 SEXTUPOLE_NUM_PARTICLES = 5000
@@ -51,6 +59,95 @@ def _resolve_mode(
     if topology == "ring":
         return "ring"
     return "transport"
+
+
+def _propagate_twiss(
+    beam: BeamInput, lattice: LatticeDesign
+) -> list[TwissPoint] | None:
+    """Walk ``lattice`` with a centroid-only ParameterBeam and record Twiss at every interface.
+
+    Returns N+1 points (entrance + after each of N elements). Returns
+    ``None`` if Cheetah tracking raises or any β goes non-finite — caller
+    treats either as ``well_defined=False``.
+
+    Centroid-only (no particle sampling) → β and η are noise-free, so the
+    line-integral chromaticity built on top is linear in k2 and additive
+    across magnets. Default float32 dtype is preserved because Cheetah's
+    Dipole map mixes Float/Double internally; the ~1e-6 rounding floor is
+    still 3+ orders of magnitude below the old particle-tracking noise.
+    """
+    try:
+        import cheetah
+        import torch
+    except ImportError:
+        return None
+
+    total_e = total_energy_eV(beam.particle, beam.energy_eV)
+    rest = REST_MASS_eV[beam.particle]
+    gamma = total_e / rest
+    beta_rel = math.sqrt(max(0.0, 1.0 - 1.0 / (gamma * gamma)))
+    if beta_rel <= 0:
+        return None
+    eps_x = beam.emittance_x_normalized_m_rad / (beta_rel * gamma)
+    eps_y = beam.emittance_y_normalized_m_rad / (beta_rel * gamma)
+
+    incoming = cheetah.ParameterBeam.from_twiss(
+        beta_x=torch.tensor(beam.twiss_x.beta_m),
+        alpha_x=torch.tensor(beam.twiss_x.alpha),
+        emittance_x=torch.tensor(eps_x),
+        beta_y=torch.tensor(beam.twiss_y.beta_m),
+        alpha_y=torch.tensor(beam.twiss_y.alpha),
+        emittance_y=torch.tensor(eps_y),
+        dispersion_x=torch.tensor(beam.twiss_x.dispersion_m),
+        dispersion_y=torch.tensor(beam.twiss_y.dispersion_m),
+        dispersion_px=torch.tensor(beam.twiss_x.dispersion_prime),
+        dispersion_py=torch.tensor(beam.twiss_y.dispersion_prime),
+        energy=torch.tensor(total_e),
+        species=cheetah.Species(beam.particle),
+    )
+
+    points: list[TwissPoint] = [_param_twiss_point(incoming, 0.0)]
+    current = incoming
+    s = 0.0
+    for el in lattice.elements:
+        try:
+            ch_el, _ = _build_cheetah_element(el, cheetah, torch, total_e, beam.particle)
+            # Cheetah's Sextupole defaults to second-order tracking which only
+            # supports ParticleBeam; force linear (drift-equivalent) for Twiss
+            # propagation. The line-integral β·η·k2·L term captures the
+            # chromatic contribution separately.
+            if isinstance(ch_el, cheetah.Sextupole):
+                ch_el.tracking_method = "linear"
+            current = ch_el.track(current)
+        except Exception:
+            return None
+        s += el.length_m
+        pt = _param_twiss_point(current, s)
+        if not (
+            math.isfinite(pt.beta_x_m)
+            and math.isfinite(pt.beta_y_m)
+            and pt.beta_x_m > 0.0
+            and pt.beta_y_m > 0.0
+        ):
+            return None
+        points.append(pt)
+    return points
+
+
+def _param_twiss_point(beam, s: float) -> TwissPoint:
+    # ParameterBeam exposes beta/alpha/dispersion analytically (no sampling).
+    return TwissPoint(
+        s_m=float(s),
+        beta_x_m=_as_float(beam.beta_x),
+        alpha_x=_as_float(beam.alpha_x),
+        beta_y_m=_as_float(beam.beta_y),
+        alpha_y=_as_float(beam.alpha_y),
+        sigma_x_m=_as_float(beam.sigma_x),
+        sigma_y_m=_as_float(beam.sigma_y),
+        energy_eV=_as_float(beam.energy),
+        dispersion_x_m=_safe_dispersion(beam, "dispersion_x"),
+        dispersion_y_m=_safe_dispersion(beam, "dispersion_y"),
+    )
 
 
 def compute_chromaticity(
