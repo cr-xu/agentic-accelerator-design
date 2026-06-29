@@ -310,8 +310,13 @@ def test_problem_to_xopt_vocs_has_required_vocs_keys():
         assert lo < hi
         assert lo == problem.variables[name].lower
         assert hi == problem.variables[name].upper
-    # objectives is a {name: direction} dict
-    assert vocs["objectives"] == {"loss": "MINIMIZE"}
+    # objectives is a {name: direction} dict. Multi-objective problems hand
+    # MOBO the per-objective keys directly; single-objective fallback keeps
+    # the legacy {"loss": "MINIMIZE"} shape for the EI evaluator.
+    if problem.single_objective_fallback:
+        assert vocs["objectives"] == {"loss": "MINIMIZE"}
+    else:
+        assert vocs["objectives"] == dict(problem.objectives)
 
 
 def test_suggest_budget_grows_monotonically_with_variable_count():

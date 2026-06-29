@@ -138,10 +138,10 @@ def build_optimization_problem(
         objectives=objectives,
         reference_point=reference_point,
         objective_description=description,
-        # Commit 1: every problem stays on the single-objective EI path so this
-        # commit lands the schema without changing optimizer behavior. Commit 2
-        # flips this to False on multi-objective problems and adds MOBO.
-        single_objective_fallback=True,
+        # Multi-objective problems take the MOBO branch in run_optimization; a
+        # one-objective problem still uses the legacy single-objective EI path
+        # so the simple case stays bit-for-bit comparable to pre-MOBO behavior.
+        single_objective_fallback=len(objectives) <= 1,
     )
 
 
@@ -325,13 +325,59 @@ def scalarize_objectives(losses: dict[str, float] | None) -> float:
     return float(max(losses.values()))
 
 
+def pick_recommended_point(
+    pareto_front: list[ParetoPoint], objective_names: list[str]
+) -> int | None:
+    """Index of the Pareto point closest to the ideal-zero point under L∞ distance, tie-broken by L1 sum. Returns None for an empty front."""
+    if not pareto_front:
+        return None
+    best_i = 0
+    best_key: tuple[float, float] = (float("inf"), float("inf"))
+    for i, point in enumerate(pareto_front):
+        vals = [point.losses.get(name, float("inf")) for name in objective_names]
+        chebyshev = max(vals)
+        l1 = sum(vals)
+        key = (chebyshev, l1)
+        if key < best_key:
+            best_key = key
+            best_i = i
+    return best_i
+
+
+def _compute_pareto_front(
+    iterations: list[OptimizationIteration], objective_names: list[str]
+) -> list[ParetoPoint]:
+    """Non-domination filter over the iteration history. ``a`` dominates ``b`` iff ``a`` is ≤ on every objective and strictly < on at least one. Infeasible points (losses is None or a non-finite entry) are dropped."""
+    feasible: list[tuple[dict[str, float], dict[str, float]]] = [
+        (dict(it.params), dict(it.losses))
+        for it in iterations
+        if it.losses is not None
+        and all(math.isfinite(it.losses.get(n, float("inf"))) for n in objective_names)
+    ]
+    if not feasible:
+        return []
+    front: list[ParetoPoint] = []
+    for i, (params_i, losses_i) in enumerate(feasible):
+        dominated = False
+        for j, (_, losses_j) in enumerate(feasible):
+            if i == j:
+                continue
+            le_all = all(losses_j[n] <= losses_i[n] for n in objective_names)
+            lt_any = any(losses_j[n] < losses_i[n] for n in objective_names)
+            if le_all and lt_any:
+                dominated = True
+                break
+        if not dominated:
+            front.append(ParetoPoint(params=params_i, losses=losses_i))
+    return front
+
+
 def problem_to_xopt_vocs(problem: OptimizationProblem) -> dict[str, Any]:
-    return {
-        "variables": {
-            name: [v.lower, v.upper] for name, v in problem.variables.items()
-        },
-        "objectives": {"loss": "MINIMIZE"},
-    }
+    """For single-objective fallback, emit the legacy `{"loss": "MINIMIZE"}` shape so the EI evaluator's `{"loss": ...}` return stays valid. For multi-objective, hand MOBO the per-objective dict directly."""
+    variables = {name: [v.lower, v.upper] for name, v in problem.variables.items()}
+    if problem.single_objective_fallback:
+        return {"variables": variables, "objectives": {"loss": "MINIMIZE"}}
+    return {"variables": variables, "objectives": dict(problem.objectives)}
 
 
 def suggest_budget(problem: OptimizationProblem) -> int:
@@ -464,53 +510,38 @@ def run_optimization(
     try:
         try:
             from xopt import VOCS, Evaluator, Xopt
-
-            try:
-                from xopt.generators.bayesian import ExpectedImprovementGenerator
-            except ImportError:
-                from xopt.generators.bayesian.expected_improvement import (
-                    ExpectedImprovementGenerator,
-                )
         except ImportError as exc:  # pragma: no cover - depends on uv sync.
             raise MissingDependencyError(
                 "Optimization requires `xopt`; run `uv sync`."
             ) from exc
 
-        def evaluator_fn(inputs: Mapping[str, Any]) -> dict[str, float]:
-            if stop_event is not None and stop_event.is_set():
-                return {"loss": float("inf")}
-            params = {k: float(v) for k, v in inputs.items()}
-            losses = evaluate_at(params)
-            record(params, losses)
-            return {"loss": _compress_for_gp(scalarize_objectives(losses))}
-
         vocs = VOCS(**problem_to_xopt_vocs(problem))
-        generator = ExpectedImprovementGenerator(vocs=vocs)
-        evaluator_obj = Evaluator(function=evaluator_fn)
-        xopt = Xopt(generator=generator, evaluator=evaluator_obj, vocs=vocs)
-        _seed_generator(generator, seed)
-
-        # Seed Xopt's training data with the planner's initial point — without
-        # this the GP starts empty and EI can never locate the seed's basin.
-        # Same log1p compression as evaluator_fn so the seed lives on the same
-        # scale as every other point the GP sees.
-        seed_loss_recorded = state["best_loss"]
-        if math.isfinite(seed_loss_recorded):
-            try:
-                import pandas as _pd
-
-                xopt.add_data(
-                    _pd.DataFrame(
-                        [
-                            {
-                                **initial_params,
-                                "loss": _compress_for_gp(seed_loss_recorded),
-                            }
-                        ]
-                    )
-                )
-            except Exception:
-                pass
+        if problem.single_objective_fallback:
+            xopt = _build_single_objective_xopt(
+                vocs=vocs,
+                evaluator_cls=Evaluator,
+                xopt_cls=Xopt,
+                seed=seed,
+                stop_event=stop_event,
+                evaluate_at=evaluate_at,
+                record=record,
+                initial_params=initial_params,
+                initial_losses=state["initial_losses"],
+            )
+        else:
+            xopt = _build_mobo_xopt(
+                vocs=vocs,
+                evaluator_cls=Evaluator,
+                xopt_cls=Xopt,
+                problem=problem,
+                seed=seed,
+                stop_event=stop_event,
+                evaluate_at=evaluate_at,
+                record=record,
+                initial_params=initial_params,
+                initial_losses=state["initial_losses"],
+                objective_names=objective_names,
+            )
 
         # Perturbed-seed exploration instead of uniform random_evaluate:
         # random sampling across wide physics-default bounds (k1 ∈ [-9, 9]
@@ -561,6 +592,118 @@ def run_optimization(
     return _build_result(state, objective_names, status="ok", error=None)
 
 
+# MOBO evaluator returns this per-objective when the simulation failed: well
+# above any sensible reference_point (default 1.0) so hypervolume isn't
+# inflated, but finite so per-objective GPs don't choke on NaN/inf.
+_MOBO_INFEASIBLE_VALUE = 1.0e6
+
+
+def _build_single_objective_xopt(
+    *,
+    vocs,
+    evaluator_cls,
+    xopt_cls,
+    seed: int,
+    stop_event: threading.Event | None,
+    evaluate_at: Callable[[dict[str, float]], dict[str, float] | None],
+    record: Callable[[dict[str, float], dict[str, float] | None], None],
+    initial_params: dict[str, float],
+    initial_losses: dict[str, float] | None,
+):
+    """Legacy ExpectedImprovement path: log1p-compressed Chebyshev scalar, seed-injected GP. Active when only one objective is set."""
+    try:
+        from xopt.generators.bayesian import ExpectedImprovementGenerator
+    except ImportError:
+        from xopt.generators.bayesian.expected_improvement import (
+            ExpectedImprovementGenerator,
+        )
+
+    def evaluator_fn(inputs: Mapping[str, Any]) -> dict[str, float]:
+        if stop_event is not None and stop_event.is_set():
+            return {"loss": float("inf")}
+        params = {k: float(v) for k, v in inputs.items()}
+        losses = evaluate_at(params)
+        record(params, losses)
+        return {"loss": _compress_for_gp(scalarize_objectives(losses))}
+
+    generator = ExpectedImprovementGenerator(vocs=vocs)
+    evaluator_obj = evaluator_cls(function=evaluator_fn)
+    xopt = xopt_cls(generator=generator, evaluator=evaluator_obj, vocs=vocs)
+    _seed_generator(generator, seed)
+
+    # Seed Xopt's training data with the planner's initial point; without it
+    # the GP starts empty and EI can never locate the seed's basin.
+    if initial_losses is not None:
+        try:
+            import pandas as _pd
+
+            scalar = scalarize_objectives(initial_losses)
+            xopt.add_data(
+                _pd.DataFrame([{**initial_params, "loss": _compress_for_gp(scalar)}])
+            )
+        except Exception:
+            pass
+    return xopt
+
+
+def _build_mobo_xopt(
+    *,
+    vocs,
+    evaluator_cls,
+    xopt_cls,
+    problem: OptimizationProblem,
+    seed: int,
+    stop_event: threading.Event | None,
+    evaluate_at: Callable[[dict[str, float]], dict[str, float] | None],
+    record: Callable[[dict[str, float], dict[str, float] | None], None],
+    initial_params: dict[str, float],
+    initial_losses: dict[str, float] | None,
+    objective_names: list[str],
+):
+    """MOBO path: per-objective raw residuals (no log1p — hypervolume handles scale), reference point sharpened from the seed so the seed sits inside the hypervolume box even when its residuals exceed the declared default."""
+    try:
+        from xopt.generators.bayesian.mobo import MOBOGenerator
+    except ImportError as exc:  # pragma: no cover - depends on uv sync.
+        raise MissingDependencyError(
+            "Multi-objective optimization requires `xopt` with MOBO support; "
+            "run `uv sync`."
+        ) from exc
+
+    ref_point = dict(problem.reference_point)
+    if initial_losses is not None:
+        for name in objective_names:
+            ref_point[name] = max(ref_point[name], 2.0 * initial_losses.get(name, 0.0))
+
+    def evaluator_fn(inputs: Mapping[str, Any]) -> dict[str, float]:
+        if stop_event is not None and stop_event.is_set():
+            return {n: _MOBO_INFEASIBLE_VALUE for n in objective_names}
+        params = {k: float(v) for k, v in inputs.items()}
+        losses = evaluate_at(params)
+        record(params, losses)
+        if losses is None:
+            return {n: _MOBO_INFEASIBLE_VALUE for n in objective_names}
+        return {
+            n: float(losses.get(n, _MOBO_INFEASIBLE_VALUE)) for n in objective_names
+        }
+
+    generator = MOBOGenerator(vocs=vocs, reference_point=ref_point)
+    evaluator_obj = evaluator_cls(function=evaluator_fn)
+    xopt = xopt_cls(generator=generator, evaluator=evaluator_obj, vocs=vocs)
+    _seed_generator(generator, seed)
+
+    if initial_losses is not None:
+        try:
+            import pandas as _pd
+
+            row = {**initial_params}
+            for n in objective_names:
+                row[n] = float(initial_losses.get(n, _MOBO_INFEASIBLE_VALUE))
+            xopt.add_data(_pd.DataFrame([row]))
+        except Exception:
+            pass
+    return xopt
+
+
 def _build_result(
     state: dict[str, Any],
     objective_names: list[str],
@@ -568,17 +711,20 @@ def _build_result(
     status: Literal["ok", "failed"],
     error: str | None,
 ) -> OptimizationResult:
-    """Assemble an OptimizationResult from the recorder state. Commit 1: the Pareto front is a single ParetoPoint at the best-recorded design; commit 2 will populate the real non-dominated set from MOBO output."""
+    """Assemble an OptimizationResult from the recorder state. The Pareto front is computed from the iteration history (non-domination filter), and the recommended point is the L∞-closest front entry to the ideal-zero. For single-objective the front degenerates to a single ParetoPoint at the best-recorded design."""
     iterations: list[OptimizationIteration] = state["iterations"]
-    best_losses = state["best_losses"]
-    best_params = state["best_params"]
-    best_scalar = state["best_loss"]
+    pareto_front = _compute_pareto_front(iterations, objective_names)
+    recommended_index = pick_recommended_point(pareto_front, objective_names)
 
-    pareto_front: list[ParetoPoint] = []
-    recommended_index: int | None = None
-    if best_losses is not None:
-        pareto_front = [ParetoPoint(params=dict(best_params), losses=dict(best_losses))]
-        recommended_index = 0
+    if recommended_index is not None:
+        best_point = pareto_front[recommended_index]
+        best_losses = dict(best_point.losses)
+        best_params = dict(best_point.params)
+        best_scalar = scalarize_objectives(best_losses)
+    else:
+        best_losses = state["best_losses"]
+        best_params = state["best_params"]
+        best_scalar = state["best_loss"]
 
     if status == "failed" and not math.isfinite(best_scalar):
         best_scalar_out: float | None = None

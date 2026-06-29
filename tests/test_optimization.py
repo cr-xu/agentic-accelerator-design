@@ -13,6 +13,7 @@ from agentic_accelerator_design.models import (
     HorizontalCorrector,
     LatticeDesign,
     NotesBundle,
+    ParetoPoint,
     ParsedRequirements,
     Quadrupole,
     RunSpec,
@@ -29,6 +30,7 @@ from agentic_accelerator_design.optimization import (
     build_optimization_problem,
     build_optimization_spec,
     evaluate_objectives,
+    pick_recommended_point,
     problem_to_xopt_vocs,
     prune_nondispersive_sextupoles,
     run_optimization,
@@ -150,12 +152,37 @@ def test_build_optimization_problem_target_match_objective_when_target_set():
         "beta_x_match": "MINIMIZE",
         "beta_y_match": "MINIMIZE",
     }
-    # Commit 1: every problem stays on the single-objective EI path so the
-    # schema change lands without an algorithm change. Commit 2 flips this.
-    assert problem.single_objective_fallback is True
+    # Two objectives → multi-objective MOBO path.
+    assert problem.single_objective_fallback is False
     assert set(problem.reference_point) == set(problem.objectives)
     assert "β_x → 3" in problem.objective_description
     assert "β_y → 5" in problem.objective_description
+
+
+def test_build_optimization_problem_single_objective_when_only_one_target_field():
+    lattice = _two_quad_lattice()
+    target = TargetTwiss(beta_x_m=5.0)
+
+    problem = build_optimization_problem(lattice, _requirements(target=target))
+
+    assert problem.objectives == {"beta_x_match": "MINIMIZE"}
+    # One objective → legacy single-objective EI path.
+    assert problem.single_objective_fallback is True
+
+
+def test_pick_recommended_point_chebyshev_minimizes_worst_objective():
+    objective_names = ["a", "b"]
+    front = [
+        ParetoPoint(params={"x": 0.0}, losses={"a": 0.1, "b": 0.9}),
+        ParetoPoint(params={"x": 1.0}, losses={"a": 0.5, "b": 0.5}),
+        ParetoPoint(params={"x": 2.0}, losses={"a": 0.8, "b": 0.2}),
+    ]
+    # L∞ distances: 0.9, 0.5, 0.8 → index 1 wins.
+    assert pick_recommended_point(front, objective_names) == 1
+
+
+def test_pick_recommended_point_returns_none_for_empty_front():
+    assert pick_recommended_point([], ["a"]) is None
 
 
 def test_build_optimization_problem_falls_back_when_no_target():
@@ -593,10 +620,9 @@ def test_scalarize_objectives_returns_chebyshev_and_inf_for_none():
     assert scalarize_objectives({}) == 0.0
 
 
-def test_problem_to_xopt_vocs_round_trip():
-    # Commit 1 keeps the single-objective EI path; VOCS still emits the
-    # legacy "loss" key so run_optimization's evaluator continues to match.
-    # Commit 2 will switch to per-objective VOCS keys on multi-obj problems.
+def test_problem_to_xopt_vocs_emits_per_objective_keys_when_multi_objective():
+    # No target → 2 objectives (final_beta_x/y) → MOBO branch → vocs carries
+    # the per-objective dict so MOBOGenerator can build one GP per objective.
     problem = build_optimization_problem(_two_quad_lattice(), _requirements())
 
     vocs = problem_to_xopt_vocs(problem)
@@ -606,8 +632,21 @@ def test_problem_to_xopt_vocs_round_trip():
             "QF.k1_1_per_m2": [-4.0, 4.0],
             "QD.k1_1_per_m2": [-4.0, 4.0],
         },
-        "objectives": {"loss": "MINIMIZE"},
+        "objectives": {"final_beta_x": "MINIMIZE", "final_beta_y": "MINIMIZE"},
     }
+
+
+def test_problem_to_xopt_vocs_emits_legacy_loss_key_when_single_objective():
+    # One-target problem stays on the legacy ExpectedImprovement path whose
+    # evaluator returns `{"loss": ...}`; vocs must declare the same key.
+    target = TargetTwiss(beta_x_m=5.0)
+    problem = build_optimization_problem(
+        _two_quad_lattice(), _requirements(target=target)
+    )
+
+    vocs = problem_to_xopt_vocs(problem)
+
+    assert vocs["objectives"] == {"loss": "MINIMIZE"}
 
 
 def test_run_optimization_records_initial_point_as_iteration_zero():
