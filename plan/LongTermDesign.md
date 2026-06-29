@@ -4,6 +4,81 @@
 
 Build an agentic AI framework for accelerator lattice design. The system should translate user design intent into validated structured artifacts, run simulation and optimization workflows, and summarize results for iterative design.
 
+The framework's ambition is to answer the questions a working accelerator physicist would actually ask when designing a lattice, not just tune quadrupole strengths inside a fixed template. The sections below describe the minimal-demo direction we started from; the **End-Goal Direction** section that follows describes where the framework is heading.
+
+## End-Goal Direction (2026-06-29)
+
+What "done" looks like for this project, articulated by the user on 2026-06-29.
+
+### Real tasks the framework must eventually handle
+
+- **Emittance-exchange beamlines**: design dipole → quadrupole → dipole sections (chicane-like) that squeeze phase space in one dimension while it expands in another. The agent designs the section; it does not just optimize an existing one.
+- **Ring designs** with non-scalar goals, for example a storage ring with a 7-bend achromat cell. The "goal" is a collection of objectives chained across stages, not a single number.
+- **Linac and transport-line designs** sequenced in stages: quadrupoles first to get the beam through, sextupoles next for chromaticity, fine tuning last for emittance.
+- **Periodic / no-incoming-beam mode**: many designs (ring cells, BTS transport) do not have an externally supplied incoming beam; a periodicity solver finds the matched solution where incoming and outgoing beams agree, and cells repeat. The pipeline must support this mode, not require a beam distribution.
+- **Dynamic-aperture optimization**: single-particle tracking for quadrupole optics; multi-particle tracking with off-energy particles (±1%) once sextupoles enter the picture.
+- **Optimization-only fast path** (near-term, low-hanging): when the user supplies an existing lattice file (e.g. an `elegant` file), skip the design stages, grey them out in the UI, and go straight to optimization.
+
+### How the agent must think about a "design"
+
+A lattice design is a higher-level question decomposed into a sequence (or DAG) of smaller optimization stages, each with its own objective. The agent's job is the decomposition and orchestration; individual optimization runs are building blocks, not the center.
+
+- **Stages run sequentially and feed forward.** Stage N's optimized parameters become stage N+1's starting lattice. The orchestrator carries state across stages ("we tuned quads for β, now we're tuning sextupoles for chromaticity").
+- **The LLM judges its own output after each stage** and decides: move on, repeat with different settings, or abandon and try a different topology.
+- **Per-stage variable subsets**: changing a quadrupole mostly changes β, so a sextupole stage should not be re-tuning quads. Each stage exposes the right variables, not all of them.
+- **Some stages have no scalar objective**: "just get the beam through" or "find a periodic solution." Loss-curve language (`initial_loss`, `best_loss`) does not generalize; reporters and UI must tolerate stages with qualitative outcomes.
+- **The contract between stages is the most important thing.** What each stage produces and what the next consumes (lattice + parameters + per-stage results + the running judgement) is the spine of the framework. Visualization is downstream of that contract being right.
+- **The simulation checker translates natural language into observables.** After each simulation, the checker turns the free-text `goal` into measurable quantities (beam size, β, dispersion, emittance) to decide whether the requirement is met. That translation is the bridge between vague goals and per-stage quantitative objectives.
+
+### Schema relaxation (current `ParsedRequirements` is too restrictive)
+
+The current schema (`src/agentic_accelerator_design/models.py`) has `target: TargetTwiss | None`, `objective: str | None`, `notes: NotesBundle`, `optimization_budget: int | None` (≤ 500). The user's critique:
+
+- The Twiss-target list is too prescriptive: periodic / ring designs have no incoming beam.
+- Everything interesting falls into `notes`, so Pydantic does very little real validation.
+- A 500-evaluation cap is incompatible with indefinite HPC runs.
+
+Direction:
+
+- **`goal` (free text)**: vague description of intent ("design a storage-ring cell with 7-bend achromat").
+- **`objectives` (list, ordered, per-stage)**: quantitative things to minimize or maximize. Plural.
+- **`constraints` (list)**: equality and inequality constraints. Allow **free-text constraints** alongside structured ones ("total length < 5 m" is fine as text; the validator/optimizer translates).
+- **`available_elements` (list)**: element types the planner is allowed to add, with optional inventory counts and per-element bounds.
+- **`stages` (list)**: ordered sub-problems, each with its own objective and variable subset. Stages may already arrive in parsed requirements (the parser may pre-decompose) or be proposed downstream.
+- **Optional `beam`**: supply a distribution file, describe it in language, or request a periodic solution; the pipeline picks the right path.
+
+The backend matters more than the frontend. Pydantic validation should do real work, not just shape `notes` blobs.
+
+### Runtime and budget model
+
+- Real runs must be able to run **indefinitely**: start a job on HPC, let it run for days or weeks, the LLM keeps iterating until it finds something or gives up.
+- Dev / test mode needs stopping conditions (small evaluation counts, single-stage caps). Make this a **system-level config** (env var or config object passed into the prompt context), not a hardcoded budget on the schema.
+- Iteration count per design is not the interesting knob. The orchestrator decides; the mode (dev / test / prod) decides whether to cap it.
+
+### Sparse-eval fail-fast does NOT generalize to full-lattice design
+
+The sparse-eval pre-pass that fits single-stage tuning is not informative for full ring or long-linac designs. One quadrupole more or fewer barely moves a global metric. Multi-stage feasibility is judged stage-by-stage (did this stage's objective converge? did the beam survive?), not by a sparse global loss. The multi-stage orchestrator needs stage-level feasibility checks from the start.
+
+### Pragmatic priority order
+
+1. Get the end-to-end pipeline running: schema → planner → stages → executor → judge → next stage, even if rough.
+2. Wire HPC so the pipeline can run unattended for hours or days.
+3. Refine per-stage scope, cross-stage memory, and LLM self-judgement quality.
+4. Polish (visualization, run grouping, generative topology search) comes last.
+
+Don't over-fix any single stage before the higher-priority pieces exist.
+
+### Explicitly out of scope (for now)
+
+- Higher-order physics: space charge, image charges from the pipe and magnets. Deferred; focus on easier stages first.
+- Optimization-attempt counters as a tuning surface. Stop fixating on "how many attempts." Plumb iteration to HPC, let the LLM decide.
+- Frontend polish ahead of backend correctness.
+
+### Collaborators and dependencies
+
+- **Chenran** will develop benchmark tests and supply a concrete real-world use case that will unblock the next round of design decisions.
+- **HPC access (Solaris @ Argonne)** is needed for honest remote-execution testing.
+
 ## Core Workflow
 
 ### Optimization Only

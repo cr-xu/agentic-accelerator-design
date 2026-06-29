@@ -4,6 +4,16 @@ An Agentic AI Framework for Accelerator Lattice Design.
 
 It utilizes the [Academy](https://github.com/academy-agents/academy) package to deploy agents across distributed and federated resources.
 
+## Long-Term Vision
+
+The end goal of this project is for the framework to answer the questions a working accelerator physicist would actually ask when designing a lattice, not just tune quadrupole strengths inside a fixed template.
+
+In the long run, a "design" is treated as a higher-level question decomposed into a sequence of smaller optimization stages (e.g. tune quadrupoles for β, then sextupoles for chromaticity, then fine-tune for emittance). The agent orchestrates those stages, judges each stage's output, and decides whether to move on, repeat, or try a different topology. Individual optimization runs are building blocks; the orchestration is the framework. The pipeline must also support designs without an incoming beam (periodic / ring cells), free-text goals and constraints, an explicit `available_elements` list, and indefinite HPC runs with dev / test / prod mode caps.
+
+Concrete real-world tasks the framework targets include emittance-exchange beamlines, storage-ring cells (e.g. 7-bend achromat), linac and transport-line designs, and dynamic-aperture optimization. Higher-order effects (space charge, image charges) and frontend polish are deferred until the multi-stage backend is solid.
+
+See [plan/LongTermDesign.md](plan/LongTermDesign.md) for the full end-goal direction, schema-relaxation plan, and priority order.
+
 ## Concrete Execution Plan
 
 The first executable milestone is tracked in [plan/v1-demo.md](plan/v1-demo.md).
