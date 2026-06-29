@@ -1726,6 +1726,15 @@ function renderBestSolution(payload) {
        </div>`
     : '';
 
+  // Pareto-front visualisation needs the full pareto_front list. The
+  // best_solution payload only carries pareto_front_size; the full list lives
+  // on state.optimizationResult (the SSE `optimization` event or past-run
+  // hydration). If that's missing (older artifacts) we skip the plot but the
+  // objective table above still shows the headline tradeoff.
+  const paretoBlock = (state.optimizationResult && isMO)
+    ? renderParetoFront(state.optimizationResult)
+    : '';
+
   const elements = tuned_lattice.elements || [];
   const overlay = state.lastSimulation
     ? renderOverlayBetaPlot(state.lastSimulation.per_element, tuned_simulation.per_element, elements)
@@ -1751,6 +1760,7 @@ function renderBestSolution(payload) {
     ${errorBlock}
     ${chromBlock}
     ${objectiveBlock}
+    ${paretoBlock}
     ${overlay}
     ${compare}
     ${renderBestParamsTable(best_params, state.optimizationProblem)}
@@ -1973,6 +1983,163 @@ function renderObjectiveBlock(opt) {
   if (!names.length) return '';
   const table = renderObjectiveTable(names, opt.initial_losses, opt.best_losses);
   return `<div class="obj-block">${table}</div>`;
+}
+
+// ---------- Pareto-front visualisation: table + scatter + parallel coords --
+
+function renderParetoFrontTable(front, objectiveNames, recommendedIndex) {
+  if (!front || !front.length) return '';
+  const header = `<tr><th>#</th>${objectiveNames.map(n => `<th>${esc(n)}</th>`).join('')}</tr>`;
+  const rows = front.map((pt, i) => {
+    const marker = i === recommendedIndex ? '★' : '';
+    const cls = i === recommendedIndex ? 'pareto-row pareto-row-recommended' : 'pareto-row';
+    const cells = objectiveNames.map(n => `<td>${fmtObj(pt.losses?.[n])}</td>`).join('');
+    return `<tr class="${cls}"><td class="pareto-idx">${marker}${i}</td>${cells}</tr>`;
+  }).join('');
+  return `
+    <details class="sim-details">
+      <summary>All ${front.length} Pareto-front point(s) <span class="muted">(★ = recommended)</span></summary>
+      <table class="pareto-table">
+        <thead>${header}</thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </details>
+  `;
+}
+
+function renderParetoScatter(front, objectiveNames, recommendedIndex) {
+  if (!front || front.length < 1 || objectiveNames.length !== 2) return '';
+  const [xName, yName] = objectiveNames;
+  const pts = front.map((pt, i) => ({
+    x: pt.losses?.[xName],
+    y: pt.losses?.[yName],
+    i,
+  })).filter(p => Number.isFinite(p.x) && Number.isFinite(p.y));
+  if (pts.length < 1) return '';
+
+  const W = 520, H = 320;
+  const M = { top: 16, right: 24, bottom: 48, left: 64 };
+  const innerW = W - M.left - M.right;
+  const innerH = H - M.top - M.bottom;
+  const xs = pts.map(p => p.x), ys = pts.map(p => p.y);
+  const xMax = niceCeil(Math.max(...xs) * 1.05 || 1);
+  const yMax = niceCeil(Math.max(...ys) * 1.05 || 1);
+  const xPx = v => M.left + (v / Math.max(1e-9, xMax)) * innerW;
+  const yPx = v => M.top + innerH - (v / Math.max(1e-9, yMax)) * innerH;
+
+  const xTicks = niceTicks(0, xMax, 5);
+  const yTicks = niceTicks(0, yMax, 5);
+  const grid = [
+    ...xTicks.map(t => `<line x1="${xPx(t).toFixed(1)}" x2="${xPx(t).toFixed(1)}" y1="${M.top}" y2="${M.top + innerH}"/>`),
+    ...yTicks.map(t => `<line x1="${M.left}" x2="${M.left + innerW}" y1="${yPx(t).toFixed(1)}" y2="${yPx(t).toFixed(1)}"/>`),
+  ].join('');
+  const xLabels = xTicks.map(t =>
+    `<text x="${xPx(t).toFixed(1)}" y="${(M.top + innerH + 14).toFixed(1)}" text-anchor="middle">${formatTick(t)}</text>`,
+  ).join('');
+  const yLabels = yTicks.map(t =>
+    `<text x="${M.left - 6}" y="${(yPx(t) + 3).toFixed(1)}" text-anchor="end">${formatTick(t)}</text>`,
+  ).join('');
+
+  const ideal = `<g class="pareto-ideal">
+    <circle cx="${xPx(0).toFixed(1)}" cy="${yPx(0).toFixed(1)}" r="5"/>
+    <text x="${(xPx(0) + 10).toFixed(1)}" y="${(yPx(0) - 6).toFixed(1)}">ideal</text>
+  </g>`;
+
+  const dots = pts.map(p => {
+    const isRec = p.i === recommendedIndex;
+    const cls = isRec ? 'pareto-dot pareto-dot-recommended' : 'pareto-dot';
+    const r = isRec ? 7 : 4;
+    const title = `point ${p.i}: ${xName}=${fmtObj(p.x)}, ${yName}=${fmtObj(p.y)}${isRec ? ' ★ recommended' : ''}`;
+    return `<circle cx="${xPx(p.x).toFixed(1)}" cy="${yPx(p.y).toFixed(1)}" r="${r}" class="${cls}"><title>${esc(title)}</title></circle>`;
+  }).join('');
+
+  return `
+    <div class="pareto-plot">
+      <div class="pareto-plot-title">Pareto front (${pts.length} point${pts.length === 1 ? '' : 's'}) · ★ recommended (L∞ closest to ideal-zero)</div>
+      <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">
+        <g class="pareto-grid">${grid}</g>
+        <g class="pareto-axes">
+          <line x1="${M.left}" x2="${M.left + innerW}" y1="${M.top + innerH}" y2="${M.top + innerH}"/>
+          <line x1="${M.left}" x2="${M.left}" y1="${M.top}" y2="${M.top + innerH}"/>
+        </g>
+        <g class="pareto-tick-labels">${xLabels}${yLabels}</g>
+        ${ideal}
+        <g class="pareto-dots">${dots}</g>
+        <text class="pareto-axis-label" x="${(M.left + innerW / 2).toFixed(1)}" y="${H - 8}" text-anchor="middle">${esc(xName)} residual</text>
+        <text class="pareto-axis-label" x="${-(M.top + innerH / 2).toFixed(1)}" y="14" text-anchor="middle" transform="rotate(-90)">${esc(yName)} residual</text>
+      </svg>
+    </div>
+  `;
+}
+
+function renderParetoParallelCoords(front, objectiveNames, recommendedIndex) {
+  if (!front || front.length < 1 || objectiveNames.length < 2) return '';
+  const N = objectiveNames.length;
+  const W = 720, H = 320;
+  const M = { top: 32, right: 24, bottom: 36, left: 24 };
+  const innerW = W - M.left - M.right;
+  const innerH = H - M.top - M.bottom;
+  const axisX = i => M.left + (N === 1 ? innerW / 2 : (i / (N - 1)) * innerW);
+
+  // Per-axis max independently — objectives live on different scales.
+  const maxes = objectiveNames.map(n => {
+    const vals = front.map(pt => pt.losses?.[n]).filter(Number.isFinite);
+    const m = vals.length ? Math.max(...vals) : 1;
+    return niceCeil(m * 1.05 || 1);
+  });
+  const yOf = (val, i) => {
+    if (!Number.isFinite(val)) return null;
+    const m = maxes[i];
+    return M.top + innerH - (val / Math.max(1e-9, m)) * innerH;
+  };
+
+  const axes = objectiveNames.map((n, i) => {
+    const x = axisX(i).toFixed(1);
+    const yTop = M.top.toFixed(1);
+    const yBot = (M.top + innerH).toFixed(1);
+    return `
+      <line class="pc-axis" x1="${x}" x2="${x}" y1="${yTop}" y2="${yBot}"/>
+      <text class="pc-axis-name" x="${x}" y="${(M.top - 14).toFixed(1)}" text-anchor="middle">${esc(n)}</text>
+      <text class="pc-axis-tick" x="${x}" y="${yTop}" text-anchor="middle" dy="-2">${formatTick(maxes[i])}</text>
+      <text class="pc-axis-tick" x="${x}" y="${(M.top + innerH + 12).toFixed(1)}" text-anchor="middle">0</text>
+    `;
+  }).join('');
+
+  const polylines = front.map((pt, i) => {
+    const isRec = i === recommendedIndex;
+    const points = objectiveNames.map((n, k) => {
+      const y = yOf(pt.losses?.[n], k);
+      if (y == null) return null;
+      return `${axisX(k).toFixed(1)},${y.toFixed(1)}`;
+    });
+    if (points.some(p => p == null)) return '';
+    const cls = isRec ? 'pc-line pc-line-recommended' : 'pc-line';
+    const titleParts = objectiveNames.map((n, k) => `${n}=${fmtObj(pt.losses?.[n])}`).join(', ');
+    return `<polyline class="${cls}" points="${points.join(' ')}"><title>${esc((isRec ? '★ recommended — ' : `point ${i} — `) + titleParts)}</title></polyline>`;
+  }).join('');
+
+  return `
+    <div class="pareto-plot">
+      <div class="pareto-plot-title">Pareto front (${front.length} point${front.length === 1 ? '' : 's'}) · parallel coordinates · ★ recommended (L∞ closest to ideal-zero)</div>
+      <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">
+        <g class="pc-axes">${axes}</g>
+        <g class="pc-lines">${polylines}</g>
+      </svg>
+      <div class="pareto-plot-hint">Each polyline is one Pareto design. Lines that cross steeply between two axes mean those objectives conflict; parallel lines mean they're aligned. Lower is better on every axis.</div>
+    </div>
+  `;
+}
+
+function renderParetoFront(result) {
+  if (!result || !result.pareto_front || !result.pareto_front.length) return '';
+  const names = result.objective_names || [];
+  if (!names.length) return '';
+  const front = result.pareto_front;
+  const recIdx = result.recommended_point_index;
+  const plot = names.length === 2
+    ? renderParetoScatter(front, names, recIdx)
+    : renderParetoParallelCoords(front, names, recIdx);
+  return `${plot}${renderParetoFrontTable(front, names, recIdx)}`;
 }
 
 // ---------------------------------------------------------------------------
