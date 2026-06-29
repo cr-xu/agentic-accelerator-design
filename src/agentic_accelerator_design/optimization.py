@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import threading
 from collections.abc import Callable, Mapping
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 from .models import (
     BeamInput,
@@ -17,6 +17,7 @@ from .models import (
     OptimizationProblem,
     OptimizationResult,
     OptimizationSpec,
+    ParetoPoint,
     ParsedRequirements,
     ResultRecord,
     SimulationResult,
@@ -127,21 +128,60 @@ def build_optimization_problem(
             "default. Add Quadrupole/Sextupole/Solenoid/Corrector elements, or "
             "emit *_min/_max on a Dipole or Cavity."
         )
-    target = requirements.target
-    if target is not None and _has_chromaticity_target(target):
-        objective = "target_twiss_and_chromaticity_match"
-        description = _describe_target_match(target) + _describe_chromaticity(target)
-    elif target is not None and _has_any_target(target):
-        objective = "target_twiss_match"
-        description = _describe_target_match(target)
-    else:
-        objective = "minimize_final_beta_sum"
-        description = "Minimize β_x + β_y at the lattice exit (no target Twiss given)."
+    objectives, description = _select_objectives(requirements.target)
+    # Conservative default: a residual of 1.0 already means "100% off-target on
+    # β" or "unit absolute error on α/ξ". Commit 2 will sharpen this from the
+    # actual seed residuals before constructing the MOBO generator.
+    reference_point = {name: 1.0 for name in objectives}
     return OptimizationProblem(
         variables=variables,
-        objective=objective,
+        objectives=objectives,
+        reference_point=reference_point,
         objective_description=description,
+        # Commit 1: every problem stays on the single-objective EI path so this
+        # commit lands the schema without changing optimizer behavior. Commit 2
+        # flips this to False on multi-objective problems and adds MOBO.
+        single_objective_fallback=True,
     )
+
+
+# Per-target-field objective names. Stable across runs because they end up in
+# persisted artifacts, the LLM report prompt, and the verdict reason text.
+_BETA_X_OBJ = "beta_x_match"
+_BETA_Y_OBJ = "beta_y_match"
+_ALPHA_X_OBJ = "alpha_x_match"
+_ALPHA_Y_OBJ = "alpha_y_match"
+_CHROM_X_OBJ = "chrom_x_match"
+_CHROM_Y_OBJ = "chrom_y_match"
+_FINAL_BETA_X_OBJ = "final_beta_x"
+_FINAL_BETA_Y_OBJ = "final_beta_y"
+
+
+def _select_objectives(
+    target: TargetTwiss | None,
+) -> tuple[dict[str, str], str]:
+    """Split the user's target fields into independent MINIMIZE objectives, one per non-None field. Without a target, fall back to a two-objective β-minimization."""
+    objectives: dict[str, str] = {}
+    if target is None or not _has_any_target_or_chromaticity(target):
+        objectives[_FINAL_BETA_X_OBJ] = "MINIMIZE"
+        objectives[_FINAL_BETA_Y_OBJ] = "MINIMIZE"
+        return objectives, (
+            "Minimize β_x and β_y at the lattice exit (no target Twiss given)."
+        )
+    if target.beta_x_m is not None:
+        objectives[_BETA_X_OBJ] = "MINIMIZE"
+    if target.beta_y_m is not None:
+        objectives[_BETA_Y_OBJ] = "MINIMIZE"
+    if target.alpha_x is not None:
+        objectives[_ALPHA_X_OBJ] = "MINIMIZE"
+    if target.alpha_y is not None:
+        objectives[_ALPHA_Y_OBJ] = "MINIMIZE"
+    if target.chromaticity_x is not None:
+        objectives[_CHROM_X_OBJ] = "MINIMIZE"
+    if target.chromaticity_y is not None:
+        objectives[_CHROM_Y_OBJ] = "MINIMIZE"
+    description = _describe_target_match(target) + _describe_chromaticity(target)
+    return objectives, description
 
 
 def prune_nondispersive_sextupoles(
@@ -204,58 +244,85 @@ def apply_parameters(
     return lattice.model_copy(update={"elements": new_elements})
 
 
-def _twiss_match_terms(out, target) -> list[float]:
-    terms: list[float] = []
+def _twiss_match_terms(out, target) -> dict[str, float]:
+    """Per-objective normalized squared residuals for the active Twiss targets."""
+    terms: dict[str, float] = {}
     if target.beta_x_m is not None:
-        terms.append(((out.beta_x_m - target.beta_x_m) / target.beta_x_m) ** 2)
+        terms[_BETA_X_OBJ] = ((out.beta_x_m - target.beta_x_m) / target.beta_x_m) ** 2
     if target.beta_y_m is not None:
-        terms.append(((out.beta_y_m - target.beta_y_m) / target.beta_y_m) ** 2)
+        terms[_BETA_Y_OBJ] = ((out.beta_y_m - target.beta_y_m) / target.beta_y_m) ** 2
     if target.alpha_x is not None:
-        terms.append((out.alpha_x - target.alpha_x) ** 2)
+        terms[_ALPHA_X_OBJ] = (out.alpha_x - target.alpha_x) ** 2
     if target.alpha_y is not None:
-        terms.append((out.alpha_y - target.alpha_y) ** 2)
+        terms[_ALPHA_Y_OBJ] = (out.alpha_y - target.alpha_y) ** 2
     return terms
 
 
-def evaluate_loss(
+def evaluate_objectives(
     result: SimulationResult,
     problem: OptimizationProblem,
     requirements: ParsedRequirements,
     lattice: LatticeDesign | None = None,
     seed: int = 0,
-) -> float:
-    """Returns +inf when tracking failed or diverged. The chromaticity objective needs ``lattice`` to recompute ξ via three-energy tracking."""
+) -> dict[str, float] | None:
+    """Per-objective residuals at this evaluation, or None when the simulation failed/diverged. Chromaticity objectives need ``lattice`` to recompute ξ via three-energy tracking; if ``lattice`` is omitted they're silently dropped (matches the legacy scalar behavior)."""
     if result.status != "ok":
-        return float("inf")
+        return None
     out = result.outgoing
-    if problem.objective == "target_twiss_match":
-        target = requirements.target
-        if target is None:
-            return 0.0
-        return sum(_twiss_match_terms(out, target))
-    if problem.objective == "minimize_final_beta_sum":
-        return float(out.beta_x_m + out.beta_y_m)
-    if problem.objective == "target_twiss_and_chromaticity_match":
-        target = requirements.target
-        if target is None:
-            return 0.0
-        terms = _twiss_match_terms(out, target)
-        if lattice is None:
-            return sum(terms)
-        from .chromaticity import compute_chromaticity
+    target = requirements.target
+    losses: dict[str, float] = {}
 
-        chrom = compute_chromaticity(requirements, lattice, seed=seed)
-        if not chrom.well_defined:
-            return float("inf")
-        # Floor the denominator at 0.1 so a target of 0 stays well-scaled.
-        if target.chromaticity_x is not None and chrom.xi_x is not None:
-            denom = max(abs(target.chromaticity_x), 0.1)
-            terms.append(((chrom.xi_x - target.chromaticity_x) / denom) ** 2)
-        if target.chromaticity_y is not None and chrom.xi_y is not None:
-            denom = max(abs(target.chromaticity_y), 0.1)
-            terms.append(((chrom.xi_y - target.chromaticity_y) / denom) ** 2)
-        return sum(terms)
-    raise ValueError(f"Unknown objective {problem.objective!r}")
+    if _FINAL_BETA_X_OBJ in problem.objectives:
+        losses[_FINAL_BETA_X_OBJ] = float(out.beta_x_m)
+    if _FINAL_BETA_Y_OBJ in problem.objectives:
+        losses[_FINAL_BETA_Y_OBJ] = float(out.beta_y_m)
+
+    if target is not None:
+        twiss_terms = _twiss_match_terms(out, target)
+        for name in (_BETA_X_OBJ, _BETA_Y_OBJ, _ALPHA_X_OBJ, _ALPHA_Y_OBJ):
+            if name in problem.objectives and name in twiss_terms:
+                losses[name] = twiss_terms[name]
+
+        needs_chrom = (
+            _CHROM_X_OBJ in problem.objectives or _CHROM_Y_OBJ in problem.objectives
+        )
+        if needs_chrom and lattice is not None:
+            from .chromaticity import compute_chromaticity
+
+            chrom = compute_chromaticity(requirements, lattice, seed=seed)
+            if not chrom.well_defined:
+                # Unstable lattice — treat the whole evaluation as infeasible
+                # rather than reporting a partial objective vector.
+                return None
+            # Floor the denominator at 0.1 so a target of 0 stays well-scaled.
+            if (
+                _CHROM_X_OBJ in problem.objectives
+                and target.chromaticity_x is not None
+                and chrom.xi_x is not None
+            ):
+                denom = max(abs(target.chromaticity_x), 0.1)
+                losses[_CHROM_X_OBJ] = (
+                    (chrom.xi_x - target.chromaticity_x) / denom
+                ) ** 2
+            if (
+                _CHROM_Y_OBJ in problem.objectives
+                and target.chromaticity_y is not None
+                and chrom.xi_y is not None
+            ):
+                denom = max(abs(target.chromaticity_y), 0.1)
+                losses[_CHROM_Y_OBJ] = (
+                    (chrom.xi_y - target.chromaticity_y) / denom
+                ) ** 2
+    return losses
+
+
+def scalarize_objectives(losses: dict[str, float] | None) -> float:
+    """L∞ (Chebyshev) distance to the ideal-zero point — the worst per-objective residual. Used as the back-compat scalar surface for the LLM judge, the runs index, and the per-iteration loss field. Picked over an L1 sum so the scalar matches `OptimizationResult.initial_loss`/`best_loss` exactly and "loss improved by X%" means "the worst-objective residual shrank by X%"."""
+    if losses is None:
+        return float("inf")
+    if not losses:
+        return 0.0
+    return float(max(losses.values()))
 
 
 def problem_to_xopt_vocs(problem: OptimizationProblem) -> dict[str, Any]:
@@ -279,6 +346,10 @@ def split_budget(total: int) -> tuple[int, int]:
     random = max(2, remaining // 5)
     bayes = max(1, remaining - random)
     return random, bayes
+
+
+def _has_any_target_or_chromaticity(target: TargetTwiss) -> bool:
+    return _has_any_target(target) or _has_chromaticity_target(target)
 
 
 def _has_any_target(target: TargetTwiss) -> bool:
@@ -330,28 +401,38 @@ def run_optimization(
     stop_event: threading.Event | None = None,
     num_particles: int = DEFAULT_NUM_PARTICLES,
 ) -> OptimizationResult:
-    """`seed` is reused for every per-evaluation simulation so the particle realization is fixed across BO steps; otherwise sampling noise drowns the real signal in the BO surface."""
+    """`seed` is reused for every per-evaluation simulation so the particle realization is fixed across BO steps; otherwise sampling noise drowns the real signal in the BO surface. Commit 1: every problem uses the legacy single-objective EI path on the Chebyshev scalarization of the per-objective residuals; commit 2 will add a MOBO branch for multi-objective problems."""
+    objective_names = list(problem.objectives.keys())
     state: dict[str, Any] = {
         "i": 0,
         "best_loss": float("inf"),
+        "best_losses": None,
         "best_params": dict(problem.initial_point),
         "iterations": [],
         "initial_loss": None,
+        "initial_losses": None,
     }
     total = 1 + random_evaluations + bayes_evaluations
 
-    def record(params: dict[str, float], loss: float) -> None:
+    def record(params: dict[str, float], losses: dict[str, float] | None) -> None:
         i = state["i"]
-        is_best = loss < state["best_loss"]
+        scalar = scalarize_objectives(losses)
+        is_best = scalar < state["best_loss"]
         if is_best:
-            state["best_loss"] = loss
+            state["best_loss"] = scalar
+            state["best_losses"] = dict(losses) if losses is not None else None
             state["best_params"] = dict(params)
-        if state["initial_loss"] is None:
-            state["initial_loss"] = loss
-        sanitized_loss = _sanitize_loss(loss)
+        if i == 0:
+            state["initial_loss"] = scalar
+            state["initial_losses"] = dict(losses) if losses is not None else None
+        sanitized_loss = _sanitize_loss(scalar)
         state["iterations"].append(
             OptimizationIteration(
-                i=i, params=dict(params), loss=sanitized_loss, is_best_so_far=is_best
+                i=i,
+                params=dict(params),
+                loss=sanitized_loss,
+                losses=dict(losses) if losses is not None else None,
+                is_best_so_far=is_best,
             )
         )
         state["i"] += 1
@@ -365,13 +446,14 @@ def run_optimization(
                     "best_params": dict(state["best_params"]),
                     "is_best": is_best,
                     "total": total,
+                    "losses": dict(losses) if losses is not None else None,
                 }
             )
 
-    def evaluate_at(params: dict[str, float]) -> float:
+    def evaluate_at(params: dict[str, float]) -> dict[str, float] | None:
         tuned = apply_parameters(lattice, params)
         sim = simulate_design(beam, tuned, seed=seed, num_particles=num_particles)
-        return evaluate_loss(sim, problem, requirements, lattice=tuned, seed=seed)
+        return evaluate_objectives(sim, problem, requirements, lattice=tuned, seed=seed)
 
     initial_params = {k: float(v) for k, v in problem.initial_point.items()}
     record(initial_params, evaluate_at(initial_params))
@@ -398,9 +480,9 @@ def run_optimization(
             if stop_event is not None and stop_event.is_set():
                 return {"loss": float("inf")}
             params = {k: float(v) for k, v in inputs.items()}
-            loss = evaluate_at(params)
-            record(params, loss)
-            return {"loss": _compress_for_gp(loss)}
+            losses = evaluate_at(params)
+            record(params, losses)
+            return {"loss": _compress_for_gp(scalarize_objectives(losses))}
 
         vocs = VOCS(**problem_to_xopt_vocs(problem))
         generator = ExpectedImprovementGenerator(vocs=vocs)
@@ -459,36 +541,63 @@ def run_optimization(
                     break
                 xopt.step()
         except Exception as exc:
-            return OptimizationResult(
+            return _build_result(
+                state,
+                objective_names,
                 status="failed",
-                initial_loss=_sanitize_loss(state["initial_loss"]),
-                best_loss=_sanitize_loss(state["best_loss"]),
-                best_params=state["best_params"],
-                iterations=state["iterations"],
-                total_iterations=len(state["iterations"]),
                 error=f"Xopt error: {exc}",
             )
     finally:
         torch.set_default_dtype(saved_dtype)
 
     if not math.isfinite(state["best_loss"]):
-        return OptimizationResult(
+        return _build_result(
+            state,
+            objective_names,
             status="failed",
-            initial_loss=_sanitize_loss(state["initial_loss"]),
-            best_loss=None,
-            best_params=state["best_params"],
-            iterations=state["iterations"],
-            total_iterations=len(state["iterations"]),
             error="Every evaluated point was infeasible.",
         )
 
+    return _build_result(state, objective_names, status="ok", error=None)
+
+
+def _build_result(
+    state: dict[str, Any],
+    objective_names: list[str],
+    *,
+    status: Literal["ok", "failed"],
+    error: str | None,
+) -> OptimizationResult:
+    """Assemble an OptimizationResult from the recorder state. Commit 1: the Pareto front is a single ParetoPoint at the best-recorded design; commit 2 will populate the real non-dominated set from MOBO output."""
+    iterations: list[OptimizationIteration] = state["iterations"]
+    best_losses = state["best_losses"]
+    best_params = state["best_params"]
+    best_scalar = state["best_loss"]
+
+    pareto_front: list[ParetoPoint] = []
+    recommended_index: int | None = None
+    if best_losses is not None:
+        pareto_front = [ParetoPoint(params=dict(best_params), losses=dict(best_losses))]
+        recommended_index = 0
+
+    if status == "failed" and not math.isfinite(best_scalar):
+        best_scalar_out: float | None = None
+    else:
+        best_scalar_out = _sanitize_loss(best_scalar)
+
     return OptimizationResult(
-        status="ok",
+        status=status,
         initial_loss=_sanitize_loss(state["initial_loss"]),
-        best_loss=_sanitize_loss(state["best_loss"]),
-        best_params=state["best_params"],
-        iterations=state["iterations"],
-        total_iterations=len(state["iterations"]),
+        best_loss=best_scalar_out,
+        objective_names=list(objective_names),
+        initial_losses=state["initial_losses"],
+        best_losses=best_losses,
+        pareto_front=pareto_front,
+        recommended_point_index=recommended_index,
+        best_params=best_params,
+        iterations=iterations,
+        total_iterations=len(iterations),
+        error=error,
     )
 
 

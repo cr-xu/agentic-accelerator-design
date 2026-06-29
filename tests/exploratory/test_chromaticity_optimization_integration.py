@@ -1,6 +1,6 @@
 """Exploratory: chromaticity metric integrated into the optimization loss.
 
-These tests exercise `evaluate_loss` directly (no Xopt loop) to verify the
+These tests exercise `evaluate_objectives` directly (no Xopt loop) to verify the
 chromaticity contribution activates exactly when `TargetTwiss.chromaticity_*`
 is set, scales sensibly, and degrades gracefully when tracking diverges.
 """
@@ -29,7 +29,8 @@ from agentic_accelerator_design.optimization import (
     _has_chromaticity_target,
     apply_parameters,
     build_optimization_problem,
-    evaluate_loss,
+    evaluate_objectives,
+    scalarize_objectives,
 )
 from agentic_accelerator_design.simulation import simulate_design
 
@@ -136,16 +137,17 @@ def test_objective_promoted_when_chromaticity_target_set():
     target = TargetTwiss(beta_x_m=5.0, beta_y_m=5.0, chromaticity_x=0.0)
     problem = build_optimization_problem(_drift_lattice(), _reqs(target=target))
 
-    assert problem.objective == "target_twiss_and_chromaticity_match"
+    assert "chrom_x_match" in problem.objectives
     assert "ξ_x" in problem.objective_description
 
 
 def test_objective_plain_twiss_when_no_chromaticity_target():
-    """Without chromaticity_x/y, the objective is the plain Twiss-match string."""
+    """Without chromaticity_x/y, no chrom_* objective is emitted."""
     target = TargetTwiss(beta_x_m=5.0, beta_y_m=5.0)
     problem = build_optimization_problem(_drift_lattice(), _reqs(target=target))
 
-    assert problem.objective == "target_twiss_match"
+    assert "chrom_x_match" not in problem.objectives
+    assert "chrom_y_match" not in problem.objectives
     assert "ξ" not in problem.objective_description
 
 
@@ -161,8 +163,8 @@ def test_has_chromaticity_target_helper_truth_table():
     assert _has_chromaticity_target(TargetTwiss()) is False
 
 
-def test_evaluate_loss_returns_inf_when_simulation_failed_regardless_of_chromaticity():
-    """A failed sim short-circuits to +inf before the chromaticity branch runs."""
+def test_evaluate_objectives_returns_none_when_simulation_failed_regardless_of_chromaticity():
+    """A failed sim short-circuits to None before the chromaticity branch runs."""
     target = TargetTwiss(beta_x_m=5.0, chromaticity_x=0.0)
     reqs = _reqs(target=target)
     problem = build_optimization_problem(_dispersive_sextupole_lattice(0.0), reqs)
@@ -175,10 +177,11 @@ def test_evaluate_loss_returns_inf_when_simulation_failed_regardless_of_chromati
         error="diverged",
     )
 
-    loss = evaluate_loss(
+    losses = evaluate_objectives(
         failed, problem, reqs, lattice=_dispersive_sextupole_lattice(0.0)
     )
-    assert math.isinf(loss)
+    assert losses is None
+    assert math.isinf(scalarize_objectives(losses))
 
 
 # ---------- Cheetah-backed tests ------------------------------------------
@@ -223,7 +226,9 @@ def test_drift_only_lattice_loss_is_near_zero_for_zero_chromaticity_target():
     reqs = _reqs(target=target)
     problem = build_optimization_problem(lattice, reqs)
 
-    loss = evaluate_loss(sim, problem, reqs, lattice=lattice, seed=7)
+    loss = scalarize_objectives(
+        evaluate_objectives(sim, problem, reqs, lattice=lattice, seed=7)
+    )
 
     # No sextupole + matched Twiss → the only residual is the small chromatic
     # signal of a drift line (which should be ≪ 1 / 0.1² = 100).
@@ -253,7 +258,7 @@ def test_positive_k2_corrects_negative_natural_chromaticity():
     target = TargetTwiss(chromaticity_x=0.0)
     reqs = _reqs(target=target)
     problem = build_optimization_problem(base_lattice, reqs)
-    assert problem.objective == "target_twiss_and_chromaticity_match"
+    assert "chrom_x_match" in problem.objectives
 
     corrected_lattice = apply_parameters(base_lattice, {"SF.k2_1_per_m3": 5.0})
     chrom_corrected = compute_chromaticity(reqs, corrected_lattice)
@@ -264,11 +269,13 @@ def test_positive_k2_corrects_negative_natural_chromaticity():
     # And the loss therefore drops.
     sim_natural = simulate_design(beam, base_lattice, seed=7)
     sim_corrected = simulate_design(beam, corrected_lattice, seed=7)
-    loss_no_sext = evaluate_loss(
-        sim_natural, problem, reqs, lattice=base_lattice, seed=7
+    loss_no_sext = scalarize_objectives(
+        evaluate_objectives(sim_natural, problem, reqs, lattice=base_lattice, seed=7)
     )
-    loss_with_sext = evaluate_loss(
-        sim_corrected, problem, reqs, lattice=corrected_lattice, seed=7
+    loss_with_sext = scalarize_objectives(
+        evaluate_objectives(
+            sim_corrected, problem, reqs, lattice=corrected_lattice, seed=7
+        )
     )
     assert math.isfinite(loss_no_sext) and math.isfinite(loss_with_sext)
     assert loss_with_sext < loss_no_sext
@@ -297,15 +304,19 @@ def test_loss_changes_when_chromaticity_target_changes():
     problem_a = build_optimization_problem(lattice, reqs_a)
     problem_b = build_optimization_problem(lattice, reqs_b)
 
-    loss_a = evaluate_loss(sim, problem_a, reqs_a, lattice=lattice, seed=7)
-    loss_b = evaluate_loss(sim, problem_b, reqs_b, lattice=lattice, seed=7)
+    loss_a = scalarize_objectives(
+        evaluate_objectives(sim, problem_a, reqs_a, lattice=lattice, seed=7)
+    )
+    loss_b = scalarize_objectives(
+        evaluate_objectives(sim, problem_b, reqs_b, lattice=lattice, seed=7)
+    )
 
     assert math.isfinite(loss_a) and math.isfinite(loss_b)
     # Different targets, same lattice → chromaticity term differs → loss differs.
     assert loss_a != loss_b
 
 
-def test_apply_parameters_and_evaluate_loss_round_trip_with_known_k2():
+def test_apply_parameters_and_evaluate_objectives_round_trip_with_known_k2():
     """A known-good k2 yields a finite, bounded loss; the round-trip is stable."""
     pytest.importorskip("cheetah")
 
@@ -327,7 +338,9 @@ def test_apply_parameters_and_evaluate_loss_round_trip_with_known_k2():
     assert sf.k2_1_per_m3 == 200.0
 
     sim_tuned = simulate_design(beam, tuned, seed=7)
-    loss = evaluate_loss(sim_tuned, problem, reqs, lattice=tuned, seed=7)
+    loss = scalarize_objectives(
+        evaluate_objectives(sim_tuned, problem, reqs, lattice=tuned, seed=7)
+    )
 
     # A modest k2 must not blow up tracking; the chromatic residual stays
     # bounded. 100 is a generous ceiling — full uncorrected ξ ~ -tens, squared
@@ -337,13 +350,13 @@ def test_apply_parameters_and_evaluate_loss_round_trip_with_known_k2():
     assert 0.0 <= loss < 1000.0
 
 
-def test_evaluate_loss_chromaticity_is_inf_when_lattice_diverges_under_tracking():
-    """+inf must come from the chromaticity branch, not from primary-sim failure.
+def test_evaluate_objectives_chromaticity_is_none_when_lattice_diverges_under_tracking():
+    """None must come from the chromaticity branch, not from primary-sim failure.
 
-    The path: evaluate_loss notices the *primary* simulation succeeded, falls
-    into the chromaticity branch, calls compute_chromaticity, which detects
-    that Twiss propagation drove β non-finite or non-positive →
-    well_defined=False → loss = +inf.
+    The path: evaluate_objectives notices the *primary* simulation succeeded,
+    falls into the chromaticity branch, calls compute_chromaticity, which
+    detects that Twiss propagation drove β non-finite or non-positive →
+    well_defined=False → losses = None (Chebyshev scalarization → +inf).
 
     The lattice below is tuned so the primary tracking returns status='ok'
     (the centroid stays finite through huge β-blowup) while the chromaticity
@@ -385,6 +398,6 @@ def test_evaluate_loss_chromaticity_is_inf_when_lattice_diverges_under_tracking(
     # uniquely attributed to the chromaticity branch.
     assert sim.status == "ok"
 
-    loss = evaluate_loss(sim, problem, reqs, lattice=diverging_lattice, seed=7)
-
-    assert math.isinf(loss)
+    losses = evaluate_objectives(sim, problem, reqs, lattice=diverging_lattice, seed=7)
+    assert losses is None
+    assert math.isinf(scalarize_objectives(losses))

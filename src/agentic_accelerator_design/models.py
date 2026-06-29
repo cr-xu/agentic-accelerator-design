@@ -322,16 +322,52 @@ class LatticeDesign(BaseModel):
 
 class OptimizationProblem(BaseModel):
     variables: dict[str, "DesignVariable"]
-    objective: Literal[
-        "target_twiss_match",
-        "minimize_final_beta_sum",
-        "target_twiss_and_chromaticity_match",
-    ]
+    # Per-objective minimize/maximize sense. Multi-objective when len > 1;
+    # collapses to single-objective EI when len == 1 (single_objective_fallback).
+    objectives: dict[str, Literal["MINIMIZE", "MAXIMIZE"]]
+    # Upper-bound "still acceptable" residual per objective, used as the
+    # hypervolume reference point by MOBO when len(objectives) > 1.
+    reference_point: dict[str, float]
     objective_description: str
+    # True when only one objective is active OR when MOBO is intentionally
+    # disabled (commit 1 sets this for every problem so the legacy EI path
+    # stays in charge; commit 2 will flip it on multi-objective problems).
+    single_objective_fallback: bool = True
     # Variables the planner emitted that were deliberately removed from BO,
     # mapped to the human-readable reason (e.g. sextupoles whose chromatic
     # kick is zero by construction because η_x ≈ 0 at the element).
     variables_skipped: dict[str, str] = Field(default_factory=dict)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_legacy_objective(cls, data: Any) -> Any:
+        """Past-run reload: old artifacts carry `objective: Literal[...]` instead of `objectives: dict`. Map them forward so hydration doesn't fail."""
+        if not isinstance(data, dict):
+            return data
+        if "objectives" in data:
+            return data
+        legacy = data.pop("objective", None)
+        if legacy is None:
+            return data
+        data["objectives"] = {"legacy_loss": "MINIMIZE"}
+        data.setdefault("reference_point", {"legacy_loss": 1.0})
+        data.setdefault("single_objective_fallback", True)
+        return data
+
+    @model_validator(mode="after")
+    def _validate_reference_point_matches_objectives(self) -> "OptimizationProblem":
+        missing = set(self.objectives) - set(self.reference_point)
+        if missing:
+            raise ValueError(
+                "reference_point missing entries for objectives: " f"{sorted(missing)}"
+            )
+        extra = set(self.reference_point) - set(self.objectives)
+        if extra:
+            raise ValueError(
+                "reference_point has entries with no matching objective: "
+                f"{sorted(extra)}"
+            )
+        return self
 
     @property
     def initial_point(self) -> dict[str, float]:
@@ -343,14 +379,40 @@ class OptimizationIteration(BaseModel):
 
     i: int
     params: dict[str, float]
+    # Scalar summary kept for back-compat with past runs, the /api/runs index,
+    # and the LLM judge in sparse-eval. Equals the L∞ (Chebyshev) distance to
+    # the ideal-zero point over `losses`. None signals an infeasible point.
     loss: float | None
+    # Per-objective vector; None when infeasible. Always populated on feasible
+    # points so commit 2's MOBO branch and downstream UI can use it.
+    losses: dict[str, float] | None = None
     is_best_so_far: bool
+
+
+class ParetoPoint(BaseModel):
+    """One non-dominated design from the MOBO front (populated by commit 2)."""
+
+    params: dict[str, float]
+    losses: dict[str, float]
 
 
 class OptimizationResult(BaseModel):
     status: Literal["ok", "failed"]
+    # Scalar summaries — L∞ (Chebyshev) distance to the ideal-zero point in
+    # objective space at the seed and at the recommended point respectively.
+    # Kept as floats for result.json / runs index / past-runs reload.
     initial_loss: float | None
     best_loss: float | None
+    # Canonical objective order; drives every dict iteration in UI/report.
+    objective_names: list[str] = Field(default_factory=list)
+    # Per-objective values at the seed and at the recommended point.
+    initial_losses: dict[str, float] | None = None
+    best_losses: dict[str, float] | None = None
+    # Full Pareto front (single entry in single-objective mode, populated by
+    # commit 2 in MOBO mode).
+    pareto_front: list[ParetoPoint] = Field(default_factory=list)
+    # Index into pareto_front for the deterministically-recommended design.
+    recommended_point_index: int | None = None
     best_params: dict[str, float]
     iterations: list[OptimizationIteration]
     total_iterations: int
