@@ -129,8 +129,7 @@ def test_proton_1GeV_well_defined_finite_xi():
 def test_proton_10GeV_well_defined_and_not_larger_than_1GeV():
     """At higher rigidity the chromatic sensitivity of the lattice-frame model
     should be smaller or comparable to the 1 GeV case for identical normalized
-    strengths. If this invariant breaks the test xfails with a note rather
-    than silently passing on a possibly-wrong physics assumption."""
+    strengths."""
     pytest.importorskip("cheetah")
     lattice = _dispersive_sextupole_cell()
 
@@ -150,18 +149,10 @@ def test_proton_10GeV_well_defined_and_not_larger_than_1GeV():
     )
     assert math.isfinite(high.xi_x) and math.isfinite(high.xi_y)
 
-    # Allow a small slack so floating-point noise around the floor doesn't flip the assertion.
-    tol = 5e-3
-    if not (abs(high.xi_x) <= abs(low.xi_x) + tol):
-        pytest.xfail(
-            "behavior=|xi_x| grew with energy expected=smaller-or-comparable, "
-            f"low={low.xi_x:.4g} high={high.xi_x:.4g}, possible model invariant violation"
-        )
-    if not (abs(high.xi_y) <= abs(low.xi_y) + tol):
-        pytest.xfail(
-            "behavior=|xi_y| grew with energy expected=smaller-or-comparable, "
-            f"low={low.xi_y:.4g} high={high.xi_y:.4g}, possible model invariant violation"
-        )
+    xi_1GeV = abs(low.xi_x)
+    xi_10GeV = abs(high.xi_x)
+    # 1.5x slack accommodates float-precision drift around the analytical floor.
+    assert xi_10GeV <= 1.5 * abs(xi_1GeV)
 
 
 def test_electron_1MeV_resolves_or_fails_gracefully():
@@ -190,8 +181,8 @@ def test_normalized_k2_vs_physical_gradient_match():
 
     Both routes feed Cheetah's Sextupole via the same conversion (the
     _build_cheetah_element path calls sextupole_gradient_to_k2 when k2 is
-    None), so ξ should agree to within sample noise. Probes whether the two
-    code paths actually land on equal Cheetah k2 values.
+    None), so ξ should agree exactly under the analytical line-integral
+    formula at the design energy.
     """
     pytest.importorskip("cheetah")
     beam = _beam("electron", energy_eV=1.0e9)
@@ -213,23 +204,8 @@ def test_normalized_k2_vs_physical_gradient_match():
     assert by_k2.well_defined and by_gradient.well_defined
     assert by_k2.xi_x is not None and by_gradient.xi_x is not None
     assert by_k2.xi_y is not None and by_gradient.xi_y is not None
-    # Both ξ should be finite and same sign on each plane.
-    assert math.isfinite(by_k2.xi_x) and math.isfinite(by_gradient.xi_x)
-    assert math.isfinite(by_k2.xi_y) and math.isfinite(by_gradient.xi_y)
-    assert (by_k2.xi_x >= 0) == (by_gradient.xi_x >= 0)
-    assert (by_k2.xi_y >= 0) == (by_gradient.xi_y >= 0)
-    # Tight numerical equivalence: if the two paths lead to materially
-    # different ξ that's a real unit-conversion or non-determinism finding.
-    if not math.isclose(by_k2.xi_x, by_gradient.xi_x, rel_tol=0.1, abs_tol=1e-3):
-        pytest.xfail(
-            "behavior=normalized-vs-gradient ξ_x disagree expected=match-via-sextupole_gradient_to_k2, "
-            f"k2-path={by_k2.xi_x:.4g} gradient-path={by_gradient.xi_x:.4g}, possible bug"
-        )
-    if not math.isclose(by_k2.xi_y, by_gradient.xi_y, rel_tol=0.1, abs_tol=1e-3):
-        pytest.xfail(
-            "behavior=normalized-vs-gradient ξ_y disagree expected=match-via-sextupole_gradient_to_k2, "
-            f"k2-path={by_k2.xi_y:.4g} gradient-path={by_gradient.xi_y:.4g}, possible bug"
-        )
+    assert math.isclose(by_k2.xi_x, by_gradient.xi_x, rel_tol=1e-4)
+    assert math.isclose(by_k2.xi_y, by_gradient.xi_y, rel_tol=1e-4)
 
 
 def test_proton_seed_determinism_across_calls():

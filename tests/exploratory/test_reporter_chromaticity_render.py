@@ -122,13 +122,25 @@ def _capturing_fake():
 
 
 def test_chromaticity_present_mentions_xi_or_chromaticity_in_prompt():
+    # Pin the function-controlled contribution: render with and without a
+    # Chromaticity object and assert the difference comes from the reporter's
+    # chromaticity-rendering branch (not from the Requirements JSON dump,
+    # which contains the field names "chromaticity_x"/"chromaticity_y" either
+    # way).
     reqs = _requirements(chrom_target=True, topology="ring")
+    s1 = _build_v2_prompt(reqs, _lattice(), _sim(), _opt(), _sim(), None, None)
     chrom = Chromaticity(xi_x=-0.7, xi_y=-0.4, mode="ring", well_defined=True)
-    prompt = _build_v2_prompt(reqs, _lattice(), _sim(), _opt(), _sim(), None, chrom)
-    lower = prompt.lower()
-    assert ("ξ" in prompt) or ("chromaticity" in lower), (
-        "rendered prompt with chromaticity present should mention ξ or chromaticity; "
-        f"got: {prompt!r}"
+    s2 = _build_v2_prompt(reqs, _lattice(), _sim(), _opt(), _sim(), None, chrom)
+    assert "ξ" in s2, (
+        f"rendered prompt with chromaticity present should mention ξ; got: {s2!r}"
+    )
+    assert "ξ" not in s1, (
+        "rendered prompt without a Chromaticity object should not mention ξ; "
+        f"got: {s1!r}"
+    )
+    assert s2.lower().count("chromaticity") > s1.lower().count("chromaticity"), (
+        "reporter's chromaticity-rendering branch should add more 'chromaticity' "
+        f"mentions than the Requirements dump alone; s1={s1!r} s2={s2!r}"
     )
 
 

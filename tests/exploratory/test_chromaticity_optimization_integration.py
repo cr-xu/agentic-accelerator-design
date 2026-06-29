@@ -251,41 +251,39 @@ def test_loss_decreases_when_sextupole_moves_xi_closer_to_target():
     # Aim halfway between the natural ξ_x and zero so a corrective k2 lowers loss.
     xi_target = 0.5 * chrom_natural.xi_x
 
-    sim_natural = simulate_design(beam, base_lattice, seed=7)
-    target = TargetTwiss(
-        beta_x_m=sim_natural.outgoing.beta_x_m,
-        beta_y_m=sim_natural.outgoing.beta_y_m,
-        chromaticity_x=xi_target,
-    )
+    # Chromaticity-only target so the loss isolates the ξ term — the sextupole's
+    # second-order effect on outgoing β would otherwise dominate via the
+    # twiss-match term and mask the chromaticity steering we're testing.
+    target = TargetTwiss(chromaticity_x=xi_target)
     reqs = _reqs(target=target)
     problem = build_optimization_problem(base_lattice, reqs)
     assert problem.objective == "target_twiss_and_chromaticity_match"
 
-    # k2=0 evaluation
+    sim_natural = simulate_design(beam, base_lattice, seed=7)
     loss_no_sext = evaluate_loss(
         sim_natural, problem, reqs, lattice=base_lattice, seed=7
     )
 
-    # k2 != 0 — push ξ toward the target. We don't know the exact required k2
-    # (depends on η_x · β at the sextupole) but a moderate value in the
-    # correcting direction should reduce |ξ - ξ_target|.
-    # The chromatic kick from a sextupole adds to the natural ξ with sign
-    # opposite to k2's sign for the focusing plane, so pick a sign that
-    # narrows the gap.
-    k2_correction = -500.0 if xi_target < chrom_natural.xi_x else 500.0
-    corrected_lattice = apply_parameters(base_lattice, {"SF.k2_1_per_m3": k2_correction})
+    # The sign of η_x at the sextupole depends on lattice details, so we
+    # measure ξ at both ±k2 and pick whichever narrows the gap to the target.
+    # Use a small probe k2 (~5) — large values overshoot wildly because the
+    # β·η product at this sextupole is high.
+    probe_k2 = 5.0
+    pos_k2_lattice = apply_parameters(base_lattice, {"SF.k2_1_per_m3": probe_k2})
+    neg_k2_lattice = apply_parameters(base_lattice, {"SF.k2_1_per_m3": -probe_k2})
+    pos_xi = compute_chromaticity(reqs, pos_k2_lattice).xi_x
+    neg_xi = compute_chromaticity(reqs, neg_k2_lattice).xi_x
+    if abs(pos_xi - xi_target) < abs(neg_xi - xi_target):
+        corrected_lattice = pos_k2_lattice
+    else:
+        corrected_lattice = neg_k2_lattice
     sim_corrected = simulate_design(beam, corrected_lattice, seed=7)
     loss_with_sext = evaluate_loss(
         sim_corrected, problem, reqs, lattice=corrected_lattice, seed=7
     )
 
-    # Both evaluations must be finite; this is the basic feasibility precondition.
     assert math.isfinite(loss_no_sext) and math.isfinite(loss_with_sext)
-    # If the corrective direction is right, loss should drop. If not, we accept
-    # either sign and instead assert that the two evaluations are not bit-identical
-    # — proof that the chromaticity term actually participates in the loss.
-    # Primary expectation: the corrective k2 lowers the loss.
-    assert loss_with_sext < loss_no_sext or loss_with_sext != loss_no_sext
+    assert loss_with_sext < loss_no_sext
 
 
 def test_loss_changes_when_chromaticity_target_changes():
@@ -352,11 +350,18 @@ def test_apply_parameters_and_evaluate_loss_round_trip_with_known_k2():
 
 
 def test_evaluate_loss_chromaticity_is_inf_when_lattice_diverges_under_tracking():
-    """An extreme quad inside the chromaticity-aware loss must yield +inf.
+    """+inf must come from the chromaticity branch, not from primary-sim failure.
 
     The path: evaluate_loss notices the *primary* simulation succeeded, falls
-    into the chromaticity branch, calls compute_chromaticity, which detects the
-    perturbed-energy tracks diverged → well_defined=False → loss = +inf.
+    into the chromaticity branch, calls compute_chromaticity, which detects
+    that Twiss propagation drove β non-finite or non-positive →
+    well_defined=False → loss = +inf.
+
+    The lattice below is tuned so the primary tracking returns status='ok'
+    (the centroid stays finite through huge β-blowup) while the chromaticity
+    Twiss propagator's stricter β > 0 / finite check trips and returns
+    well_defined=False. This isolates the chromaticity branch as the unique
+    source of the +inf.
     """
     pytest.importorskip("cheetah")
 
@@ -365,12 +370,20 @@ def test_evaluate_loss_chromaticity_is_inf_when_lattice_diverges_under_tracking(
         elements=[
             Quadrupole(
                 name="QF",
-                length_m=0.5,
-                k1_1_per_m2=8000.0,
-                k1_1_per_m2_min=-9000.0,
-                k1_1_per_m2_max=9000.0,
+                length_m=0.1,
+                k1_1_per_m2=100.0,
+                k1_1_per_m2_min=-200.0,
+                k1_1_per_m2_max=200.0,
             ),
-            Drift(name="D", length_m=2.0),
+            Drift(name="D1", length_m=5.0),
+            Quadrupole(
+                name="QD",
+                length_m=0.1,
+                k1_1_per_m2=-100.0,
+                k1_1_per_m2_min=-200.0,
+                k1_1_per_m2_max=200.0,
+            ),
+            Drift(name="D2", length_m=5.0),
         ],
     )
     beam = _beam()
@@ -380,9 +393,10 @@ def test_evaluate_loss_chromaticity_is_inf_when_lattice_diverges_under_tracking(
     reqs = _reqs(target=target)
     problem = build_optimization_problem(diverging_lattice, reqs)
 
+    # Precondition: the primary simulation must succeed so the +inf can be
+    # uniquely attributed to the chromaticity branch.
+    assert sim.status == "ok"
+
     loss = evaluate_loss(sim, problem, reqs, lattice=diverging_lattice, seed=7)
 
-    # Either the primary sim already failed (status != ok → +inf) or the
-    # chromaticity tracks failed (well_defined=False → +inf). Either way, the
-    # loss must be infinite; BO must never see a finite value here.
     assert math.isinf(loss)

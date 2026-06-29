@@ -202,22 +202,28 @@ def test_non_dispersive_sextupole_contributes_zero_chromaticity():
 
 
 def test_extreme_k2_degrades_gracefully():
-    """Extreme |k2| may blow the beam up; metric must report well_defined=False without leaking NaN/inf."""
+    """Extreme |k2| produces a far larger |ξ_x| than a moderate baseline (or signals failure cleanly)."""
     pytest.importorskip("cheetah")
 
     reqs = _reqs("ring")
-    result = compute_chromaticity(
+    c_moderate = compute_chromaticity(
+        reqs, _dispersive_with_sextupole(1000.0), seed=7
+    )
+    c_extreme = compute_chromaticity(
         reqs, _dispersive_with_sextupole(1.0e6), seed=7
     )
 
-    # Either it stayed feasible (xi_* finite) or it gracefully signaled failure.
-    if result.well_defined:
-        assert result.xi_x is not None and result.xi_y is not None
-        assert math.isfinite(result.xi_x)
-        assert math.isfinite(result.xi_y)
+    if c_extreme.well_defined:
+        assert c_moderate.well_defined
+        assert c_moderate.xi_x is not None and c_extreme.xi_x is not None
+        assert math.isfinite(c_extreme.xi_x) and math.isfinite(c_extreme.xi_y)
+        assert abs(c_extreme.xi_x) > 10 * abs(c_moderate.xi_x), (
+            f"extreme k2 did not dominate moderate baseline: "
+            f"moderate={c_moderate.xi_x:.3e} extreme={c_extreme.xi_x:.3e}"
+        )
     else:
-        assert result.xi_x is None
-        assert result.xi_y is None
+        assert c_moderate.well_defined and c_extreme.xi_x is None
+        assert c_extreme.xi_y is None
 
 
 def test_sextupole_between_fd_pair_moves_both_planes():
@@ -261,10 +267,12 @@ def test_swept_k2_shows_overall_monotone_envelope():
 
     # Envelope at k2=0 is exactly 0 by construction.
     assert envelopes[0] == 0.0
-    # Endpoints: 6000 should dominate 500 by a clear factor.
-    assert envelopes[-1] > 2.0 * envelopes[1], (
-        f"envelope did not grow: {envelopes}"
-    )
+    # Pairwise non-decreasing across the full sweep (1% tolerance for float32 precision).
+    for i in range(1, len(envelopes)):
+        assert envelopes[i] >= envelopes[i - 1] * 0.99, (
+            f"envelope decreased at index {i} (k2={k2_values[i]}): "
+            f"{envelopes[i - 1]:.4e} -> {envelopes[i]:.4e}; full sweep={envelopes}"
+        )
 
 
 def test_opposite_sign_sextupoles_partially_cancel():
@@ -292,28 +300,23 @@ def test_opposite_sign_sextupoles_partially_cancel():
     k2 = 5000.0
     c0 = compute_chromaticity(reqs, lattice(0.0, 0.0), seed=7)
     c_solo = compute_chromaticity(reqs, lattice(k2, 0.0), seed=7)
-    c_double = compute_chromaticity(reqs, lattice(k2, k2), seed=7)
     c_cancel = compute_chromaticity(reqs, lattice(k2, -k2), seed=7)
 
-    assert all(c.well_defined for c in (c0, c_solo, c_double, c_cancel))
+    assert all(c.well_defined for c in (c0, c_solo, c_cancel))
 
-    env_solo = max(
+    d_solo = max(
         abs(c_solo.xi_x - c0.xi_x), abs(c_solo.xi_y - c0.xi_y)
     )
-    env_double = max(
-        abs(c_double.xi_x - c0.xi_x), abs(c_double.xi_y - c0.xi_y)
-    )
-    env_cancel = max(
+    d_cancel = max(
         abs(c_cancel.xi_x - c0.xi_x), abs(c_cancel.xi_y - c0.xi_y)
     )
 
-    # Same-sign pair must produce a non-trivial signal; otherwise the
+    # Single-sextupole shift must be a non-trivial signal; otherwise the
     # comparison below is uninformative.
-    assert env_double > 0.01, f"both-on envelope too small: {env_double:.3e}"
-    # Opposite-sign pair should cancel some chromatic contribution, so it
-    # should not exceed the same-sign envelope.
-    assert env_cancel < env_double, (
-        f"opposite-sign pair did not cancel relative to same-sign: "
-        f"solo={env_solo:.3e} same_sign={env_double:.3e} "
-        f"opposite_sign={env_cancel:.3e}"
+    assert d_solo > 0.01, f"single-sextupole shift too small: {d_solo:.3e}"
+    # Opposite-sign pair should produce a smaller |Δξ| envelope than the
+    # single sextupole alone (the negative-k2 partner cancels part of it).
+    assert d_cancel < d_solo, (
+        f"opposite-sign pair did not cancel relative to single sextupole: "
+        f"solo={d_solo:.3e} opposite_sign={d_cancel:.3e}"
     )

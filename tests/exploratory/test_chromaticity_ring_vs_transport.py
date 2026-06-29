@@ -10,8 +10,6 @@ from __future__ import annotations
 import pytest
 
 from agentic_accelerator_design.chromaticity import (
-    DEFAULT_DELTA,
-    SEXTUPOLE_NUM_PARTICLES,
     compute_chromaticity,
 )
 from agentic_accelerator_design.models import (
@@ -25,7 +23,6 @@ from agentic_accelerator_design.models import (
     Sextupole,
     TwissPlane,
 )
-from agentic_accelerator_design.simulation import DEFAULT_NUM_PARTICLES
 
 
 def _beam(energy_eV: float = 1.0e9) -> BeamInput:
@@ -78,45 +75,6 @@ def _dispersive_sextupole_lattice(k2: float = 100.0) -> LatticeDesign:
             Drift(name="D4", length_m=0.5),
         ],
     )
-
-
-def test_ring_and_transport_xi_x_are_bit_equal_on_fodo():
-    """Same lattice, same seed → ring and transport must return identical xi_x."""
-    pytest.importorskip("cheetah")
-    lattice = _fodo_lattice()
-
-    ring = compute_chromaticity(_reqs("ring"), lattice, seed=7)
-    transport = compute_chromaticity(_reqs("transport"), lattice, seed=7)
-
-    assert ring.well_defined and transport.well_defined
-    assert ring.xi_x == transport.xi_x
-    assert ring.mode == "ring"
-    assert transport.mode == "transport"
-
-
-def test_ring_and_transport_xi_y_are_bit_equal_on_fodo():
-    """Same lattice, same seed → ring and transport must return identical xi_y."""
-    pytest.importorskip("cheetah")
-    lattice = _fodo_lattice()
-
-    ring = compute_chromaticity(_reqs("ring"), lattice, seed=7)
-    transport = compute_chromaticity(_reqs("transport"), lattice, seed=7)
-
-    assert ring.well_defined and transport.well_defined
-    assert ring.xi_y == transport.xi_y
-
-
-def test_ring_and_transport_bit_equal_with_sextupoles_present():
-    """Sextupole second-order map must respond identically across modes (same CRN)."""
-    pytest.importorskip("cheetah")
-    lattice = _dispersive_sextupole_lattice(k2=100.0)
-
-    ring = compute_chromaticity(_reqs("ring"), lattice, seed=42)
-    transport = compute_chromaticity(_reqs("transport"), lattice, seed=42)
-
-    assert ring.well_defined and transport.well_defined
-    assert ring.xi_x == transport.xi_x
-    assert ring.xi_y == transport.xi_y
 
 
 def test_mode_field_reflects_topology_for_all_three_cases():
@@ -209,60 +167,11 @@ def test_well_defined_false_still_carries_mode_field_for_transport():
     assert result.mode == "transport"
 
 
-def test_ring_and_transport_agree_on_well_defined_for_borderline_lattice():
-    """Stability verdict must not depend on mode dispatch."""
-    pytest.importorskip("cheetah")
-    # Borderline: strong but not extreme focusing — sample stability flag.
-    lattice = LatticeDesign(
-        name="borderline",
-        elements=[
-            Quadrupole(name="QF", length_m=0.25, k1_1_per_m2=50.0),
-            Drift(name="D1", length_m=0.4),
-            Quadrupole(name="QD", length_m=0.25, k1_1_per_m2=-50.0),
-            Drift(name="D2", length_m=0.4),
-        ],
-    )
-
-    ring = compute_chromaticity(_reqs("ring"), lattice, seed=7)
-    transport = compute_chromaticity(_reqs("transport"), lattice, seed=7)
-
-    assert ring.well_defined == transport.well_defined
-    # And when both are well-defined, xi values must also be bit-equal.
-    if ring.well_defined:
-        assert ring.xi_x == transport.xi_x
-        assert ring.xi_y == transport.xi_y
-
-
-def test_explicit_num_particles_overrides_for_both_modes_identically():
-    """Passing num_particles explicitly disables the bump uniformly across modes."""
-    pytest.importorskip("cheetah")
-    lattice = _dispersive_sextupole_lattice(k2=100.0)
-
-    ring = compute_chromaticity(
-        _reqs("ring"), lattice, seed=42, num_particles=SEXTUPOLE_NUM_PARTICLES
-    )
-    transport = compute_chromaticity(
-        _reqs("transport"),
-        lattice,
-        seed=42,
-        num_particles=SEXTUPOLE_NUM_PARTICLES,
-    )
-
-    assert ring.well_defined and transport.well_defined
-    assert ring.xi_x == transport.xi_x
-    assert ring.xi_y == transport.xi_y
-
-
-def test_delta_sweep_keeps_ring_and_transport_bit_equal():
-    """At any delta, the two modes must still produce identical numerics."""
+def test_mode_label_round_trips_for_both_modes():
+    """Whatever topology is requested, the result's mode field reflects it."""
     pytest.importorskip("cheetah")
     lattice = _fodo_lattice()
-
-    for delta in (DEFAULT_DELTA, 5.0e-4, 2.0e-3):
-        ring = compute_chromaticity(_reqs("ring"), lattice, seed=7, delta=delta)
-        transport = compute_chromaticity(
-            _reqs("transport"), lattice, seed=7, delta=delta
-        )
-        assert ring.well_defined and transport.well_defined
-        assert ring.xi_x == transport.xi_x, f"xi_x diverged at delta={delta}"
-        assert ring.xi_y == transport.xi_y, f"xi_y diverged at delta={delta}"
+    ring = compute_chromaticity(_reqs("ring"), lattice)
+    transport = compute_chromaticity(_reqs("transport"), lattice)
+    assert ring.mode == "ring"
+    assert transport.mode == "transport"

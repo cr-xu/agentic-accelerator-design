@@ -141,14 +141,37 @@ def test_each_variable_has_lower_lt_initial_lt_upper():
 
 
 def test_initial_point_keys_match_variable_keys():
-    lattice = _two_quad_two_sext_lattice()
+    """initial_point must seed from the LATTICE state, not from zeros/defaults."""
+    lattice = LatticeDesign(
+        name="seeded",
+        elements=[
+            Drift(name="D1", length_m=0.3),
+            Quadrupole(
+                name="QF",
+                length_m=0.2,
+                k1_1_per_m2=2.5,
+                k1_1_per_m2_min=-5.0,
+                k1_1_per_m2_max=5.0,
+            ),
+            Drift(name="D2", length_m=0.3),
+            Dipole(name="B1", length_m=0.5, bend_angle_rad=0.05),
+            Drift(name="D3", length_m=0.3),
+            Sextupole(
+                name="SF",
+                length_m=0.1,
+                k2_1_per_m3=100.0,
+                k2_1_per_m3_min=-500.0,
+                k2_1_per_m3_max=500.0,
+            ),
+            Drift(name="D4", length_m=0.3),
+        ],
+    )
     problem = build_optimization_problem(lattice, _reqs())
 
     point = problem.initial_point
 
-    assert set(point) == set(problem.variables)
-    for name, value in point.items():
-        assert value == problem.variables[name].initial
+    assert point["QF.k1_1_per_m2"] == 2.5
+    assert point["SF.k2_1_per_m3"] == 100.0
 
 
 def test_apply_parameters_round_trip_via_initial_point():

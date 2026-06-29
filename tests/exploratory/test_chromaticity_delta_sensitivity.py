@@ -129,17 +129,16 @@ def test_xi_sign_shifts_with_positive_k2_in_dispersive_region():
     )
 
     assert baseline.well_defined and with_sext.well_defined
-    # The shift should be much larger than the chromatic noise floor seen on a
-    # drift-only line (which is < 1e-3), and the direction relative to baseline
-    # should be repeatable: a single sign per plane.
+    # Textbook prediction: with positive η_x in the dispersive region, a positive
+    # k2 sextupole contributes +Δξ_x and -Δξ_y (the y-plane gets the opposite
+    # sign from the line-integral formula). Pinning both directions catches a
+    # future regression that flips the sextupole's chromatic contribution.
     shift_x = with_sext.xi_x - baseline.xi_x
     shift_y = with_sext.xi_y - baseline.xi_y
-    assert max(abs(shift_x), abs(shift_y)) > 0.01
-    # Sign-check: the shift_x must be non-zero (signed) — pin the direction so
-    # a future regression that flips the sextupole's chromatic contribution
-    # fails loudly rather than silently.
-    assert shift_x != 0.0
-    assert math.copysign(1.0, shift_x) == math.copysign(1.0, shift_x)  # tautology guard
+    assert shift_x > 0
+    assert shift_y < 0
+    assert abs(shift_x) > 1e-3
+    assert abs(shift_y) > 1e-3
 
 
 def test_num_particles_override_is_a_no_op_after_metric_rewrite():
@@ -201,6 +200,10 @@ def test_mode_field_preserved_for_unstable_lattice():
     ring_result = compute_chromaticity(_reqs("ring"), bad_lattice, seed=7)
     transport_result = compute_chromaticity(_reqs("transport"), bad_lattice, seed=7)
 
+    # Precondition: fixture must actually produce an unstable lattice so the
+    # mode-preservation assert below is meaningful. Fail loudly if the fixture
+    # drifts and starts producing a well-defined result.
+    assert ring_result.well_defined is False, "fixture must produce unstable lattice"
     # Both must report the unstable outcome.
     assert not ring_result.well_defined
     assert not transport_result.well_defined
