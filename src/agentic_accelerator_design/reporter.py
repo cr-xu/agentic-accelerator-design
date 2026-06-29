@@ -111,6 +111,20 @@ def _build_v2_prompt(
             f"{optimization.total_iterations} evaluations; "
             f"best params {optimization.best_params}."
         )
+        if optimization.best_losses and optimization.initial_losses:
+            lines = ["Per-objective residuals (initial → recommended):"]
+            for name in optimization.objective_names:
+                init_v = optimization.initial_losses.get(name)
+                best_v = optimization.best_losses.get(name)
+                if init_v is None or best_v is None:
+                    continue
+                lines.append(f"  {name}: {init_v:.3g} → {best_v:.3g}")
+            lines.append(
+                f"Pareto front: {len(optimization.pareto_front)} non-dominated "
+                "point(s); recommended point picked by L∞ (Chebyshev) distance "
+                "to the ideal-zero point."
+            )
+            parts.append("\n".join(lines))
     if tuned_simulation is not None:
         parts.append(
             f"Tuned simulation outgoing β_x={tuned_simulation.outgoing.beta_x_m:.3g} m, "
