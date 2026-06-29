@@ -179,7 +179,9 @@ def test_evaluate_loss_returns_inf_when_simulation_failed_regardless_of_chromati
         error="diverged",
     )
 
-    loss = evaluate_loss(failed, problem, reqs, lattice=_dispersive_sextupole_lattice(0.0))
+    loss = evaluate_loss(
+        failed, problem, reqs, lattice=_dispersive_sextupole_lattice(0.0)
+    )
     assert math.isinf(loss)
 
 

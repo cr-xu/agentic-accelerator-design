@@ -38,9 +38,7 @@ def _beam(energy_eV: float = 1.0e9) -> BeamInput:
     )
 
 
-def _reqs(
-    topology: str = "ring", beam: BeamInput | None = None
-) -> ParsedRequirements:
+def _reqs(topology: str = "ring", beam: BeamInput | None = None) -> ParsedRequirements:
     return ParsedRequirements(
         summary="x",
         beam=beam or _beam(),
@@ -104,9 +102,9 @@ def test_correction_magnitude_grows_with_k2():
     d_small = max(abs(c_small.xi_x - c0.xi_x), abs(c_small.xi_y - c0.xi_y))
     d_large = max(abs(c_large.xi_x - c0.xi_x), abs(c_large.xi_y - c0.xi_y))
 
-    assert d_large > d_small, (
-        f"expected monotone growth, got small={d_small:.4e} large={d_large:.4e}"
-    )
+    assert (
+        d_large > d_small
+    ), f"expected monotone growth, got small={d_small:.4e} large={d_large:.4e}"
     # Sanity: the larger k2 should produce a non-trivial shift.
     assert d_large > 0.01
 
@@ -206,12 +204,8 @@ def test_extreme_k2_degrades_gracefully():
     pytest.importorskip("cheetah")
 
     reqs = _reqs("ring")
-    c_moderate = compute_chromaticity(
-        reqs, _dispersive_with_sextupole(1000.0), seed=7
-    )
-    c_extreme = compute_chromaticity(
-        reqs, _dispersive_with_sextupole(1.0e6), seed=7
-    )
+    c_moderate = compute_chromaticity(reqs, _dispersive_with_sextupole(1000.0), seed=7)
+    c_extreme = compute_chromaticity(reqs, _dispersive_with_sextupole(1.0e6), seed=7)
 
     if c_extreme.well_defined:
         assert c_moderate.well_defined
@@ -256,14 +250,12 @@ def test_swept_k2_shows_overall_monotone_envelope():
         for k in k2_values
     ]
 
-    assert all(r.well_defined for r in results), (
-        "expected all sweep points to remain feasible at moderate |k2|"
-    )
+    assert all(
+        r.well_defined for r in results
+    ), "expected all sweep points to remain feasible at moderate |k2|"
 
     c0 = results[0]
-    envelopes = [
-        max(abs(r.xi_x - c0.xi_x), abs(r.xi_y - c0.xi_y)) for r in results
-    ]
+    envelopes = [max(abs(r.xi_x - c0.xi_x), abs(r.xi_y - c0.xi_y)) for r in results]
 
     # Envelope at k2=0 is exactly 0 by construction.
     assert envelopes[0] == 0.0
@@ -304,12 +296,8 @@ def test_opposite_sign_sextupoles_partially_cancel():
 
     assert all(c.well_defined for c in (c0, c_solo, c_cancel))
 
-    d_solo = max(
-        abs(c_solo.xi_x - c0.xi_x), abs(c_solo.xi_y - c0.xi_y)
-    )
-    d_cancel = max(
-        abs(c_cancel.xi_x - c0.xi_x), abs(c_cancel.xi_y - c0.xi_y)
-    )
+    d_solo = max(abs(c_solo.xi_x - c0.xi_x), abs(c_solo.xi_y - c0.xi_y))
+    d_cancel = max(abs(c_cancel.xi_x - c0.xi_x), abs(c_cancel.xi_y - c0.xi_y))
 
     # Single-sextupole shift must be a non-trivial signal; otherwise the
     # comparison below is uninformative.

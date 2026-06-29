@@ -102,7 +102,9 @@ def _propagate_twiss(
     s = 0.0
     for el in lattice.elements:
         try:
-            ch_el, _ = _build_cheetah_element(el, cheetah, torch, total_e, beam.particle)
+            ch_el, _ = _build_cheetah_element(
+                el, cheetah, torch, total_e, beam.particle
+            )
             # Cheetah's Sextupole defaults to second-order tracking which only
             # supports ParticleBeam; force linear (drift-equivalent) for Twiss
             # propagation. The line-integral β·η·k2·L term captures the
@@ -190,11 +192,7 @@ def compute_chromaticity(
         elif el.kind == "dipole" and el.length_m > 0.0:
             # Sector-bend contributes natural x-plane chromaticity via
             # 1/ρ² = (θ/L)² effective focusing; no y-plane term at this order.
-            angle = (
-                el.bend_angle_rad
-                if el.bend_angle_rad is not None
-                else 0.0
-            )
+            angle = el.bend_angle_rad if el.bend_angle_rad is not None else 0.0
             if angle != 0.0:
                 xi_x -= _INV_FOUR_PI * beta_x * (angle * angle) / el.length_m
 

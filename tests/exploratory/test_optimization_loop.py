@@ -135,9 +135,9 @@ def test_each_variable_has_lower_lt_initial_lt_upper():
         # initial must lie inside the closed bounds, strictly less than upper
         # bound and strictly greater than lower bound for this lattice (we
         # picked non-extreme planner initials).
-        assert var.lower < var.initial < var.upper, (
-            f"{name}: lower={var.lower} initial={var.initial} upper={var.upper}"
-        )
+        assert (
+            var.lower < var.initial < var.upper
+        ), f"{name}: lower={var.lower} initial={var.initial} upper={var.upper}"
 
 
 def test_initial_point_keys_match_variable_keys():
@@ -252,10 +252,10 @@ def test_prune_drops_sextupole_upstream_of_every_dipole():
     # Per-element dispersion: zero at and around the sextupole (index 1), then
     # ramps after the dipole. Length must be len(elements)+1.
     per_element = [
-        _twiss(0.0, eta_x=0.0),   # before D1
-        _twiss(0.3, eta_x=0.0),   # before SF
-        _twiss(0.4, eta_x=0.0),   # after SF / before D2
-        _twiss(0.7, eta_x=0.0),   # before B1
+        _twiss(0.0, eta_x=0.0),  # before D1
+        _twiss(0.3, eta_x=0.0),  # before SF
+        _twiss(0.4, eta_x=0.0),  # after SF / before D2
+        _twiss(0.7, eta_x=0.0),  # before B1
         _twiss(1.2, eta_x=0.05),  # after B1 / before D3
         _twiss(1.4, eta_x=0.05),  # after D3 / before QF
         _twiss(1.6, eta_x=0.05),  # after QF / before D4
@@ -333,9 +333,9 @@ def test_split_budget_sums_back_to_total():
         random, bayes = split_budget(total)
         assert random >= 2
         assert bayes >= 1
-        assert 1 + random + bayes == total, (
-            f"total={total} → 1+{random}+{bayes}={1 + random + bayes}"
-        )
+        assert (
+            1 + random + bayes == total
+        ), f"total={total} → 1+{random}+{bayes}={1 + random + bayes}"
 
 
 def test_split_budget_clamps_below_minimum():

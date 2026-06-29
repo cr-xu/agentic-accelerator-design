@@ -80,16 +80,12 @@ def _dispersive_sextupole_lattice(k2: float = 100.0) -> LatticeDesign:
 def test_mode_field_reflects_topology_for_all_three_cases():
     """Mode must echo lattice_topology for ring, transport, AND the 'unknown' default."""
     pytest.importorskip("cheetah")
-    lattice = LatticeDesign(
-        name="drift", elements=[Drift(name="D1", length_m=1.0)]
-    )
+    lattice = LatticeDesign(name="drift", elements=[Drift(name="D1", length_m=1.0)])
 
     ring = compute_chromaticity(_reqs("ring"), lattice, seed=7)
     transport = compute_chromaticity(_reqs("transport"), lattice, seed=7)
     # Default lattice_topology field is "unknown"; build via constructor without it.
-    default_reqs = ParsedRequirements(
-        summary="x", beam=_beam(), notes=NotesBundle()
-    )
+    default_reqs = ParsedRequirements(summary="x", beam=_beam(), notes=NotesBundle())
     default = compute_chromaticity(default_reqs, lattice, seed=7)
 
     assert ring.mode == "ring"
@@ -119,8 +115,12 @@ def test_num_particles_auto_bump_is_gone_after_metric_rewrite():
 
     ring_small = compute_chromaticity(_reqs("ring"), lattice, num_particles=10)
     ring_big = compute_chromaticity(_reqs("ring"), lattice, num_particles=100000)
-    transport_small = compute_chromaticity(_reqs("transport"), lattice, num_particles=10)
-    transport_big = compute_chromaticity(_reqs("transport"), lattice, num_particles=100000)
+    transport_small = compute_chromaticity(
+        _reqs("transport"), lattice, num_particles=10
+    )
+    transport_big = compute_chromaticity(
+        _reqs("transport"), lattice, num_particles=100000
+    )
 
     assert ring_small.xi_x == ring_big.xi_x
     assert ring_small.xi_y == ring_big.xi_y

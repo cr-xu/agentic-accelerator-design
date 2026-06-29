@@ -186,9 +186,9 @@ def test_reversing_quad_drift_order_is_not_symmetric():
     rel_diff = abs(r_qd.outgoing.beta_x_m - r_dq.outgoing.beta_x_m) / max(
         r_qd.outgoing.beta_x_m, r_dq.outgoing.beta_x_m
     )
-    assert rel_diff > 0.05, (
-        f"reordering quad/drift should change exit beta_x by >5%, got {rel_diff:.3%}"
-    )
+    assert (
+        rel_diff > 0.05
+    ), f"reordering quad/drift should change exit beta_x by >5%, got {rel_diff:.3%}"
 
 
 def test_negative_bend_angle_mirrors_dispersion_sign():
@@ -221,9 +221,9 @@ def test_negative_bend_angle_mirrors_dispersion_sign():
     # Dispersion is meaningful at the exit; expect mirrored sign and similar magnitude.
     assert abs(r_pos.outgoing.dispersion_x_m) > 0.01
     assert abs(r_neg.outgoing.dispersion_x_m) > 0.01
-    assert r_pos.outgoing.dispersion_x_m * r_neg.outgoing.dispersion_x_m < 0, (
-        "negative bend angle should mirror dispersion sign"
-    )
+    assert (
+        r_pos.outgoing.dispersion_x_m * r_neg.outgoing.dispersion_x_m < 0
+    ), "negative bend angle should mirror dispersion sign"
     assert abs(r_pos.outgoing.dispersion_x_m) == pytest.approx(
         abs(r_neg.outgoing.dispersion_x_m), rel=0.1
     )
@@ -356,10 +356,10 @@ def test_drift_only_per_element_grid_monotone():
     s_vals = [p.s_m for p in result.per_element]
     assert s_vals == sorted(s_vals)
     for prev, nxt in zip(betas, betas[1:]):
-        assert nxt >= prev - 1e-6, (
-            f"beta_x should grow along a drift but went {prev} -> {nxt}"
-        )
+        assert (
+            nxt >= prev - 1e-6
+        ), f"beta_x should grow along a drift but went {prev} -> {nxt}"
     assert betas[-1] > betas[0]
     # Final beta should be close to analytic value at s=2.0 with beta0=3.0.
-    expected_final = 3.0 + (2.0 ** 2) / 3.0
+    expected_final = 3.0 + (2.0**2) / 3.0
     assert betas[-1] == pytest.approx(expected_final, rel=0.05)

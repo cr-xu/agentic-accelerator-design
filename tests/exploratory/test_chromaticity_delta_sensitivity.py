@@ -44,9 +44,7 @@ def _beam(energy_eV: float = 1.0e9) -> BeamInput:
     )
 
 
-def _reqs(
-    topology: str = "ring", beam: BeamInput | None = None
-) -> ParsedRequirements:
+def _reqs(topology: str = "ring", beam: BeamInput | None = None) -> ParsedRequirements:
     return ParsedRequirements(
         summary="exploratory",
         beam=beam or _beam(),
@@ -261,9 +259,7 @@ def test_delta_window_xi_y_also_converges():
     reqs = _reqs("ring")
 
     deltas = [5.0e-4, 1.0e-3, 2.0e-3]
-    results = [
-        compute_chromaticity(reqs, lattice, seed=42, delta=d) for d in deltas
-    ]
+    results = [compute_chromaticity(reqs, lattice, seed=42, delta=d) for d in deltas]
     assert all(r.well_defined for r in results)
     xi_y_values = [r.xi_y for r in results]
     # Spread across the window should not exceed the larger value's magnitude;

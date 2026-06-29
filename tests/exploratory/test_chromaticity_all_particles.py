@@ -59,9 +59,7 @@ def _dispersive_sextupole_cell(
     if gradient2_T_per_m2 is None:
         sext = Sextupole(name="SF", length_m=0.2, k2_1_per_m3=k2)
     else:
-        sext = Sextupole(
-            name="SF", length_m=0.2, gradient2_T_per_m2=gradient2_T_per_m2
-        )
+        sext = Sextupole(name="SF", length_m=0.2, gradient2_T_per_m2=gradient2_T_per_m2)
     return LatticeDesign(
         name="dispersive_sextupole_cell",
         elements=[
@@ -133,9 +131,7 @@ def test_proton_10GeV_well_defined_and_not_larger_than_1GeV():
     pytest.importorskip("cheetah")
     lattice = _dispersive_sextupole_cell()
 
-    low = compute_chromaticity(
-        _reqs(_beam("proton", energy_eV=1.0e9)), lattice, seed=7
-    )
+    low = compute_chromaticity(_reqs(_beam("proton", energy_eV=1.0e9)), lattice, seed=7)
     high = compute_chromaticity(
         _reqs(_beam("proton", energy_eV=10.0e9)), lattice, seed=7
     )
@@ -192,9 +188,7 @@ def test_normalized_k2_vs_physical_gradient_match():
     )
     gradient2 = k2 * rho  # inverse of sextupole_gradient_to_k2 at this rigidity
 
-    by_k2 = compute_chromaticity(
-        _reqs(beam), _dispersive_sextupole_cell(k2=k2), seed=7
-    )
+    by_k2 = compute_chromaticity(_reqs(beam), _dispersive_sextupole_cell(k2=k2), seed=7)
     by_gradient = compute_chromaticity(
         _reqs(beam),
         _dispersive_sextupole_cell(gradient2_T_per_m2=gradient2),
