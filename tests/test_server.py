@@ -236,6 +236,40 @@ def test_evaluate_run_quality_returns_ok_when_improved_and_targets_met():
     assert "improved" in reason.lower()
 
 
+def test_evaluate_run_quality_flags_per_objective_regression():
+    """MOBO can return a Pareto point with better Chebyshev distance overall
+    while one objective got materially worse than the seed. The verdict must
+    catch that as 'partial' instead of calling it ok."""
+    run = _make_run()
+    run.optimization_result = OptimizationResult(
+        status="ok",
+        initial_loss=10.0,
+        best_loss=2.0,  # Chebyshev improved 80%
+        best_params={"QF.k1_1_per_m2": 1.5, "QD.k1_1_per_m2": -1.5},
+        objective_names=["beta_x_match", "beta_y_match"],
+        initial_losses={"beta_x_match": 10.0, "beta_y_match": 0.5},
+        # beta_x_match shrank 80% but beta_y_match grew 300% — regression!
+        best_losses={"beta_x_match": 2.0, "beta_y_match": 2.0},
+        iterations=[],
+        total_iterations=20,
+    )
+    # Re-sim landed close to one target (β=3.1 within ±20% of 3) so the
+    # target-miss clause stays silent; the regression clause is what fires.
+    run.tuned_simulation = SimulationResult(
+        status="ok",
+        incoming=_twiss(10.0),
+        outgoing=_twiss(3.1),
+        per_element=[_twiss(10.0)],
+        total_length_m=0.4,
+    )
+
+    status, reason = _evaluate_run_quality(run, error=None)
+
+    assert status == "partial"
+    assert "regressed" in reason.lower()
+    assert "beta_y_match" in reason
+
+
 def test_finalize_run_marks_partial_runs_replan_recommended(tmp_path, monkeypatch):
     """The V3 autonomous-loop hook: any 'partial' run must surface
     replan_recommended=True so the outer loop knows to iterate."""

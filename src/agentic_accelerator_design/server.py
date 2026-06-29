@@ -424,19 +424,42 @@ def _evaluate_run_quality(run: "Run", error: str | None) -> tuple[str, str]:
     best = opt.best_loss
     improvement = (initial - best) / max(abs(initial), 1.0e-9) if initial > 0 else 0.0
 
+    # Per-objective regression check: even when the recommended point has a
+    # better Chebyshev distance overall, the picker can sit on the front in a
+    # spot where one objective got materially worse than the seed. Catch that
+    # honestly rather than calling it a clean win.
+    regressed: list[str] = []
+    if opt.initial_losses and opt.best_losses:
+        for name in opt.objective_names:
+            seed_val = opt.initial_losses.get(name)
+            best_val = opt.best_losses.get(name)
+            if seed_val is None or best_val is None:
+                continue
+            delta = best_val - seed_val
+            denom = max(abs(seed_val), 1.0e-9)
+            if delta / denom > _MIN_IMPROVEMENT_FRACTION:
+                regressed.append(
+                    f"{name}: {seed_val:.3g} → {best_val:.3g} "
+                    f"(+{delta / denom * 100:.0f}%)"
+                )
+
     target = run.confirmed_requirements.target if run.confirmed_requirements else None
     tuned_out = run.tuned_simulation.outgoing if run.tuned_simulation else None
     misses: list[str] = []
     if target is not None and tuned_out is not None:
-        if target.beta_x_m is not None and abs(
-            tuned_out.beta_x_m - target.beta_x_m
-        ) / max(target.beta_x_m, 1.0e-9) > _BETA_REL_TOLERANCE:
+        if (
+            target.beta_x_m is not None
+            and abs(tuned_out.beta_x_m - target.beta_x_m) / max(target.beta_x_m, 1.0e-9)
+            > _BETA_REL_TOLERANCE
+        ):
             misses.append(
                 f"β_x={tuned_out.beta_x_m:.3g} vs target {target.beta_x_m:.3g}"
             )
-        if target.beta_y_m is not None and abs(
-            tuned_out.beta_y_m - target.beta_y_m
-        ) / max(target.beta_y_m, 1.0e-9) > _BETA_REL_TOLERANCE:
+        if (
+            target.beta_y_m is not None
+            and abs(tuned_out.beta_y_m - target.beta_y_m) / max(target.beta_y_m, 1.0e-9)
+            > _BETA_REL_TOLERANCE
+        ):
             misses.append(
                 f"β_y={tuned_out.beta_y_m:.3g} vs target {target.beta_y_m:.3g}"
             )
@@ -459,8 +482,7 @@ def _evaluate_run_quality(run: "Run", error: str | None) -> tuple[str, str]:
         if (
             target.chromaticity_x is not None
             and chrom.xi_x is not None
-            and abs(chrom.xi_x - target.chromaticity_x)
-            > _CHROMATICITY_ABS_TOLERANCE
+            and abs(chrom.xi_x - target.chromaticity_x) > _CHROMATICITY_ABS_TOLERANCE
         ):
             misses.append(
                 f"ξ_x={chrom.xi_x:+.3g} vs target {target.chromaticity_x:+.3g}"
@@ -468,8 +490,7 @@ def _evaluate_run_quality(run: "Run", error: str | None) -> tuple[str, str]:
         if (
             target.chromaticity_y is not None
             and chrom.xi_y is not None
-            and abs(chrom.xi_y - target.chromaticity_y)
-            > _CHROMATICITY_ABS_TOLERANCE
+            and abs(chrom.xi_y - target.chromaticity_y) > _CHROMATICITY_ABS_TOLERANCE
         ):
             misses.append(
                 f"ξ_y={chrom.xi_y:+.3g} vs target {target.chromaticity_y:+.3g}"
@@ -481,6 +502,11 @@ def _evaluate_run_quality(run: "Run", error: str | None) -> tuple[str, str]:
             f"BO improvement {improvement * 100:.1f}% < "
             f"{_MIN_IMPROVEMENT_FRACTION * 100:.0f}% threshold; "
             "optimizer returned the planner seed",
+        )
+    if regressed:
+        return (
+            "partial",
+            "objective regressed past tolerance: " + "; ".join(regressed),
         )
     if misses:
         return "partial", "targets missed: " + "; ".join(misses)
@@ -525,7 +551,12 @@ def _finalize_run(run: Run, error: str | None) -> None:
 
     status, quality_reason = _evaluate_run_quality(run, error)
 
-    best_loss = run.optimization_result.best_loss if run.optimization_result else None
+    opt_result = run.optimization_result
+    best_loss = opt_result.best_loss if opt_result else None
+    objective_names = list(opt_result.objective_names) if opt_result else []
+    best_losses = (
+        dict(opt_result.best_losses) if opt_result and opt_result.best_losses else None
+    )
     summary = {
         "id": run.run_id,
         "name": run.report_name or run.run_id,
@@ -536,6 +567,8 @@ def _finalize_run(run: Run, error: str | None) -> None:
         # V2 surfaces this; V3 consumes it.
         "replan_recommended": status == "partial",
         "best_loss": best_loss,
+        "objective_names": objective_names,
+        "best_losses": best_losses,
         "date": _dt.datetime.now().isoformat(timespec="seconds"),
         "prompt": run.prompt,
         "error": error,
@@ -1156,6 +1189,13 @@ def _emit_best_solution(run: Run, result: OptimizationResult) -> None:
         "initial_loss": result.initial_loss,
         "best_loss": result.best_loss,
         "best_params": result.best_params,
+        "objective_names": list(result.objective_names),
+        "initial_losses": (
+            dict(result.initial_losses) if result.initial_losses else None
+        ),
+        "best_losses": dict(result.best_losses) if result.best_losses else None,
+        "recommended_point_index": result.recommended_point_index,
+        "pareto_front_size": len(result.pareto_front),
     }
     tuned_chrom = _maybe_compute_chromaticity_on(run, tuned)
     if tuned_chrom is not None:
