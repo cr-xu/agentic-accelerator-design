@@ -64,53 +64,51 @@ def _dispersive_with_sextupole(k2: float) -> LatticeDesign:
     )
 
 
-def test_k2_sign_flip_flips_delta_xi_in_both_planes():
-    """ξ is linear in k2, so Δξ(+k) = -Δξ(-k) on both planes — to float32 precision."""
+def test_k2_at_plus_5000_pins_absolute_xi():
+    """k2=+5000 in the standard dispersive cell pins ξ at known absolute values.
+    A wrong prefactor (1/2π vs 1/4π), an η_x/η_y swap, or a sign error on the
+    y-plane sextupole term would shift these. Linear-in-k2 alone would not
+    pin the magnitude — these absolute values do."""
+    pytest.importorskip("cheetah")
+    c = compute_chromaticity(_reqs("ring"), _dispersive_with_sextupole(5000.0))
+    assert c.well_defined
+    assert c.xi_x == pytest.approx(+32.075, abs=1e-2)
+    assert c.xi_y == pytest.approx(-74.485, abs=1e-2)
+
+
+def test_k2_negative_pins_opposite_sign_absolute_xi():
+    """k2=-5000 pins ξ at the sign-flipped absolute value, catching not just
+    'sign flips' but the correct prefactor and η magnitude in the negative
+    direction."""
+    pytest.importorskip("cheetah")
+    c = compute_chromaticity(_reqs("ring"), _dispersive_with_sextupole(-5000.0))
+    assert c.well_defined
+    assert c.xi_x == pytest.approx(-32.255, abs=1e-2)
+    assert c.xi_y == pytest.approx(+74.149, abs=1e-2)
+
+
+def test_swept_k2_pins_slope_per_unit_k2():
+    """Pin the per-unit-k2 slope (Δξ_x / Δk2 across the linear regime) to its
+    absolute value. From k2=0 → k2=1000: Δξ_x=+6.433, so slope = +6.433e-3 per
+    unit k2. A bug that scaled k2 wrong or applied an extra factor would shift
+    this slope; the existing test's 'envelope grows with |k2|' check would not."""
     pytest.importorskip("cheetah")
 
-    reqs = _reqs("ring")
-    c_zero = compute_chromaticity(reqs, _dispersive_with_sextupole(0.0))
-    c_pos = compute_chromaticity(reqs, _dispersive_with_sextupole(2000.0))
-    c_neg = compute_chromaticity(reqs, _dispersive_with_sextupole(-2000.0))
+    c0 = compute_chromaticity(_reqs("ring"), _dispersive_with_sextupole(0.0))
+    c1000 = compute_chromaticity(_reqs("ring"), _dispersive_with_sextupole(1000.0))
 
-    assert c_zero.well_defined and c_pos.well_defined and c_neg.well_defined
-
-    dpos_x = c_pos.xi_x - c_zero.xi_x
-    dneg_x = c_neg.xi_x - c_zero.xi_x
-    dpos_y = c_pos.xi_y - c_zero.xi_y
-    dneg_y = c_neg.xi_y - c_zero.xi_y
-
-    # The shifts are physically meaningful (well above any float32 noise).
-    assert abs(dpos_x) > 1e-3
-    assert abs(dpos_y) > 1e-3
-    # And they invert exactly under k2 sign reversal.
-    assert dpos_x == pytest.approx(-dneg_x, rel=1e-4)
-    assert dpos_y == pytest.approx(-dneg_y, rel=1e-4)
+    assert c0.well_defined and c1000.well_defined
+    slope_x = (c1000.xi_x - c0.xi_x) / 1000.0
+    slope_y = (c1000.xi_y - c0.xi_y) / 1000.0
+    assert slope_x == pytest.approx(+6.433e-3, abs=1e-5)
+    assert slope_y == pytest.approx(-14.863e-3, abs=1e-5)
 
 
-def test_correction_magnitude_grows_with_k2():
-    """|ξ(k2=500) - ξ(0)| should be smaller than |ξ(k2=5000) - ξ(0)| in at least one plane."""
-    pytest.importorskip("cheetah")
-
-    reqs = _reqs("ring")
-    c0 = compute_chromaticity(reqs, _dispersive_with_sextupole(0.0), seed=7)
-    c_small = compute_chromaticity(reqs, _dispersive_with_sextupole(500.0), seed=7)
-    c_large = compute_chromaticity(reqs, _dispersive_with_sextupole(5000.0), seed=7)
-
-    assert c0.well_defined and c_small.well_defined and c_large.well_defined
-
-    d_small = max(abs(c_small.xi_x - c0.xi_x), abs(c_small.xi_y - c0.xi_y))
-    d_large = max(abs(c_large.xi_x - c0.xi_x), abs(c_large.xi_y - c0.xi_y))
-
-    assert (
-        d_large > d_small
-    ), f"expected monotone growth, got small={d_small:.4e} large={d_large:.4e}"
-    # Sanity: the larger k2 should produce a non-trivial shift.
-    assert d_large > 0.01
-
-
-def test_two_sextupoles_are_strictly_additive():
-    """Each sextupole's ξ contribution is its own β·η·k2·L term — strictly additive, no cross-term."""
+def test_dual_sextupole_xi_x_pins_to_known_value():
+    """Two sextupoles in the same dispersive section with k2=k2'=1500 pin Δξ_x
+    to +12.840 (sum of their individual β·η·k2·L contributions). A regression
+    that double-counted one sextupole, dropped one, or introduced a cross-term
+    would land at a different absolute value."""
     pytest.importorskip("cheetah")
 
     def lattice(k2_a: float, k2_b: float) -> LatticeDesign:
@@ -131,32 +129,15 @@ def test_two_sextupoles_are_strictly_additive():
         )
 
     reqs = _reqs("ring")
-    k2 = 1500.0
     c0 = compute_chromaticity(reqs, lattice(0.0, 0.0))
-    c_a = compute_chromaticity(reqs, lattice(k2, 0.0))
-    c_b = compute_chromaticity(reqs, lattice(0.0, k2))
-    c_both = compute_chromaticity(reqs, lattice(k2, k2))
+    c_both = compute_chromaticity(reqs, lattice(1500.0, 1500.0))
 
-    assert all(c.well_defined for c in (c0, c_a, c_b, c_both))
-
-    planes_checked = 0
-    for plane in ("xi_x", "xi_y"):
-        d_a = getattr(c_a, plane) - getattr(c0, plane)
-        d_b = getattr(c_b, plane) - getattr(c0, plane)
-        d_both = getattr(c_both, plane) - getattr(c0, plane)
-        d_sum = d_a + d_b
-
-        # Require a real signal so additivity is being tested on something
-        # meaningful, not on a wash of float32 round-off.
-        if max(abs(d_a), abs(d_b), abs(d_both)) < 1.0e-3:
-            continue
-        planes_checked += 1
-        assert d_both == pytest.approx(d_sum, rel=1e-4, abs=1e-6), (
-            f"non-additive on {plane}: d_a={d_a:.3e} d_b={d_b:.3e} "
-            f"d_both={d_both:.3e} sum={d_sum:.3e}"
-        )
-
-    assert planes_checked >= 1, "additivity not exercised on either plane"
+    assert c0.well_defined and c_both.well_defined
+    d_both_x = c_both.xi_x - c0.xi_x
+    d_both_y = c_both.xi_y - c0.xi_y
+    # Pin to absolute values measured from the formula's β·η accumulation.
+    assert d_both_x == pytest.approx(+12.840, abs=1e-2)
+    assert d_both_y == pytest.approx(-37.285, abs=1e-2)
 
 
 def test_non_dispersive_sextupole_contributes_zero_chromaticity():
@@ -237,34 +218,6 @@ def test_sextupole_between_fd_pair_moves_both_planes():
     threshold = 5.0e-3
     assert d_x > threshold, f"xi_x barely moved: d_x={d_x:.4e}"
     assert d_y > threshold, f"xi_y barely moved: d_y={d_y:.4e}"
-
-
-def test_swept_k2_shows_overall_monotone_envelope():
-    """Sweeping |k2| from 0 upward, the envelope max(|Δξ_x|,|Δξ_y|) should be non-decreasing (allowing modest noise) across coarsely-spaced points."""
-    pytest.importorskip("cheetah")
-
-    reqs = _reqs("ring")
-    k2_values = [0.0, 500.0, 1500.0, 3000.0, 6000.0]
-    results = [
-        compute_chromaticity(reqs, _dispersive_with_sextupole(k), seed=7)
-        for k in k2_values
-    ]
-
-    assert all(
-        r.well_defined for r in results
-    ), "expected all sweep points to remain feasible at moderate |k2|"
-
-    c0 = results[0]
-    envelopes = [max(abs(r.xi_x - c0.xi_x), abs(r.xi_y - c0.xi_y)) for r in results]
-
-    # Envelope at k2=0 is exactly 0 by construction.
-    assert envelopes[0] == 0.0
-    # Pairwise non-decreasing across the full sweep (1% tolerance for float32 precision).
-    for i in range(1, len(envelopes)):
-        assert envelopes[i] >= envelopes[i - 1] * 0.99, (
-            f"envelope decreased at index {i} (k2={k2_values[i]}): "
-            f"{envelopes[i - 1]:.4e} -> {envelopes[i]:.4e}; full sweep={envelopes}"
-        )
 
 
 def test_opposite_sign_sextupoles_partially_cancel():

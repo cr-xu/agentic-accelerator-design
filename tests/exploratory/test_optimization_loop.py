@@ -174,25 +174,39 @@ def test_initial_point_keys_match_variable_keys():
     assert point["SF.k2_1_per_m3"] == 100.0
 
 
-def test_apply_parameters_round_trip_via_initial_point():
+def test_apply_parameters_overwrites_element_strengths_with_new_values():
+    """apply_parameters must actually overwrite element strengths with the values
+    passed in — and clear the conjugate physical-gradient field so the lattice
+    is not left in an inconsistent dual-populated state. The previous version
+    of this test passed `problem.initial_point` (each element's own k1/k2), so a
+    no-op apply_parameters would have passed; here we pass values that differ
+    from the lattice's initial state, exercising the real overwrite path."""
     lattice = _two_quad_two_sext_lattice()
     problem = build_optimization_problem(lattice, _reqs())
 
-    tuned = apply_parameters(lattice, problem.initial_point)
+    new_values = {
+        "QF.k1_1_per_m2": 0.123,
+        "QD.k1_1_per_m2": -0.456,
+        "SF.k2_1_per_m3": 77.0,
+        "SD.k2_1_per_m3": -33.0,
+    }
+    # Precondition: chosen values differ from the lattice's current k1/k2 so
+    # the assertion below tests the overwrite, not the original value.
+    for key in new_values:
+        assert problem.variables[key].initial != new_values[key]
 
+    tuned = apply_parameters(lattice, new_values)
     by_name = {el.name: el for el in tuned.elements}
-    assert by_name["QF"].k1_1_per_m2 == pytest.approx(
-        problem.variables["QF.k1_1_per_m2"].initial
-    )
-    assert by_name["QD"].k1_1_per_m2 == pytest.approx(
-        problem.variables["QD.k1_1_per_m2"].initial
-    )
-    assert by_name["SF"].k2_1_per_m3 == pytest.approx(
-        problem.variables["SF.k2_1_per_m3"].initial
-    )
-    assert by_name["SD"].k2_1_per_m3 == pytest.approx(
-        problem.variables["SD.k2_1_per_m3"].initial
-    )
+    assert by_name["QF"].k1_1_per_m2 == pytest.approx(0.123)
+    assert by_name["QD"].k1_1_per_m2 == pytest.approx(-0.456)
+    assert by_name["SF"].k2_1_per_m3 == pytest.approx(77.0)
+    assert by_name["SD"].k2_1_per_m3 == pytest.approx(-33.0)
+    # Conjugate physical-gradient fields must be cleared on tuned elements so
+    # augment_lattice_units regenerates them consistently downstream.
+    assert by_name["QF"].gradient_T_per_m is None
+    assert by_name["QD"].gradient_T_per_m is None
+    assert by_name["SF"].gradient2_T_per_m2 is None
+    assert by_name["SD"].gradient2_T_per_m2 is None
 
 
 def test_evaluate_loss_on_initial_point_is_finite_for_sane_lattice():

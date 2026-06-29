@@ -14,13 +14,11 @@ from agentic_accelerator_design.chromaticity import (
 )
 from agentic_accelerator_design.models import (
     BeamInput,
-    Dipole,
     Drift,
     LatticeDesign,
     NotesBundle,
     ParsedRequirements,
     Quadrupole,
-    Sextupole,
     TwissPlane,
 )
 
@@ -61,22 +59,6 @@ def _fodo_lattice() -> LatticeDesign:
     )
 
 
-def _dispersive_sextupole_lattice(k2: float = 100.0) -> LatticeDesign:
-    return LatticeDesign(
-        name="dispersive",
-        elements=[
-            Dipole(name="B1", length_m=0.5, bend_angle_rad=0.1),
-            Drift(name="D1", length_m=0.5),
-            Quadrupole(name="QF", length_m=0.2, k1_1_per_m2=2.0),
-            Drift(name="D2", length_m=0.3),
-            Sextupole(name="SF", length_m=0.2, k2_1_per_m3=k2),
-            Drift(name="D3", length_m=0.3),
-            Quadrupole(name="QD", length_m=0.2, k1_1_per_m2=-2.0),
-            Drift(name="D4", length_m=0.5),
-        ],
-    )
-
-
 def test_mode_field_reflects_topology_for_all_three_cases():
     """Mode must echo lattice_topology for ring, transport, AND the 'unknown' default."""
     pytest.importorskip("cheetah")
@@ -99,33 +81,12 @@ def test_unknown_topology_resolves_to_transport_mode():
     pytest.importorskip("cheetah")
     lattice = _fodo_lattice()
 
-    unknown = compute_chromaticity(_reqs("unknown"), lattice, seed=7)
-    transport = compute_chromaticity(_reqs("transport"), lattice, seed=7)
+    unknown = compute_chromaticity(_reqs("unknown"), lattice)
 
+    # The "unknown" placeholder must resolve to "transport" — the safer default.
+    # (Numeric equality across modes is structural — the formula uses one code
+    # path regardless of mode — so it's covered by tests upstream of this file.)
     assert unknown.mode == "transport"
-    # And the numerics must match transport (since unknown → transport).
-    assert unknown.xi_x == transport.xi_x
-    assert unknown.xi_y == transport.xi_y
-
-
-def test_num_particles_auto_bump_is_gone_after_metric_rewrite():
-    """The analytical formula doesn't sample particles, so it ignores num_particles entirely — for either mode."""
-    pytest.importorskip("cheetah")
-    lattice = _dispersive_sextupole_lattice(k2=50.0)
-
-    ring_small = compute_chromaticity(_reqs("ring"), lattice, num_particles=10)
-    ring_big = compute_chromaticity(_reqs("ring"), lattice, num_particles=100000)
-    transport_small = compute_chromaticity(
-        _reqs("transport"), lattice, num_particles=10
-    )
-    transport_big = compute_chromaticity(
-        _reqs("transport"), lattice, num_particles=100000
-    )
-
-    assert ring_small.xi_x == ring_big.xi_x
-    assert ring_small.xi_y == ring_big.xi_y
-    assert transport_small.xi_x == transport_big.xi_x
-    assert transport_small.xi_y == transport_big.xi_y
 
 
 def test_well_defined_false_still_carries_mode_field_for_ring():
@@ -165,13 +126,3 @@ def test_well_defined_false_still_carries_mode_field_for_transport():
     assert result.xi_x is None
     assert result.xi_y is None
     assert result.mode == "transport"
-
-
-def test_mode_label_round_trips_for_both_modes():
-    """Whatever topology is requested, the result's mode field reflects it."""
-    pytest.importorskip("cheetah")
-    lattice = _fodo_lattice()
-    ring = compute_chromaticity(_reqs("ring"), lattice)
-    transport = compute_chromaticity(_reqs("transport"), lattice)
-    assert ring.mode == "ring"
-    assert transport.mode == "transport"

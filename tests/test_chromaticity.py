@@ -62,8 +62,12 @@ def test_drift_only_lattice_has_zero_chromaticity():
     assert result.xi_y == 0.0
 
 
-def test_pure_fodo_has_negative_natural_chromaticity_in_x():
-    """A FODO with QF (k1>0) sees β_x peak at QF; natural ξ_x = -(1/4π)·Σβ·k1·L is negative."""
+def test_pure_fodo_natural_chromaticity_matches_hand_calculation():
+    """ξ on a 1.9m FODO (QF k1=+2, QD k1=-2, L=0.2 each, β_0=5) is pinned to
+    absolute values derived from -(1/4π)·Σβ·k1·L. β at each quad midpoint comes
+    from noise-free ParameterBeam Twiss propagation: β_x_QF≈4.876, β_x_QD≈2.998,
+    β_y_QF≈5.283, β_y_QD≈8.334. A wrong prefactor (1/2π vs 1/4π), wrong sign
+    convention, or β/k1/L swap would shift the pinned numbers below."""
     pytest.importorskip("cheetah")
     lattice = LatticeDesign(
         name="fodo",
@@ -80,21 +84,21 @@ def test_pure_fodo_has_negative_natural_chromaticity_in_x():
 
     assert result.well_defined
     assert result.mode == "ring"
-    # QF focuses x-plane β; even with QD compensation the QF contribution
-    # dominates so the natural-chromaticity x term must be negative.
-    assert result.xi_x < 0.0
-    # And the y-plane sees QD (k1<0) as the focusing element; ξ_y has the
-    # opposite sign per the formula, so it must be negative too.
-    assert result.xi_y < 0.0
+    assert result.xi_x == pytest.approx(-0.059775, abs=1e-4)
+    assert result.xi_y == pytest.approx(-0.097122, abs=1e-4)
 
 
-def test_sextupole_correction_changes_chromaticity_linearly_in_k2():
-    """ξ shift from a sextupole in a dispersive region is exactly β·η·k2·L/(4π); doubling k2 doubles the shift."""
+def test_sextupole_contribution_matches_textbook_prefactor():
+    """Δξ from a single sextupole in a dispersive cell pins the (1/4π)·β·η·k2·L
+    formula end-to-end. At k2=5000, β_x≈3.42, β_y≈7.90, η_x≈0.118 at the
+    sextupole midpoint → Δξ_x≈+32.165, Δξ_y≈-74.317. A wrong prefactor would
+    double these; swapping η_y for η_x would change them; wrong y-plane sign
+    would flip Δξ_y."""
     pytest.importorskip("cheetah")
 
     def lattice(k2: float) -> LatticeDesign:
         return LatticeDesign(
-            name="x",
+            name="dispersive",
             elements=[
                 Dipole(name="B1", length_m=0.5, bend_angle_rad=0.1),
                 Drift(name="D1", length_m=0.5),
@@ -109,16 +113,28 @@ def test_sextupole_correction_changes_chromaticity_linearly_in_k2():
 
     reqs = _reqs("ring")
     c0 = compute_chromaticity(reqs, lattice(0.0))
-    c1 = compute_chromaticity(reqs, lattice(5000.0))
-    c2 = compute_chromaticity(reqs, lattice(10000.0))
+    c5 = compute_chromaticity(reqs, lattice(5000.0))
 
-    assert c0.well_defined and c1.well_defined and c2.well_defined
+    assert c0.well_defined and c5.well_defined
+    assert c5.xi_x - c0.xi_x == pytest.approx(+32.165, abs=1e-2)
+    assert c5.xi_y - c0.xi_y == pytest.approx(-74.317, abs=1e-2)
 
-    d1_x = c1.xi_x - c0.xi_x
-    d2_x = c2.xi_x - c0.xi_x
-    # Doubling k2 doubles the shift to within float32 precision (~1e-6 rel).
-    assert d2_x == pytest.approx(2.0 * d1_x, rel=1e-4)
-    assert abs(d1_x) > 0.01  # the shift is physically meaningful, not noise
+
+def test_natural_chromaticity_includes_dipole_term():
+    """A pure dipole contributes -(1/4π)·β·θ²/L to ξ_x and zero to ξ_y. Here
+    L=0.5m, θ=0.1rad, β_x_mid≈5.00 → ξ_x≈-0.00796. A missing dipole term would
+    give ξ_x=0; omitting the 1/L denominator would shift the magnitude."""
+    pytest.importorskip("cheetah")
+    lattice = LatticeDesign(
+        name="bend_only",
+        elements=[Dipole(name="B1", length_m=0.5, bend_angle_rad=0.1)],
+    )
+
+    result = compute_chromaticity(_reqs("ring"), lattice)
+
+    assert result.well_defined
+    assert result.xi_x == pytest.approx(-0.007958, abs=1e-5)
+    assert result.xi_y == pytest.approx(0.0, abs=1e-9)
 
 
 def test_unstable_cell_returns_well_defined_false():
@@ -132,35 +148,24 @@ def test_unstable_cell_returns_well_defined_false():
         ],
     )
 
-    result = compute_chromaticity(_reqs(), lattice, seed=7)
+    result = compute_chromaticity(_reqs(), lattice)
 
     assert not result.well_defined
     assert result.xi_x is None
     assert result.xi_y is None
 
 
-def test_seed_is_ignored_after_metric_rewrite():
-    """The new analytical formula is seed-independent; different seeds give bit-identical ξ."""
-    pytest.importorskip("cheetah")
-    lattice = LatticeDesign(
-        name="dispersive",
-        elements=[
-            Dipole(name="B1", length_m=0.5, bend_angle_rad=0.1),
-            Drift(name="D1", length_m=0.5),
-            Quadrupole(name="QF", length_m=0.2, k1_1_per_m2=2.0),
-            Drift(name="D2", length_m=0.3),
-            Sextupole(name="SF", length_m=0.2, k2_1_per_m3=100.0),
-            Drift(name="D3", length_m=0.3),
-            Quadrupole(name="QD", length_m=0.2, k1_1_per_m2=-2.0),
-            Drift(name="D4", length_m=0.5),
-        ],
-    )
+def test_back_compat_signature_keeps_seed_delta_num_particles():
+    """The public signature still accepts seed/delta/num_particles for back-compat;
+    compute_chromaticity discards them via `del` so values never reach the formula.
+    An introspection check pins the kwarg names without asserting a tautology on
+    return values."""
+    import inspect
 
-    a = compute_chromaticity(_reqs(), lattice, seed=0)
-    b = compute_chromaticity(_reqs(), lattice, seed=12345)
-
-    assert a.xi_x == b.xi_x
-    assert a.xi_y == b.xi_y
+    params = inspect.signature(compute_chromaticity).parameters
+    assert "seed" in params
+    assert "delta" in params
+    assert "num_particles" in params
 
 
 def test_dispatch_records_mode_field():
@@ -170,31 +175,11 @@ def test_dispatch_records_mode_field():
         elements=[Drift(name="D1", length_m=1.0)],
     )
 
-    transport_result = compute_chromaticity(_reqs("transport"), lattice, seed=7)
-    ring_result = compute_chromaticity(_reqs("ring"), lattice, seed=7)
+    transport_result = compute_chromaticity(_reqs("transport"), lattice)
+    ring_result = compute_chromaticity(_reqs("ring"), lattice)
 
     assert transport_result.mode == "transport"
     assert ring_result.mode == "ring"
-
-
-def test_num_particles_kwarg_is_accepted_but_ignored():
-    """num_particles is kept for back-compat but the analytical formula doesn't sample particles."""
-    pytest.importorskip("cheetah")
-    lattice = LatticeDesign(
-        name="x",
-        elements=[
-            Dipole(name="B1", length_m=0.5, bend_angle_rad=0.1),
-            Drift(name="D1", length_m=0.3),
-            Sextupole(name="SF", length_m=0.2, k2_1_per_m3=50.0),
-            Drift(name="D2", length_m=0.3),
-        ],
-    )
-
-    a = compute_chromaticity(_reqs(), lattice, num_particles=100)
-    b = compute_chromaticity(_reqs(), lattice, num_particles=100000)
-
-    assert a.well_defined and b.well_defined
-    assert a.xi_x == b.xi_x and a.xi_y == b.xi_y
 
 
 def test_non_dispersive_sextupole_contributes_zero_to_chromaticity():
@@ -223,66 +208,6 @@ def test_non_dispersive_sextupole_contributes_zero_to_chromaticity():
     assert c0.well_defined and c1.well_defined
     assert c1.xi_x == c0.xi_x
     assert c1.xi_y == c0.xi_y
-
-
-def test_sextupole_sign_flip_reverses_chromatic_shift():
-    """ξ is linear in k2, so Δξ(+k2) = -Δξ(-k2) exactly."""
-    pytest.importorskip("cheetah")
-
-    def lattice(k2: float) -> LatticeDesign:
-        return LatticeDesign(
-            name="x",
-            elements=[
-                Dipole(name="B1", length_m=0.5, bend_angle_rad=0.1),
-                Drift(name="D1", length_m=0.5),
-                Quadrupole(name="QF", length_m=0.2, k1_1_per_m2=2.0),
-                Drift(name="D2", length_m=0.3),
-                Sextupole(name="SF", length_m=0.2, k2_1_per_m3=k2),
-                Drift(name="D3", length_m=0.3),
-                Quadrupole(name="QD", length_m=0.2, k1_1_per_m2=-2.0),
-                Drift(name="D4", length_m=0.5),
-            ],
-        )
-
-    reqs = _reqs("ring")
-    c0 = compute_chromaticity(reqs, lattice(0.0))
-    c_pos = compute_chromaticity(reqs, lattice(+3000.0))
-    c_neg = compute_chromaticity(reqs, lattice(-3000.0))
-
-    assert c0.well_defined and c_pos.well_defined and c_neg.well_defined
-    shift_pos_x = c_pos.xi_x - c0.xi_x
-    shift_neg_x = c_neg.xi_x - c0.xi_x
-    assert shift_pos_x == pytest.approx(-shift_neg_x, rel=1e-4)
-
-
-def test_two_sextupoles_chromatic_shifts_are_additive():
-    """ξ contributions sum exactly (no quadratic cross-term) — the linear-in-k2 invariant."""
-    pytest.importorskip("cheetah")
-
-    def lattice(k2_a: float, k2_b: float) -> LatticeDesign:
-        return LatticeDesign(
-            name="dual_sext",
-            elements=[
-                Dipole(name="B1", length_m=0.5, bend_angle_rad=0.1),
-                Drift(name="D1", length_m=0.3),
-                Sextupole(name="SA", length_m=0.2, k2_1_per_m3=k2_a),
-                Drift(name="D2", length_m=0.3),
-                Sextupole(name="SB", length_m=0.2, k2_1_per_m3=k2_b),
-                Drift(name="D3", length_m=0.3),
-            ],
-        )
-
-    reqs = _reqs("ring")
-    c0 = compute_chromaticity(reqs, lattice(0.0, 0.0))
-    c_a = compute_chromaticity(reqs, lattice(1500.0, 0.0))
-    c_b = compute_chromaticity(reqs, lattice(0.0, 1500.0))
-    c_both = compute_chromaticity(reqs, lattice(1500.0, 1500.0))
-
-    d_a = c_a.xi_x - c0.xi_x
-    d_b = c_b.xi_x - c0.xi_x
-    d_both = c_both.xi_x - c0.xi_x
-    # Strict additivity: d_both == d_a + d_b to float32 precision.
-    assert d_both == pytest.approx(d_a + d_b, rel=1e-4, abs=1e-6)
 
 
 def test_propagate_twiss_returns_n_plus_one_points_for_n_element_lattice():

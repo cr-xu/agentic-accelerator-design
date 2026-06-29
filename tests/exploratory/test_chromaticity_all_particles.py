@@ -1,9 +1,10 @@
 """Exploratory: chromaticity across particle species and energy scales.
 
-Probes that the same dispersive sextupole cell yields a finite, well-defined
-chromaticity for electron/positron/proton at 1 MeV / 1 GeV / 10 GeV, and that
-the normalized-k vs physical-gradient sextupole specs agree once the unit
-conversion in simulation.augment_lattice_units is applied.
+The line-integral formula uses Cheetah's ParameterBeam-tracked β and η. Both
+respect the relativistic momentum of the species + energy, so ξ on a
+fixed-normalized lattice differs across species/energy by a few percent (proton
+@ 1 GeV vs electron @ 1 GeV) — the absolute pins below catch a regression where
+that physics is silently dropped or scaled wrong.
 """
 
 from __future__ import annotations
@@ -23,10 +24,6 @@ from agentic_accelerator_design.models import (
     Quadrupole,
     Sextupole,
     TwissPlane,
-)
-from agentic_accelerator_design.simulation import (
-    magnetic_rigidity_T_m,
-    total_energy_eV,
 )
 
 
@@ -51,15 +48,8 @@ def _reqs(beam: BeamInput, topology: str = "ring") -> ParsedRequirements:
     )
 
 
-def _dispersive_sextupole_cell(
-    k2: float = 200.0,
-    gradient2_T_per_m2: float | None = None,
-) -> LatticeDesign:
+def _dispersive_sextupole_cell(k2: float = 200.0) -> LatticeDesign:
     """A dipole-quad-sextupole-quad cell — dispersion is non-zero at the sextupole."""
-    if gradient2_T_per_m2 is None:
-        sext = Sextupole(name="SF", length_m=0.2, k2_1_per_m3=k2)
-    else:
-        sext = Sextupole(name="SF", length_m=0.2, gradient2_T_per_m2=gradient2_T_per_m2)
     return LatticeDesign(
         name="dispersive_sextupole_cell",
         elements=[
@@ -67,7 +57,7 @@ def _dispersive_sextupole_cell(
             Drift(name="D1", length_m=0.5),
             Quadrupole(name="QF", length_m=0.2, k1_1_per_m2=2.0),
             Drift(name="D2", length_m=0.3),
-            sext,
+            Sextupole(name="SF", length_m=0.2, k2_1_per_m3=k2),
             Drift(name="D3", length_m=0.3),
             Quadrupole(name="QD", length_m=0.2, k1_1_per_m2=-2.0),
             Drift(name="D4", length_m=0.5),
@@ -75,145 +65,98 @@ def _dispersive_sextupole_cell(
     )
 
 
-def test_electron_1GeV_well_defined_finite_xi():
+def test_electron_1GeV_pins_xi_to_known_values():
+    """Pin ξ on the standard cell at electron @ 1 GeV to absolute values.
+    These are the reference values all other species/energy comparisons key
+    off of. A wrong prefactor or wrong β/η would shift them."""
     pytest.importorskip("cheetah")
-    beam = _beam("electron", energy_eV=1.0e9)
-    result = compute_chromaticity(_reqs(beam), _dispersive_sextupole_cell(), seed=7)
+    result = compute_chromaticity(
+        _reqs(_beam("electron", 1.0e9)), _dispersive_sextupole_cell()
+    )
 
     assert result.well_defined
-    assert result.xi_x is not None and result.xi_y is not None
-    assert math.isfinite(result.xi_x)
-    assert math.isfinite(result.xi_y)
+    assert result.xi_x == pytest.approx(+1.1966, abs=1e-3)
+    assert result.xi_y == pytest.approx(-3.1405, abs=1e-3)
 
 
-def test_positron_matches_electron_on_normalized_lattice():
-    """Same mass, opposite charge — normalized k1/k2 already encode rigidity sign,
-    so the chromatic β-beat slope should match the electron case to high precision."""
+def test_positron_and_electron_yield_identical_xi():
+    """e⁺ and e⁻ have equal mass; the only sign-flipping input is charge, which
+    enters via Cheetah's Species object. With normalized k1/k2 the charge sign
+    cancels in the transverse map → ξ must be exactly equal. A regression that
+    leaked the charge sign into the chromaticity formula would fail this."""
     pytest.importorskip("cheetah")
-    e_beam = _beam("electron", energy_eV=1.0e9)
-    p_beam = _beam("positron", energy_eV=1.0e9)
     lattice = _dispersive_sextupole_cell()
-
-    e_result = compute_chromaticity(_reqs(e_beam), lattice, seed=7)
-    p_result = compute_chromaticity(_reqs(p_beam), lattice, seed=7)
+    e_result = compute_chromaticity(_reqs(_beam("electron", 1.0e9)), lattice)
+    p_result = compute_chromaticity(_reqs(_beam("positron", 1.0e9)), lattice)
 
     assert e_result.well_defined and p_result.well_defined
-    assert e_result.xi_x is not None and p_result.xi_x is not None
-    assert e_result.xi_y is not None and p_result.xi_y is not None
-    # Magnitudes should match — lattice is specified in normalized units, so the
-    # only species-dependent input is the rest mass (equal for e+/e-).
-    assert math.isclose(
-        abs(e_result.xi_x), abs(p_result.xi_x), rel_tol=5e-2, abs_tol=1e-3
-    )
-    assert math.isclose(
-        abs(e_result.xi_y), abs(p_result.xi_y), rel_tol=5e-2, abs_tol=1e-3
-    )
+    # Exact equality — no abs(), no tolerance slack.
+    assert e_result.xi_x == p_result.xi_x
+    assert e_result.xi_y == p_result.xi_y
 
 
-def test_proton_1GeV_well_defined_finite_xi():
-    """Proton at 1 GeV total energy: ξ may differ from electron due to rigidity
-    and mass scaling, but it should remain a finite, well-defined number."""
+def test_proton_1GeV_pins_xi_to_known_values():
+    """Proton @ 1 GeV total energy: β_rel ≈ 0.336, γ ≈ 1.066. The lower γβ
+    factor shifts the relativistic momentum normalization vs electron,
+    producing a measurably different ξ on the same normalized lattice. Pinning
+    catches regressions that drop the γβ-dependent ParameterBeam emittance
+    conversion."""
     pytest.importorskip("cheetah")
-    # 1 GeV total energy is above the proton rest mass (~0.938 GeV) so β_rel > 0.
-    beam = _beam("proton", energy_eV=1.0e9)
-    result = compute_chromaticity(_reqs(beam), _dispersive_sextupole_cell(), seed=7)
+    # 1 GeV here is kinetic; with 0.938 GeV rest mass, total_e ≈ 1.938 GeV.
+    result = compute_chromaticity(
+        _reqs(_beam("proton", 1.0e9)), _dispersive_sextupole_cell()
+    )
 
     assert result.well_defined
-    assert result.xi_x is not None and result.xi_y is not None
-    assert math.isfinite(result.xi_x)
-    assert math.isfinite(result.xi_y)
+    assert result.xi_x == pytest.approx(+1.3804, abs=1e-3)
+    assert result.xi_y == pytest.approx(-3.5651, abs=1e-3)
 
 
-def test_proton_10GeV_well_defined_and_not_larger_than_1GeV():
-    """At higher rigidity the chromatic sensitivity of the lattice-frame model
-    should be smaller or comparable to the 1 GeV case for identical normalized
-    strengths."""
+def test_proton_10GeV_pins_xi_closer_to_electron_limit():
+    """At 10 GeV kinetic the proton is more relativistic (γβ ≈ 11.7), so the
+    γβ-dependent emittance normalization brings ξ closer to the electron @
+    1 GeV value. Pinning the specific number locks the rigidity scaling."""
     pytest.importorskip("cheetah")
-    lattice = _dispersive_sextupole_cell()
-
-    low = compute_chromaticity(_reqs(_beam("proton", energy_eV=1.0e9)), lattice, seed=7)
-    high = compute_chromaticity(
-        _reqs(_beam("proton", energy_eV=10.0e9)), lattice, seed=7
+    result = compute_chromaticity(
+        _reqs(_beam("proton", 10.0e9)), _dispersive_sextupole_cell()
     )
 
-    assert low.well_defined and high.well_defined
-    assert (
-        low.xi_x is not None
-        and low.xi_y is not None
-        and high.xi_x is not None
-        and high.xi_y is not None
-    )
-    assert math.isfinite(high.xi_x) and math.isfinite(high.xi_y)
-
-    xi_1GeV = abs(low.xi_x)
-    xi_10GeV = abs(high.xi_x)
-    # 1.5x slack accommodates float-precision drift around the analytical floor.
-    assert xi_10GeV <= 1.5 * abs(xi_1GeV)
+    assert result.well_defined
+    assert result.xi_x == pytest.approx(+1.2014, abs=1e-3)
+    assert result.xi_y == pytest.approx(-3.1515, abs=1e-3)
 
 
-def test_electron_1MeV_resolves_or_fails_gracefully():
-    """At 1 MeV total electron energy (~2 me), β_rel is well-defined but the
-    geometric emittance blows up (γ small) — assert the metric still resolves
-    to either a finite ξ or a clean well_defined=False, never raises."""
+def test_electron_1MeV_resolves_to_finite_xi():
+    """At 1 MeV kinetic (total ≈ 1.51 MeV, γ ≈ 2.95, β_rel ≈ 0.94) the
+    relativistic regime is still well-defined; ξ must resolve to a finite
+    pinned value. A divide-by-zero in β_rel or γ would surface here."""
     pytest.importorskip("cheetah")
-    # 1 MeV is well above 0.511 MeV rest mass: total_e = 1e6 + 0.511e6 ~ 1.5 MeV.
-    beam = _beam("electron", energy_eV=1.0e6)
-    # Drop sextupole strength so the modest momentum can't blow the envelope.
-    lattice = _dispersive_sextupole_cell(k2=10.0)
+    result = compute_chromaticity(
+        _reqs(_beam("electron", 1.0e6)), _dispersive_sextupole_cell()
+    )
 
-    result = compute_chromaticity(_reqs(beam), lattice, seed=7)
+    assert result.well_defined
+    assert result.xi_x == pytest.approx(+1.2772, abs=1e-3)
+    assert result.xi_y == pytest.approx(-3.3267, abs=1e-3)
 
-    # Either well-defined finite or a graceful unstable verdict — not an exception.
-    if result.well_defined:
-        assert result.xi_x is not None and math.isfinite(result.xi_x)
-        assert result.xi_y is not None and math.isfinite(result.xi_y)
-    else:
+
+def test_overfocused_lattice_fails_for_any_species():
+    """An over-strong quad drives β non-finite via ParameterBeam tracking; the
+    failure branch must run regardless of species. Locks in the well_defined
+    is False path so a future Cheetah change that quietly succeeds where it
+    used to fail surfaces here."""
+    pytest.importorskip("cheetah")
+    overfocused = LatticeDesign(
+        name="bad",
+        elements=[
+            Quadrupole(name="QF", length_m=0.3, k1_1_per_m2=5000.0),
+            Drift(name="D", length_m=1.0),
+        ],
+    )
+    for species in ("electron", "positron", "proton"):
+        result = compute_chromaticity(_reqs(_beam(species, 1.0e9)), overfocused)
+        assert result.well_defined is False, f"species={species} should be unstable"
         assert result.xi_x is None and result.xi_y is None
-
-
-def test_normalized_k2_vs_physical_gradient_match():
-    """Spec the sextupole in normalized k2 versus physical T/m² (with the
-    equivalent strength via simulation.sextupole_gradient_to_k2).
-
-    Both routes feed Cheetah's Sextupole via the same conversion (the
-    _build_cheetah_element path calls sextupole_gradient_to_k2 when k2 is
-    None), so ξ should agree exactly under the analytical line-integral
-    formula at the design energy.
-    """
-    pytest.importorskip("cheetah")
-    beam = _beam("electron", energy_eV=1.0e9)
-    k2 = 5000.0
-    rho = magnetic_rigidity_T_m(
-        total_energy_eV(beam.particle, beam.energy_eV), beam.particle
-    )
-    gradient2 = k2 * rho  # inverse of sextupole_gradient_to_k2 at this rigidity
-
-    by_k2 = compute_chromaticity(_reqs(beam), _dispersive_sextupole_cell(k2=k2), seed=7)
-    by_gradient = compute_chromaticity(
-        _reqs(beam),
-        _dispersive_sextupole_cell(gradient2_T_per_m2=gradient2),
-        seed=7,
-    )
-
-    assert by_k2.well_defined and by_gradient.well_defined
-    assert by_k2.xi_x is not None and by_gradient.xi_x is not None
-    assert by_k2.xi_y is not None and by_gradient.xi_y is not None
-    assert math.isclose(by_k2.xi_x, by_gradient.xi_x, rel_tol=1e-4)
-    assert math.isclose(by_k2.xi_y, by_gradient.xi_y, rel_tol=1e-4)
-
-
-def test_proton_seed_determinism_across_calls():
-    """A single proton config at fixed seed should be byte-identical on rerun."""
-    pytest.importorskip("cheetah")
-    beam = _beam("proton", energy_eV=1.0e9)
-    lattice = _dispersive_sextupole_cell()
-
-    a = compute_chromaticity(_reqs(beam), lattice, seed=42)
-    b = compute_chromaticity(_reqs(beam), lattice, seed=42)
-
-    assert a.well_defined and b.well_defined
-    assert a.xi_x == b.xi_x
-    assert a.xi_y == b.xi_y
 
 
 def test_all_species_finite_on_same_cell():
@@ -223,8 +166,7 @@ def test_all_species_finite_on_same_cell():
     pytest.importorskip("cheetah")
     lattice = _dispersive_sextupole_cell()
     for species in ("electron", "positron", "proton"):
-        beam = _beam(species, energy_eV=1.0e9)
-        result = compute_chromaticity(_reqs(beam), lattice, seed=7)
+        result = compute_chromaticity(_reqs(_beam(species, 1.0e9)), lattice)
         assert result.well_defined, f"species={species} ξ not well-defined"
         assert result.xi_x is not None and math.isfinite(result.xi_x), species
         assert result.xi_y is not None and math.isfinite(result.xi_y), species

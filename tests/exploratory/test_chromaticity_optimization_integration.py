@@ -234,56 +234,46 @@ def test_drift_only_lattice_loss_is_near_zero_for_zero_chromaticity_target():
     assert loss < 1.0
 
 
-def test_loss_decreases_when_sextupole_moves_xi_closer_to_target():
-    """Compare two parameter dicts: the one with k2 nearer ξ_target should win.
+def test_positive_k2_corrects_negative_natural_chromaticity():
+    """The standard probe lattice has natural ξ_x ≈ -0.091. In this geometry η_x
+    at the sextupole is positive, so a POSITIVE k2 contributes +β·η·k2·L/(4π)
+    that drives ξ_x toward zero. This independently verifies the sign
+    convention — no ±k2 selection trick that would pass trivially.
 
-    Strategy: measure ξ at k2=0 (the natural, uncorrected value). Pick a
-    chromaticity_x target equal to roughly half of that natural ξ_x; a moderate
-    positive k2 should pull ξ in that direction and reduce the loss.
+    At k2=+5: ξ_x ≈ -0.064 (closer to zero than -0.091 by ~0.027).
+    At k2=+10: ξ_x ≈ -0.036 (closer still).
+    A wrong sign in the formula would make positive k2 push ξ_x more negative.
     """
     pytest.importorskip("cheetah")
     from agentic_accelerator_design.chromaticity import compute_chromaticity
 
     base_lattice = _dispersive_sextupole_lattice(0.0)
     beam = _beam()
-    reqs_natural = _reqs()
-    chrom_natural = compute_chromaticity(reqs_natural, base_lattice, seed=7)
+
+    chrom_natural = compute_chromaticity(_reqs(), base_lattice)
     assert chrom_natural.well_defined
+    assert chrom_natural.xi_x < 0  # Lock the natural-chromaticity sign
 
-    # Aim halfway between the natural ξ_x and zero so a corrective k2 lowers loss.
-    xi_target = 0.5 * chrom_natural.xi_x
-
-    # Chromaticity-only target so the loss isolates the ξ term — the sextupole's
-    # second-order effect on outgoing β would otherwise dominate via the
-    # twiss-match term and mask the chromaticity steering we're testing.
-    target = TargetTwiss(chromaticity_x=xi_target)
+    target = TargetTwiss(chromaticity_x=0.0)
     reqs = _reqs(target=target)
     problem = build_optimization_problem(base_lattice, reqs)
     assert problem.objective == "target_twiss_and_chromaticity_match"
 
+    corrected_lattice = apply_parameters(base_lattice, {"SF.k2_1_per_m3": 5.0})
+    chrom_corrected = compute_chromaticity(reqs, corrected_lattice)
+    # Positive k2 drove ξ_x toward zero (less negative) — sign convention OK.
+    assert chrom_corrected.xi_x > chrom_natural.xi_x
+    assert abs(chrom_corrected.xi_x) < abs(chrom_natural.xi_x)
+
+    # And the loss therefore drops.
     sim_natural = simulate_design(beam, base_lattice, seed=7)
+    sim_corrected = simulate_design(beam, corrected_lattice, seed=7)
     loss_no_sext = evaluate_loss(
         sim_natural, problem, reqs, lattice=base_lattice, seed=7
     )
-
-    # The sign of η_x at the sextupole depends on lattice details, so we
-    # measure ξ at both ±k2 and pick whichever narrows the gap to the target.
-    # Use a small probe k2 (~5) — large values overshoot wildly because the
-    # β·η product at this sextupole is high.
-    probe_k2 = 5.0
-    pos_k2_lattice = apply_parameters(base_lattice, {"SF.k2_1_per_m3": probe_k2})
-    neg_k2_lattice = apply_parameters(base_lattice, {"SF.k2_1_per_m3": -probe_k2})
-    pos_xi = compute_chromaticity(reqs, pos_k2_lattice).xi_x
-    neg_xi = compute_chromaticity(reqs, neg_k2_lattice).xi_x
-    if abs(pos_xi - xi_target) < abs(neg_xi - xi_target):
-        corrected_lattice = pos_k2_lattice
-    else:
-        corrected_lattice = neg_k2_lattice
-    sim_corrected = simulate_design(beam, corrected_lattice, seed=7)
     loss_with_sext = evaluate_loss(
         sim_corrected, problem, reqs, lattice=corrected_lattice, seed=7
     )
-
     assert math.isfinite(loss_no_sext) and math.isfinite(loss_with_sext)
     assert loss_with_sext < loss_no_sext
 

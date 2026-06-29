@@ -163,11 +163,17 @@ def test_no_chromaticity_argument_keeps_chromaticity_out_of_prompt_body():
 
 
 def test_ring_mode_label_is_preserved_in_prompt():
+    """Mirror the transport-mode test exactly: pin 'ring' inside the isolated
+    chromaticity line, not the broader prompt where it would also appear in the
+    Requirements JSON dump and trivially satisfy `'ring' in prompt`."""
     reqs = _requirements(chrom_target=True, topology="ring")
     chrom = Chromaticity(xi_x=-0.5, xi_y=-0.3, mode="ring", well_defined=True)
     prompt = _build_v2_prompt(reqs, _lattice(), _sim(), _opt(), _sim(), None, chrom)
-    assert "ring" in prompt, f"expected 'ring' label in prompt, got: {prompt!r}"
-    assert "transport" not in prompt.split("Chromaticity", 1)[1].split("\n", 1)[0]
+    chrom_line = prompt.split("Chromaticity", 1)[1].split("\n", 1)[0]
+    assert (
+        "ring" in chrom_line
+    ), f"expected 'ring' in chromaticity line, got: {chrom_line!r}"
+    assert "transport" not in chrom_line
 
 
 def test_transport_mode_label_is_preserved_in_prompt():
