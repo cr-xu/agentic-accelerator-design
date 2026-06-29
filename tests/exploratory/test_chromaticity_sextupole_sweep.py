@@ -66,25 +66,14 @@ def _dispersive_with_sextupole(k2: float) -> LatticeDesign:
     )
 
 
-@pytest.mark.xfail(
-    reason=(
-        "behavior=Δξ has the same sign for ±k2 in this metric; "
-        "expected=at least one plane flips sign under k2 reversal. "
-        "Possible cause: the β-beat slope uses <x²> (second moment), which "
-        "responds quadratically to the sextupole kick, so the linear "
-        "k2-driven antisymmetry is washed out. Worth probing whether the "
-        "metric should track an odd moment as well."
-    ),
-    strict=False,
-)
-def test_k2_sign_flip_flips_delta_xi_in_some_plane():
-    """Reversing k2 sign should reverse the sextupole's correction sign in at least one plane."""
+def test_k2_sign_flip_flips_delta_xi_in_both_planes():
+    """ξ is linear in k2, so Δξ(+k) = -Δξ(-k) on both planes — to float32 precision."""
     pytest.importorskip("cheetah")
 
     reqs = _reqs("ring")
-    c_zero = compute_chromaticity(reqs, _dispersive_with_sextupole(0.0), seed=7)
-    c_pos = compute_chromaticity(reqs, _dispersive_with_sextupole(2000.0), seed=7)
-    c_neg = compute_chromaticity(reqs, _dispersive_with_sextupole(-2000.0), seed=7)
+    c_zero = compute_chromaticity(reqs, _dispersive_with_sextupole(0.0))
+    c_pos = compute_chromaticity(reqs, _dispersive_with_sextupole(2000.0))
+    c_neg = compute_chromaticity(reqs, _dispersive_with_sextupole(-2000.0))
 
     assert c_zero.well_defined and c_pos.well_defined and c_neg.well_defined
 
@@ -93,14 +82,12 @@ def test_k2_sign_flip_flips_delta_xi_in_some_plane():
     dpos_y = c_pos.xi_y - c_zero.xi_y
     dneg_y = c_neg.xi_y - c_zero.xi_y
 
-    # At least one plane should show a clean sign flip with non-trivial magnitude.
-    threshold = 1.0e-3
-    x_flips = dpos_x * dneg_x < 0.0 and max(abs(dpos_x), abs(dneg_x)) > threshold
-    y_flips = dpos_y * dneg_y < 0.0 and max(abs(dpos_y), abs(dneg_y)) > threshold
-    assert x_flips or y_flips, (
-        f"no sign flip seen: dpos=({dpos_x:.3e},{dpos_y:.3e}) "
-        f"dneg=({dneg_x:.3e},{dneg_y:.3e})"
-    )
+    # The shifts are physically meaningful (well above any float32 noise).
+    assert abs(dpos_x) > 1e-3
+    assert abs(dpos_y) > 1e-3
+    # And they invert exactly under k2 sign reversal.
+    assert dpos_x == pytest.approx(-dneg_x, rel=1e-4)
+    assert dpos_y == pytest.approx(-dneg_y, rel=1e-4)
 
 
 def test_correction_magnitude_grows_with_k2():
@@ -124,18 +111,8 @@ def test_correction_magnitude_grows_with_k2():
     assert d_large > 0.01
 
 
-@pytest.mark.xfail(
-    reason=(
-        "behavior=both-on Δξ exceeds the sum of solo Δξ by ~2x on one plane; "
-        "expected=additivity within 30% from linear sextupole theory. "
-        "Possible cause: same quadratic-in-k2 sensitivity of the second-moment "
-        "metric — two sextupoles in the same dispersive bump produce a "
-        "cross-term that the metric reads superlinearly."
-    ),
-    strict=False,
-)
-def test_two_sextupoles_are_roughly_additive():
-    """A pair of single-sextupole shifts should sum to roughly the both-on shift in the same dispersive section (within 30%)."""
+def test_two_sextupoles_are_strictly_additive():
+    """Each sextupole's ξ contribution is its own β·η·k2·L term — strictly additive, no cross-term."""
     pytest.importorskip("cheetah")
 
     def lattice(k2_a: float, k2_b: float) -> LatticeDesign:
@@ -157,56 +134,39 @@ def test_two_sextupoles_are_roughly_additive():
 
     reqs = _reqs("ring")
     k2 = 1500.0
-    c0 = compute_chromaticity(reqs, lattice(0.0, 0.0), seed=7)
-    c_a = compute_chromaticity(reqs, lattice(k2, 0.0), seed=7)
-    c_b = compute_chromaticity(reqs, lattice(0.0, k2), seed=7)
-    c_both = compute_chromaticity(reqs, lattice(k2, k2), seed=7)
+    c0 = compute_chromaticity(reqs, lattice(0.0, 0.0))
+    c_a = compute_chromaticity(reqs, lattice(k2, 0.0))
+    c_b = compute_chromaticity(reqs, lattice(0.0, k2))
+    c_both = compute_chromaticity(reqs, lattice(k2, k2))
 
     assert all(c.well_defined for c in (c0, c_a, c_b, c_both))
 
+    planes_checked = 0
     for plane in ("xi_x", "xi_y"):
         d_a = getattr(c_a, plane) - getattr(c0, plane)
         d_b = getattr(c_b, plane) - getattr(c0, plane)
         d_both = getattr(c_both, plane) - getattr(c0, plane)
         d_sum = d_a + d_b
 
-        # Skip planes where the signal is below the noise floor.
-        if max(abs(d_a), abs(d_b), abs(d_both)) < 5.0e-3:
+        # Require a real signal so additivity is being tested on something
+        # meaningful, not on a wash of float32 round-off.
+        if max(abs(d_a), abs(d_b), abs(d_both)) < 1.0e-3:
             continue
-
-        # Additivity within 30% relative to the larger of the two magnitudes.
-        scale = max(abs(d_sum), abs(d_both))
-        rel_err = abs(d_both - d_sum) / scale
-        assert rel_err < 0.30, (
+        planes_checked += 1
+        assert d_both == pytest.approx(d_sum, rel=1e-4, abs=1e-6), (
             f"non-additive on {plane}: d_a={d_a:.3e} d_b={d_b:.3e} "
-            f"d_both={d_both:.3e} sum={d_sum:.3e} rel_err={rel_err:.2f}"
+            f"d_both={d_both:.3e} sum={d_sum:.3e}"
         )
 
+    assert planes_checked >= 1, "additivity not exercised on either plane"
 
-@pytest.mark.xfail(
-    reason=(
-        "behavior=non-dispersive-section sextupole drives |Δξ| comparable "
-        "to (within 10%) the same k2 in a dispersive section; "
-        "expected=non-dispersive sextupole is approximately invisible to ξ "
-        "from textbook theory (Δξ from sextupoles ∝ ∫β·η·k2·ds). "
-        "Possible bug: the second-moment-based β-beat metric is picking up "
-        "the sextupole's non-chromatic effect on <x²> (finite beam size at "
-        "the sextupole sees k2·x² kicks that broaden the distribution "
-        "regardless of energy offset), conflating geometric beam-size growth "
-        "with chromatic β-beat. Worth flagging — the optimizer would happily "
-        "tune non-dispersive sextupoles against this metric."
-    ),
-    strict=False,
-)
-def test_non_dispersive_sextupole_is_much_weaker_than_dispersive():
-    """Sextupole in a non-dispersive section should drive |Δξ| an order of magnitude smaller than the same k2 in a dispersive section."""
+
+def test_non_dispersive_sextupole_contributes_zero_chromaticity():
+    """ξ from a sextupole is β·η·k2·L/(4π); with η=0 everywhere it vanishes exactly."""
     pytest.importorskip("cheetah")
 
     def non_dispersive(k2: float) -> LatticeDesign:
-        # No Dipole anywhere upstream -> no input-driven dispersion at the
-        # sextupole. (The quad with offset particles can still seed a tiny
-        # chromatic dispersion via finite beam size, hence the comparison-
-        # based formulation below.)
+        # No Dipole anywhere -> η = 0 at the sextupole.
         return LatticeDesign(
             name="non_dispersive",
             elements=[
@@ -222,23 +182,23 @@ def test_non_dispersive_sextupole_is_much_weaker_than_dispersive():
 
     reqs = _reqs("ring")
     k2 = 3000.0
-    nd0 = compute_chromaticity(reqs, non_dispersive(0.0), seed=7)
-    nd_k = compute_chromaticity(reqs, non_dispersive(k2), seed=7)
-    d0 = compute_chromaticity(reqs, _dispersive_with_sextupole(0.0), seed=7)
-    d_k = compute_chromaticity(reqs, _dispersive_with_sextupole(k2), seed=7)
+    nd0 = compute_chromaticity(reqs, non_dispersive(0.0))
+    nd_k = compute_chromaticity(reqs, non_dispersive(k2))
+    d0 = compute_chromaticity(reqs, _dispersive_with_sextupole(0.0))
+    d_k = compute_chromaticity(reqs, _dispersive_with_sextupole(k2))
 
     assert all(c.well_defined for c in (nd0, nd_k, d0, d_k))
 
-    nd_shift = max(abs(nd_k.xi_x - nd0.xi_x), abs(nd_k.xi_y - nd0.xi_y))
-    d_shift = max(abs(d_k.xi_x - d0.xi_x), abs(d_k.xi_y - d0.xi_y))
+    # No dispersion source → the sextupole's contribution is exactly zero
+    # on both planes regardless of k2.
+    assert nd_k.xi_x == nd0.xi_x
+    assert nd_k.xi_y == nd0.xi_y
 
-    # The dispersive case must dominate. If the ratio is close to 1 it
-    # means the "non-dispersive sextupole is invisible" invariant is
-    # leaking through downstream quad-induced dispersion.
-    assert d_shift > 2.0 * nd_shift, (
-        f"dispersive shift {d_shift:.3e} did not dominate "
-        f"non-dispersive shift {nd_shift:.3e}"
-    )
+    # The dispersive case sees a real chromaticity correction from the
+    # same k2 (β·η·k2·L is the whole point of putting sextupoles in
+    # dispersive regions).
+    d_shift = max(abs(d_k.xi_x - d0.xi_x), abs(d_k.xi_y - d0.xi_y))
+    assert d_shift > 1e-2
 
 
 def test_extreme_k2_degrades_gracefully():
