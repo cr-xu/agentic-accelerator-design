@@ -1,18 +1,12 @@
-"""Chromaticity metric via three-energy ParticleBeam tracking.
+"""Chromaticity metric via analytical line-integral over propagated Twiss.
 
-Two invariants worth preserving:
+  ξ_x = -1/(4π) · Σ β_x·k1·L (quads)  +  1/(4π) · Σ β_x·η_x·k2·L (sextupoles)
+  ξ_y = +1/(4π) · Σ β_y·k1·L (quads)  -  1/(4π) · Σ β_y·η_x·k2·L (sextupoles)
 
-1. Tracking goes through ``Sextupole`` second-order. A linear transfer-matrix
-   proxy would be blind to k2 — Cheetah's first-order Sextupole map is a
-   drift — so the optimizer would converge to k2=0 against a metric that
-   cannot see what sextupoles correct.
-
-2. The three perturbed-energy tracks share ``seed`` and ``num_particles``
-   (common random numbers), so ``Δβ`` isolates the chromatic signal instead
-   of measuring sample noise three times.
-
-Ring and transport modes compute the same slope numerically; the mode field
-is preserved only so the reporter can describe it correctly.
+β and η come from a single noise-free ParameterBeam Twiss propagation at the
+design energy. Linear in k2 (sextupole sign matters), additive across
+magnets, and exactly zero for non-dispersive sextupoles — properties the
+previous 5000-particle second-moment metric could not deliver.
 """
 
 from __future__ import annotations
@@ -24,17 +18,18 @@ from pydantic import BaseModel
 
 from .models import BeamInput, LatticeDesign, ParsedRequirements, TwissPoint
 from .simulation import (
-    DEFAULT_NUM_PARTICLES,
     REST_MASS_eV,
     _as_float,
     _build_cheetah_element,
     _safe_dispersion,
-    simulate_design,
+    gradient_to_k1,
+    sextupole_gradient_to_k2,
     total_energy_eV,
 )
 
 DEFAULT_DELTA = 1.0e-3
 SEXTUPOLE_NUM_PARTICLES = 5000
+_INV_FOUR_PI = 1.0 / (4.0 * math.pi)
 
 
 class Chromaticity(BaseModel):
@@ -44,10 +39,6 @@ class Chromaticity(BaseModel):
     xi_y: float | None
     mode: Literal["ring", "transport"]
     well_defined: bool
-
-
-def _has_sextupole(lattice: LatticeDesign) -> bool:
-    return any(el.kind == "sextupole" for el in lattice.elements)
 
 
 def _resolve_mode(
@@ -157,42 +148,56 @@ def compute_chromaticity(
     delta: float = DEFAULT_DELTA,
     num_particles: int | None = None,
 ) -> Chromaticity:
-    """Three-energy CRN tracking of the chromatic β-beat slope per plane."""
-    # Auto-bump particle count with sextupoles: at δ=1e-3 the second-moment
-    # sample noise on a single track otherwise swamps the chromatic signal.
+    """Analytical line-integral chromaticity per plane.
+
+    ``seed``, ``delta``, and ``num_particles`` are kept for back-compat but
+    no longer affect the result — the formula uses one noise-free Twiss
+    propagation, not three perturbed-energy particle tracks.
+    """
+    del seed, delta, num_particles  # signature-only; no longer used
     mode = _resolve_mode(requirements)
-    if num_particles is None:
-        num_particles = (
-            SEXTUPOLE_NUM_PARTICLES
-            if _has_sextupole(lattice)
-            else DEFAULT_NUM_PARTICLES
-        )
-
     beam = requirements.beam
-    base_energy = beam.energy_eV
 
-    def track_at(scale: float):
-        perturbed = beam.model_copy(update={"energy_eV": base_energy * scale})
-        return simulate_design(
-            perturbed, lattice, seed=seed, num_particles=num_particles
-        )
-
-    r_minus = track_at(1.0 - delta)
-    r_zero = track_at(1.0)
-    r_plus = track_at(1.0 + delta)
-
-    if any(r.status != "ok" for r in (r_minus, r_zero, r_plus)):
+    points = _propagate_twiss(beam, lattice)
+    if points is None:
         return Chromaticity(xi_x=None, xi_y=None, mode=mode, well_defined=False)
 
-    bx0 = r_zero.outgoing.beta_x_m
-    by0 = r_zero.outgoing.beta_y_m
-    bxp, bxm = r_plus.outgoing.beta_x_m, r_minus.outgoing.beta_x_m
-    byp, bym = r_plus.outgoing.beta_y_m, r_minus.outgoing.beta_y_m
+    total_e = total_energy_eV(beam.particle, beam.energy_eV)
+    xi_x = 0.0
+    xi_y = 0.0
+    for el, pt_in, pt_out in zip(lattice.elements, points[:-1], points[1:]):
+        beta_x = 0.5 * (pt_in.beta_x_m + pt_out.beta_x_m)
+        beta_y = 0.5 * (pt_in.beta_y_m + pt_out.beta_y_m)
+        eta_x = 0.5 * (pt_in.dispersion_x_m + pt_out.dispersion_x_m)
+        if el.kind == "quadrupole":
+            k1 = (
+                el.k1_1_per_m2
+                if el.k1_1_per_m2 is not None
+                else gradient_to_k1(el.gradient_T_per_m, total_e, beam.particle)
+            )
+            xi_x -= _INV_FOUR_PI * beta_x * k1 * el.length_m
+            xi_y += _INV_FOUR_PI * beta_y * k1 * el.length_m
+        elif el.kind == "sextupole":
+            k2 = (
+                el.k2_1_per_m3
+                if el.k2_1_per_m3 is not None
+                else sextupole_gradient_to_k2(
+                    el.gradient2_T_per_m2, total_e, beam.particle
+                )
+            )
+            xi_x += _INV_FOUR_PI * beta_x * eta_x * k2 * el.length_m
+            xi_y -= _INV_FOUR_PI * beta_y * eta_x * k2 * el.length_m
+        elif el.kind == "dipole" and el.length_m > 0.0:
+            # Sector-bend contributes natural x-plane chromaticity via
+            # 1/ρ² = (θ/L)² effective focusing; no y-plane term at this order.
+            angle = (
+                el.bend_angle_rad
+                if el.bend_angle_rad is not None
+                else 0.0
+            )
+            if angle != 0.0:
+                xi_x -= _INV_FOUR_PI * beta_x * (angle * angle) / el.length_m
 
-    values = (bx0, by0, bxp, bxm, byp, bym)
-    if not all(math.isfinite(v) and v > 0.0 for v in values):
+    if not (math.isfinite(xi_x) and math.isfinite(xi_y)):
         return Chromaticity(xi_x=None, xi_y=None, mode=mode, well_defined=False)
-
-    xi_x = (bxp - bxm) / (2.0 * bx0 * delta)
-    xi_y = (byp - bym) / (2.0 * by0 * delta)
     return Chromaticity(xi_x=xi_x, xi_y=xi_y, mode=mode, well_defined=True)

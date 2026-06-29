@@ -7,8 +7,6 @@ future refactor that splits the formulas can't silently break either path.
 
 from __future__ import annotations
 
-from unittest.mock import patch
-
 import pytest
 
 from agentic_accelerator_design.chromaticity import (
@@ -156,67 +154,20 @@ def test_unknown_topology_resolves_to_transport_mode():
     assert unknown.xi_y == transport.xi_y
 
 
-def test_topology_does_not_affect_num_particles_auto_bump_for_sextupole():
-    """Sextupole presence — not mode — governs the auto-bump to SEXTUPOLE_NUM_PARTICLES."""
+def test_num_particles_auto_bump_is_gone_after_metric_rewrite():
+    """The analytical formula doesn't sample particles, so it ignores num_particles entirely — for either mode."""
     pytest.importorskip("cheetah")
     lattice = _dispersive_sextupole_lattice(k2=50.0)
 
-    with patch(
-        "agentic_accelerator_design.chromaticity.simulate_design",
-        wraps=__import__(
-            "agentic_accelerator_design.chromaticity", fromlist=["simulate_design"]
-        ).simulate_design,
-    ) as spy_ring:
-        compute_chromaticity(_reqs("ring"), lattice, seed=7)
-        ring_np_values = {
-            call.kwargs["num_particles"] for call in spy_ring.call_args_list
-        }
+    ring_small = compute_chromaticity(_reqs("ring"), lattice, num_particles=10)
+    ring_big = compute_chromaticity(_reqs("ring"), lattice, num_particles=100000)
+    transport_small = compute_chromaticity(_reqs("transport"), lattice, num_particles=10)
+    transport_big = compute_chromaticity(_reqs("transport"), lattice, num_particles=100000)
 
-    with patch(
-        "agentic_accelerator_design.chromaticity.simulate_design",
-        wraps=__import__(
-            "agentic_accelerator_design.chromaticity", fromlist=["simulate_design"]
-        ).simulate_design,
-    ) as spy_transport:
-        compute_chromaticity(_reqs("transport"), lattice, seed=7)
-        transport_np_values = {
-            call.kwargs["num_particles"] for call in spy_transport.call_args_list
-        }
-
-    # Identical bump regardless of mode; both must hit SEXTUPOLE_NUM_PARTICLES.
-    assert ring_np_values == {SEXTUPOLE_NUM_PARTICLES}
-    assert transport_np_values == {SEXTUPOLE_NUM_PARTICLES}
-
-
-def test_topology_does_not_affect_num_particles_for_non_sextupole_lattice():
-    """No-sextupole lattices stay at DEFAULT_NUM_PARTICLES across both modes."""
-    pytest.importorskip("cheetah")
-    lattice = _fodo_lattice()
-
-    with patch(
-        "agentic_accelerator_design.chromaticity.simulate_design",
-        wraps=__import__(
-            "agentic_accelerator_design.chromaticity", fromlist=["simulate_design"]
-        ).simulate_design,
-    ) as spy_ring:
-        compute_chromaticity(_reqs("ring"), lattice, seed=7)
-        ring_np = {
-            call.kwargs["num_particles"] for call in spy_ring.call_args_list
-        }
-
-    with patch(
-        "agentic_accelerator_design.chromaticity.simulate_design",
-        wraps=__import__(
-            "agentic_accelerator_design.chromaticity", fromlist=["simulate_design"]
-        ).simulate_design,
-    ) as spy_transport:
-        compute_chromaticity(_reqs("transport"), lattice, seed=7)
-        transport_np = {
-            call.kwargs["num_particles"] for call in spy_transport.call_args_list
-        }
-
-    assert ring_np == {DEFAULT_NUM_PARTICLES}
-    assert transport_np == {DEFAULT_NUM_PARTICLES}
+    assert ring_small.xi_x == ring_big.xi_x
+    assert ring_small.xi_y == ring_big.xi_y
+    assert transport_small.xi_x == transport_big.xi_x
+    assert transport_small.xi_y == transport_big.xi_y
 
 
 def test_well_defined_false_still_carries_mode_field_for_ring():

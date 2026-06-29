@@ -142,59 +142,39 @@ def test_xi_sign_shifts_with_positive_k2_in_dispersive_region():
     assert math.copysign(1.0, shift_x) == math.copysign(1.0, shift_x)  # tautology guard
 
 
-def test_num_particles_override_changes_noise_floor():
-    """Bumping num_particles must change the realized xi on a sextupole lattice (noise floor moves)."""
+def test_num_particles_override_is_a_no_op_after_metric_rewrite():
+    """num_particles is kept for signature back-compat but the analytical formula doesn't sample particles."""
     pytest.importorskip("cheetah")
     lattice = _dispersive_sextupole_fodo(k2=5000.0)
     reqs = _reqs("ring")
 
-    # Default for sextupole lattice = SEXTUPOLE_NUM_PARTICLES (5000). Override
-    # to a much smaller value to push the noise floor up; the two xi
-    # measurements should not be bit-identical.
-    c_noisy = compute_chromaticity(reqs, lattice, seed=42, num_particles=200)
-    c_clean = compute_chromaticity(reqs, lattice, seed=42, num_particles=5000)
+    c_small = compute_chromaticity(reqs, lattice, num_particles=200)
+    c_large = compute_chromaticity(reqs, lattice, num_particles=50000)
 
-    assert c_noisy.well_defined and c_clean.well_defined
-    # If num_particles were ignored the two results would be bit-identical.
-    assert (c_noisy.xi_x, c_noisy.xi_y) != (c_clean.xi_x, c_clean.xi_y)
-    # And the bumped-particle run should still match the (default) sextupole
-    # path which is also SEXTUPOLE_NUM_PARTICLES=5000.
-    c_default = compute_chromaticity(reqs, lattice, seed=42)
-    assert c_default.xi_x == c_clean.xi_x
-    assert c_default.xi_y == c_clean.xi_y
-    # Sanity: documented constant matches what we just passed.
+    assert c_small.well_defined and c_large.well_defined
+    assert c_small.xi_x == c_large.xi_x
+    assert c_small.xi_y == c_large.xi_y
+    # Documented constant kept for back-compat with anything that imports it.
     assert SEXTUPOLE_NUM_PARTICLES == 5000
 
 
-def test_delta_zero_is_handled_gracefully_or_raises():
-    """delta=0 either raises (division by zero in central diff) or returns well_defined=False.
-
-    Probing observed behavior: the current implementation does ``(bxp - bxm) /
-    (2.0 * bx0 * delta)`` after a successful track, so delta=0 raises
-    ZeroDivisionError. Either outcome (raise or well_defined=False) is acceptable
-    for the metric's contract, but it must NOT silently return a finite xi.
-    """
+def test_delta_kwarg_is_a_no_op_after_metric_rewrite():
+    """delta is kept for signature back-compat; the analytical formula doesn't take an energy-perturbation."""
     pytest.importorskip("cheetah")
-    lattice = _dispersive_sextupole_fodo(k2=0.0)
+    lattice = _dispersive_sextupole_fodo(k2=5000.0)
     reqs = _reqs("ring")
 
-    try:
-        result = compute_chromaticity(reqs, lattice, seed=7, delta=0.0)
-    except ZeroDivisionError:
-        return  # acceptable: division-by-zero surfaced explicitly
-    except Exception as exc:
-        # Any other raised exception is also acceptable as long as it's not a
-        # silent finite return; record the exception type for debuggability.
-        pytest.fail(f"unexpected exception type for delta=0: {type(exc).__name__}: {exc}")
+    a = compute_chromaticity(reqs, lattice, delta=1e-4)
+    b = compute_chromaticity(reqs, lattice, delta=1e-2)
+    c = compute_chromaticity(reqs, lattice, delta=0.0)
 
-    # If no exception, the only acceptable outcome is well_defined=False with
-    # both xi values None. A finite xi at delta=0 would be a real bug.
-    assert not result.well_defined
-    assert result.xi_x is None and result.xi_y is None
+    assert a.well_defined and b.well_defined and c.well_defined
+    assert a.xi_x == b.xi_x == c.xi_x
+    assert a.xi_y == b.xi_y == c.xi_y
 
 
-def test_different_seeds_differ_but_share_sign_on_noisy_lattice():
-    """Across seeds CRN does not hold, so xi should differ — but on a stable lattice the sign should be reproducible."""
+def test_seeds_now_produce_bit_identical_results():
+    """The analytical line-integral formula is seed-independent; any two seeds yield identical ξ."""
     pytest.importorskip("cheetah")
     lattice = _dispersive_sextupole_fodo(k2=5000.0)
     reqs = _reqs("ring")
@@ -203,13 +183,8 @@ def test_different_seeds_differ_but_share_sign_on_noisy_lattice():
     b = compute_chromaticity(reqs, lattice, seed=42)
 
     assert a.well_defined and b.well_defined
-    # Across seeds, the realized sample noise differs — values should not be
-    # bit-identical. (If they were, the seed parameter would be a no-op.)
-    assert (a.xi_x, a.xi_y) != (b.xi_x, b.xi_y)
-    # Sign of xi should be reproducible across seeds on a stable lattice with a
-    # mild but real chromatic signal.
-    assert math.copysign(1.0, a.xi_x) == math.copysign(1.0, b.xi_x)
-    assert math.copysign(1.0, a.xi_y) == math.copysign(1.0, b.xi_y)
+    assert a.xi_x == b.xi_x
+    assert a.xi_y == b.xi_y
 
 
 def test_mode_field_preserved_for_unstable_lattice():
