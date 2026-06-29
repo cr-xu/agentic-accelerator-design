@@ -13,6 +13,7 @@ from agentic_accelerator_design.models import (
     HorizontalCorrector,
     LatticeDesign,
     NotesBundle,
+    OptimizationProblem,
     ParetoPoint,
     ParsedRequirements,
     Quadrupole,
@@ -775,6 +776,131 @@ def test_run_optimization_seed_lands_in_xopt_training_data():
     assert result.status == "ok"
     assert result.best_loss is not None
     assert result.best_loss < result.initial_loss
+
+
+def test_run_optimization_mobo_populates_pareto_front_and_recommended_point():
+    """End-to-end MOBO smoke: multi-target problem → MOBO branch → result must
+    carry a non-empty Pareto front, a valid recommended_point_index, and a
+    consistent best_params/best_losses/best_loss triple. Catches schema and
+    wiring regressions that the simpler "best_loss decreased" assertion misses.
+    """
+    pytest.importorskip("cheetah")
+    lattice = _two_quad_lattice()
+    requirements = _requirements(
+        target=TargetTwiss(beta_x_m=3.0, beta_y_m=3.0, alpha_x=0.0)
+    )
+    problem = build_optimization_problem(lattice, requirements)
+    # Sanity: 3 targets → MOBO branch.
+    assert problem.single_objective_fallback is False
+    assert set(problem.objectives) == {
+        "beta_x_match",
+        "beta_y_match",
+        "alpha_x_match",
+    }
+
+    result = run_optimization(
+        problem=problem,
+        beam=requirements.beam,
+        lattice=lattice,
+        requirements=requirements,
+        random_evaluations=4,
+        bayes_evaluations=6,
+        seed=11,
+    )
+
+    assert result.status == "ok"
+    # Schema: per-objective vectors and Pareto front are populated.
+    assert result.objective_names == list(problem.objectives)
+    assert result.initial_losses is not None
+    assert set(result.initial_losses) == set(problem.objectives)
+    assert result.best_losses is not None
+    assert set(result.best_losses) == set(problem.objectives)
+    assert len(result.pareto_front) >= 1
+    assert result.recommended_point_index is not None
+    assert 0 <= result.recommended_point_index < len(result.pareto_front)
+    # Consistency: best_params/best_losses must equal the recommended point.
+    recommended = result.pareto_front[result.recommended_point_index]
+    assert recommended.params == result.best_params
+    assert recommended.losses == result.best_losses
+    # best_loss is the Chebyshev of the recommended point's losses.
+    assert result.best_loss == pytest.approx(max(result.best_losses.values()))
+    # Every iteration with a feasible result must carry a `losses` dict.
+    feasible_iters = [it for it in result.iterations if it.losses is not None]
+    assert feasible_iters, "expected at least one feasible iteration"
+    for it in feasible_iters:
+        assert set(it.losses).issubset(set(problem.objectives))
+    # Pareto front contains only non-dominated points (verify against history).
+    for i, pi in enumerate(result.pareto_front):
+        for j, pj in enumerate(result.pareto_front):
+            if i == j:
+                continue
+            # No other front point dominates pi.
+            le_all = all(pj.losses[n] <= pi.losses[n] for n in result.objective_names)
+            lt_any = any(pj.losses[n] < pi.losses[n] for n in result.objective_names)
+            assert not (le_all and lt_any), f"point {i} dominated by point {j}"
+
+
+def test_run_optimization_single_objective_fallback_records_pareto_front_of_one():
+    """One-target problem takes the legacy EI path; the result still fills the
+    new schema fields, with a one-entry Pareto front at the best-recorded
+    design."""
+    pytest.importorskip("cheetah")
+    lattice = _two_quad_lattice()
+    requirements = _requirements(target=TargetTwiss(beta_x_m=3.0))
+    problem = build_optimization_problem(lattice, requirements)
+    assert problem.single_objective_fallback is True
+
+    result = run_optimization(
+        problem=problem,
+        beam=requirements.beam,
+        lattice=lattice,
+        requirements=requirements,
+        random_evaluations=3,
+        bayes_evaluations=4,
+        seed=11,
+    )
+
+    assert result.status == "ok"
+    assert result.objective_names == ["beta_x_match"]
+    assert result.best_losses is not None and set(result.best_losses) == {
+        "beta_x_match"
+    }
+    # Single-objective fallback emits a one-entry "front" so downstream code
+    # that iterates over result.pareto_front keeps working.
+    assert len(result.pareto_front) == 1
+    assert result.recommended_point_index == 0
+    # The scalar matches Chebyshev of the one-entry vector.
+    assert result.best_loss == pytest.approx(result.best_losses["beta_x_match"])
+
+
+def test_optimization_problem_back_compat_validator_migrates_legacy_objective():
+    """A past run's optimization_problem.json carries the old `objective:
+    Literal[...]` field. The model_validator must accept it without raising
+    so server-side past-run reload survives."""
+    legacy_payload = {
+        "variables": {
+            "QF.k1_1_per_m2": {
+                "lower": -4.0,
+                "upper": 4.0,
+                "initial": 2.0,
+                "bound_source": "planner",
+            },
+        },
+        "objective": "target_twiss_match",  # legacy field
+        "objective_description": "Match β_x → 3 m.",
+        "variables_skipped": {},
+    }
+
+    problem = OptimizationProblem.model_validate(legacy_payload)
+
+    # Migration installed a stand-in objective + reference point and routed
+    # the loaded problem onto the single-objective EI path so re-running an
+    # old artifact doesn't accidentally take the MOBO branch with garbage
+    # reference points.
+    assert problem.objectives == {"legacy_loss": "MINIMIZE"}
+    assert problem.reference_point == {"legacy_loss": 1.0}
+    assert problem.single_objective_fallback is True
+    assert problem.objective_description == "Match β_x → 3 m."
 
 
 def test_run_optimization_stop_event_breaks_bayes_loop():
