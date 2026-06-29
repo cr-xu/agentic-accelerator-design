@@ -2428,3 +2428,8 @@ document.getElementById('btn-confirm').addEventListener('click', confirmRun);
 document.getElementById('btn-scrap').addEventListener('click', scrapRun);
 
 stepRunning('step-prompt');
+
+// QA shortcut: visiting /?autoload=<run_id> hydrates that past run on load
+// so headless screenshot tools can verify rendering without click-driving.
+const _autoload = new URLSearchParams(location.search).get('autoload');
+if (_autoload) loadRun(_autoload);
