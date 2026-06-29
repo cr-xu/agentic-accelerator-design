@@ -762,6 +762,7 @@ circle.opt-plot-dot    { fill: var(--text-muted); opacity: .55; }
 .badge-failure { background: var(--red-lt);   color: var(--red); }
 .badge-running { background: var(--blue-lt);  color: var(--blue); }
 .badge-warning { background: var(--yellow-lt); color: var(--yellow); }
+.badge-mo      { background: #ede5ff;        color: #5e3eaa; }
 
 .preeval-verdict {
   border: 1px solid var(--border);
@@ -894,3 +895,36 @@ circle.opt-plot-dot    { fill: var(--text-muted); opacity: .55; }
   display: inline-block;
 }
 @keyframes spin { to { transform: rotate(360deg); } }
+
+/* --- Per-objective table (multi-objective + single-objective fallback) ----- */
+
+.obj-block { margin: 14px 0 6px; }
+.obj-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.obj-table th, .obj-table td {
+  padding: 6px 10px;
+  text-align: right;
+  border-bottom: 1px solid var(--bg);
+}
+.obj-table th {
+  font-weight: 600;
+  color: var(--text-muted);
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.obj-table th:first-child, .obj-table td:first-child { text-align: left; }
+.obj-table tbody tr:last-child td { border-bottom: none; }
+.obj-table td code { font-family: ui-monospace, monospace; font-size: 12px; }
+.obj-delta { font-variant-numeric: tabular-nums; font-weight: 600; }
+.obj-delta-better { color: var(--green); }
+.obj-delta-worse  { color: var(--red); }
+.obj-delta-flat   { color: var(--text-muted); }
+.obj-pareto-hint {
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+}

@@ -8,6 +8,7 @@ const state = {
   lastRequirements: null,
   mode: 'edit',
   optimizationProblem: null,
+  optimizationResult: null,
   optimizationIterations: [],
   sparseIterations: [],
   sparseResult: null,
@@ -455,6 +456,7 @@ function hydrateFromRun(data) {
   STEPS.forEach(stepReset);
   SECTIONS.forEach(s => hideSection(s));
   state.optimizationProblem = null;
+  state.optimizationResult = null;
   state.optimizationIterations = [];
   state.sparseIterations = [];
   state.sparseResult = null;
@@ -518,6 +520,7 @@ function hydrateFromRun(data) {
 
   if (a.optimization) {
     if (a.optimization_problem) state.optimizationProblem = a.optimization_problem;
+    state.optimizationResult = a.optimization;
     state.optimizationIterations = a.optimization.iterations || [];
     renderOptimization({ status: 'final', result: a.optimization });
     showSection('sec-optimization');
@@ -620,6 +623,7 @@ async function editParsed() {
   stepReset('step-best');
   stepReset('step-reporter');
   state.optimizationProblem = null;
+  state.optimizationResult = null;
   state.optimizationIterations = [];
   state.sparseIterations = [];
   state.sparseResult = null;
@@ -682,6 +686,7 @@ function resetUI() {
   clearThinkingPlaceholders();
   state.mode = 'edit';
   state.optimizationProblem = null;
+  state.optimizationResult = null;
   state.optimizationIterations = [];
   state.sparseIterations = [];
   state.sparseResult = null;
@@ -805,6 +810,7 @@ function connectSSE(runId) {
 
   src.addEventListener('optimization_problem', e => {
     state.optimizationProblem = JSON.parse(e.data);
+    state.optimizationResult = null;
     state.optimizationIterations = [];
     renderOptimization({ status: 'running' });
   });
@@ -815,7 +821,8 @@ function connectSSE(runId) {
   });
 
   src.addEventListener('optimization', e => {
-    renderOptimization({ status: 'final', result: JSON.parse(e.data) });
+    state.optimizationResult = JSON.parse(e.data);
+    renderOptimization({ status: 'final', result: state.optimizationResult });
   });
 
   src.addEventListener('optimization_skipped', e => {
@@ -1441,6 +1448,15 @@ function renderOptimization({ status, result }) {
         : '<span class="badge badge-failure">Failed</span>')
     : '<span class="badge badge-running">Running</span>';
 
+  // Multi-objective indicator — visible from the moment the problem arrives so
+  // the user can see "we're optimizing N things at once" before any
+  // iterations land.
+  const objectives = problem?.objectives ? Object.keys(problem.objectives) : (final?.objective_names || []);
+  const isMO = objectives.length >= 2 && !problem?.single_objective_fallback;
+  const moBadge = isMO
+    ? `<span class="badge badge-mo" title="${esc(objectives.join(', '))}">Multi-objective · ${objectives.length} objectives</span>`
+    : '';
+
   const progress = total && iterations.length
     ? `<span class="opt-progress">${iterations.length} / ${total} evaluations</span>`
     : '';
@@ -1453,12 +1469,20 @@ function renderOptimization({ status, result }) {
     ? `<p class="opt-objective"><strong>Objective:</strong> ${esc(problem.objective_description)}</p>`
     : '';
 
+  // Per-objective initial → recommended once the run is final; the live loss
+  // chart already shows the Chebyshev scalar over time, which is the right
+  // single-number summary for the streaming view.
+  const objectiveBlock = (final && final.objective_names && final.best_losses)
+    ? renderObjectiveBlock(final)
+    : '';
+
   body.innerHTML = `
-    <div class="sim-status">${badge}${progress}</div>
+    <div class="sim-status">${badge}${moBadge}${progress}</div>
     ${objective}
     ${errorBlock}
     ${renderLossChart(iterations, initialLoss, bestLoss)}
     ${renderOptimizationSummary(initialLoss, bestLoss, iterations.length)}
+    ${objectiveBlock}
     ${renderVariableTable(problem, bestParams)}
   `;
 }
@@ -1669,7 +1693,12 @@ function boundSourceBadge(source) {
   return '';
 }
 
-function renderBestSolution({ tuned_lattice, tuned_simulation, initial_loss, best_loss, best_params, chromaticity }) {
+function renderBestSolution(payload) {
+  const {
+    tuned_lattice, tuned_simulation, initial_loss, best_loss, best_params,
+    chromaticity, objective_names, initial_losses, best_losses,
+    recommended_point_index, pareto_front_size,
+  } = payload;
   const body = document.getElementById('best-solution-body');
   const ok = tuned_simulation.status === 'ok';
   const improvement = (Number.isFinite(initial_loss) && Number.isFinite(best_loss) && initial_loss > 0)
@@ -1678,8 +1707,24 @@ function renderBestSolution({ tuned_lattice, tuned_simulation, initial_loss, bes
   const statusBadge = ok
     ? '<span class="badge badge-success">Re-simulated</span>'
     : '<span class="badge badge-failure">Re-sim failed</span>';
-  const improvementText = improvement == null ? '' : ` · ${improvement.toFixed(1)}% loss reduction`;
+  const improvementText = improvement == null ? '' : ` · ${improvement.toFixed(1)}% worst-objective reduction`;
   const chromBlock = renderChromaticityBlock(chromaticity);
+
+  const isMO = Array.isArray(objective_names) && objective_names.length >= 2;
+  const moBadge = isMO
+    ? `<span class="badge badge-mo">Multi-objective · ${objective_names.length} objectives</span>`
+    : '';
+
+  // Per-objective initial → recommended table drawn from the best_solution
+  // payload directly so it appears even on past-run reload.
+  const objectiveBlock = (objective_names && best_losses)
+    ? `<div class="obj-block">
+         ${renderObjectiveTable(objective_names, initial_losses, best_losses)}
+         ${pareto_front_size != null && pareto_front_size > 1
+           ? `<div class="obj-pareto-hint">Pareto front contains <strong>${pareto_front_size}</strong> non-dominated point${pareto_front_size === 1 ? '' : 's'} · recommended point <strong>#${recommended_point_index}</strong> picked by L∞ (Chebyshev) distance to the ideal-zero point.</div>`
+           : ''}
+       </div>`
+    : '';
 
   const elements = tuned_lattice.elements || [];
   const overlay = state.lastSimulation
@@ -1702,9 +1747,10 @@ function renderBestSolution({ tuned_lattice, tuned_simulation, initial_loss, bes
     : '';
 
   body.innerHTML = `
-    <div class="sim-status">${statusBadge}<span>Loss ${fmtLoss(initial_loss)} → ${fmtLoss(best_loss)}${improvementText}</span></div>
+    <div class="sim-status">${statusBadge}${moBadge}<span>Loss ${fmtLoss(initial_loss)} → ${fmtLoss(best_loss)}${improvementText}</span></div>
     ${errorBlock}
     ${chromBlock}
+    ${objectiveBlock}
     ${overlay}
     ${compare}
     ${renderBestParamsTable(best_params, state.optimizationProblem)}
@@ -1871,6 +1917,65 @@ function renderBestParamsTable(bestParams, problem) {
     </details>
   `;
 }
+
+// ---------- Multi-objective: per-objective initial → recommended table -----
+
+function fmtObj(v) {
+  if (v == null || !Number.isFinite(v)) return '—';
+  const a = Math.abs(v);
+  if (a === 0) return '0';
+  if (a < 0.01 || a >= 1000) return v.toExponential(2);
+  return v.toFixed(3);
+}
+
+function objectiveDeltaCell(initial, best) {
+  if (initial == null || best == null || !Number.isFinite(initial) || !Number.isFinite(best)) {
+    return '<td class="obj-delta">—</td>';
+  }
+  if (initial === 0) {
+    if (best === 0) return '<td class="obj-delta obj-delta-flat">0</td>';
+    return `<td class="obj-delta obj-delta-worse">+∞%</td>`;
+  }
+  const delta = best - initial;
+  const pct = (delta / Math.abs(initial)) * 100;
+  if (Math.abs(pct) < 0.5) {
+    return `<td class="obj-delta obj-delta-flat">${pct.toFixed(1)}%</td>`;
+  }
+  // Per-objective residuals are minimize-only — negative delta is improvement.
+  const cls = delta < 0 ? 'obj-delta-better' : 'obj-delta-worse';
+  const sign = delta > 0 ? '+' : '';
+  return `<td class="obj-delta ${cls}">${sign}${pct.toFixed(0)}%</td>`;
+}
+
+function renderObjectiveTable(objectiveNames, initialLosses, bestLosses) {
+  if (!objectiveNames || !objectiveNames.length || !bestLosses) return '';
+  const rows = objectiveNames.map(name => {
+    const init = initialLosses?.[name];
+    const best = bestLosses?.[name];
+    return `<tr>
+      <td><code>${esc(name)}</code></td>
+      <td>${fmtObj(init)}</td>
+      <td>${fmtObj(best)}</td>
+      ${objectiveDeltaCell(init, best)}
+    </tr>`;
+  }).join('');
+  return `
+    <table class="obj-table">
+      <thead><tr><th>Objective</th><th>Seed residual</th><th>Recommended</th><th>Δ</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table>
+  `;
+}
+
+function renderObjectiveBlock(opt) {
+  if (!opt) return '';
+  const names = opt.objective_names || [];
+  if (!names.length) return '';
+  const table = renderObjectiveTable(names, opt.initial_losses, opt.best_losses);
+  return `<div class="obj-block">${table}</div>`;
+}
+
+// ---------------------------------------------------------------------------
 
 function renderReport({ name, report }) {
   const body = document.getElementById('results-body');
