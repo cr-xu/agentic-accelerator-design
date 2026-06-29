@@ -32,8 +32,6 @@ LITELLM_PROVIDER_PREFIXES = {
 
 
 class LLMRuntimeConfig(BaseModel):
-    """Resolved LLM runtime config without exposing secrets in artifacts."""
-
     model: str
     provider: str | None = None
     api_key: str
@@ -58,7 +56,6 @@ def parse_design_request(path: Path) -> DesignRequest:
 
 def load_env_file(path: Path) -> None:
     """Load KEY=VALUE entries into the process environment if a file exists."""
-
     if not path.exists():
         return
 
@@ -84,7 +81,6 @@ def resolve_report_llm_config(
     env: Mapping[str, str] | None = None,
 ) -> LLMRuntimeConfig:
     """Resolve reporter config from reporter-specific vars with global fallback."""
-
     values = env if env is not None else os.environ
     model = values.get(REPORT_MODEL_ENV) or values.get(GLOBAL_MODEL_ENV)
     raw_provider = values.get(REPORT_PROVIDER_ENV) or values.get(GLOBAL_PROVIDER_ENV)
@@ -118,7 +114,6 @@ def resolve_report_llm_config(
 
 def format_litellm_model_name(provider: str | None, model: str) -> str:
     """Map provider/model config to the model string LiteLLM expects."""
-
     if not provider:
         return model
 

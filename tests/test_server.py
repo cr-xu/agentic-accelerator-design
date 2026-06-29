@@ -25,6 +25,7 @@ from agentic_accelerator_design.server import (
     _budget_step,
     _design_loop,
     _emit_best_solution,
+    _evaluate_run_quality,
     _finalize_run,
     _save_artifact,
     _sparse_eval_step,
@@ -157,6 +158,115 @@ def test_budget_step_skips_when_no_tunable_quads():
     assert _budget_step(run) is False
 
 
+def test_evaluate_run_quality_returns_partial_when_bo_did_not_improve():
+    """The exact V2 ship-blocker: BO converges but improvement is 0% so the
+    seed wins. Old logic said 'ok'; honest logic says 'partial'."""
+    run = _make_run()
+    run.optimization_result = OptimizationResult(
+        status="ok",
+        initial_loss=11.43,
+        best_loss=11.43,  # zero improvement
+        best_params={"QF.k1_1_per_m2": 1.0, "QD.k1_1_per_m2": -1.0},
+        iterations=[],
+        total_iterations=100,
+    )
+    run.tuned_simulation = SimulationResult(
+        status="ok",
+        incoming=_twiss(8.0),
+        outgoing=_twiss(7.05),
+        per_element=[_twiss(8.0)],
+        total_length_m=0.4,
+    )
+
+    status, reason = _evaluate_run_quality(run, error=None)
+
+    assert status == "partial"
+    assert "improvement" in reason.lower()
+
+
+def test_evaluate_run_quality_returns_partial_when_targets_missed_despite_improvement():
+    """BO improved meaningfully but final β is still far from target. Honest
+    semantics: 'partial' — useful work happened, but the user's ask wasn't met."""
+    run = _make_run()
+    run.optimization_result = OptimizationResult(
+        status="ok",
+        initial_loss=10.0,
+        best_loss=1.0,  # 90% improvement, well above the 5% threshold
+        best_params={"QF.k1_1_per_m2": 1.5, "QD.k1_1_per_m2": -1.5},
+        iterations=[],
+        total_iterations=20,
+    )
+    # Target is β=3, achieved β=5.27 → 76% off the target
+    run.tuned_simulation = SimulationResult(
+        status="ok",
+        incoming=_twiss(10.0),
+        outgoing=_twiss(5.27),
+        per_element=[_twiss(10.0)],
+        total_length_m=0.4,
+    )
+
+    status, reason = _evaluate_run_quality(run, error=None)
+
+    assert status == "partial"
+    assert "targets missed" in reason.lower()
+
+
+def test_evaluate_run_quality_returns_ok_when_improved_and_targets_met():
+    run = _make_run()
+    run.optimization_result = OptimizationResult(
+        status="ok",
+        initial_loss=10.0,
+        best_loss=1.0,
+        best_params={"QF.k1_1_per_m2": 1.5, "QD.k1_1_per_m2": -1.5},
+        iterations=[],
+        total_iterations=20,
+    )
+    # Target β=3, achieved β=3.1 → within ±20%
+    run.tuned_simulation = SimulationResult(
+        status="ok",
+        incoming=_twiss(10.0),
+        outgoing=_twiss(3.1),
+        per_element=[_twiss(10.0)],
+        total_length_m=0.4,
+    )
+
+    status, reason = _evaluate_run_quality(run, error=None)
+
+    assert status == "ok"
+    assert "improved" in reason.lower()
+
+
+def test_finalize_run_marks_partial_runs_replan_recommended(tmp_path, monkeypatch):
+    """The V3 autonomous-loop hook: any 'partial' run must surface
+    replan_recommended=True so the outer loop knows to iterate."""
+    monkeypatch.setattr(server_module, "_runs_dir", tmp_path)
+    run = _make_run()
+    _save_artifact(run, "prompt.txt", "x")
+    run.optimization_result = OptimizationResult(
+        status="ok",
+        initial_loss=10.0,
+        best_loss=10.0,  # 0% improvement → partial
+        best_params={"QF.k1_1_per_m2": 1.0, "QD.k1_1_per_m2": -1.0},
+        iterations=[],
+        total_iterations=20,
+    )
+    run.tuned_simulation = SimulationResult(
+        status="ok",
+        incoming=_twiss(),
+        outgoing=_twiss(),
+        per_element=[_twiss()],
+        total_length_m=0.4,
+    )
+
+    _finalize_run(run, error=None)
+
+    result = __import__("json").loads(
+        (tmp_path / run.run_id / "result.json").read_text()
+    )
+    assert result["status"] == "partial"
+    assert result["replan_recommended"] is True
+
+
 def test_save_and_finalize_writes_result_index_with_artifact_pointers(
     tmp_path, monkeypatch
 ):
@@ -177,7 +287,11 @@ def test_save_and_finalize_writes_result_index_with_artifact_pointers(
     assert (run_dir / "prompt.txt").read_text() == "test prompt"
     result = __import__("json").loads((run_dir / "result.json").read_text())
     assert result["id"] == run.run_id
-    assert result["status"] == "ok"
+    # No optimization_result was set on this fixture, so the honest signal is
+    # "incomplete" — sim ran but the BO step that actually delivers value
+    # never executed.
+    assert result["status"] == "incomplete"
+    assert "optimization" in result["quality_reason"].lower()
     assert result["prompt"] == "x"
     assert result["error"] is None
     assert set(result["artifacts"]) == {
@@ -189,13 +303,10 @@ def test_save_and_finalize_writes_result_index_with_artifact_pointers(
 
 
 def test_finalize_run_skips_persistence_for_parse_only_runs(tmp_path, monkeypatch):
-    # Parse-only runs (Run clicked, Confirm not clicked) shouldn't pollute
-    # Past Runs. _make_run() sets confirmed_requirements by default, so clear
-    # it to simulate the parse-only state.
     monkeypatch.setattr(server_module, "_runs_dir", tmp_path)
     run = _make_run()
     run.confirmed_requirements = None
-    run.parsed_requirements = run.confirmed_requirements  # already None too
+    run.parsed_requirements = run.confirmed_requirements
     _save_artifact(run, "prompt.txt", "x")
 
     _finalize_run(run, error=None)
@@ -290,8 +401,6 @@ def test_sparse_eval_step_produces_verdict_even_when_infeasible(tmp_path, monkey
 
     proceed = _sparse_eval_step(run)
 
-    # _sparse_eval_step now returns True iff a verdict was produced; the
-    # feasible-vs-infeasible decision belongs to _design_loop.
     assert proceed is True
     assert run.sparse_verdict is not None and not run.sparse_verdict.feasible
     assert run.sparse_eval_result is not None
@@ -368,7 +477,7 @@ def _install_design_loop_stubs(
 
     sim_call_index = {"i": 0}
 
-    def fake_sim(beam, lattice):
+    def fake_sim(beam, lattice, *, seed=0, num_particles=2000):
         i = sim_call_index["i"]
         sim_call_index["i"] += 1
         status = sim_statuses[min(i, len(sim_statuses) - 1)]
@@ -517,12 +626,12 @@ def test_design_loop_exhausts_retries_and_returns_false(tmp_path, monkeypatch):
     run = _make_run()
     run.lattice_design = None
     run.simulation_result = None
-    run.max_retries = 2  # cap at 3 total attempts so this test stays fast
+    run.max_retries = 2
 
     proceed = _design_loop(run)
 
     assert proceed is False
-    assert len(run.retry_history) == 3  # every attempt is recorded now
+    assert len(run.retry_history) == 3
     assert run.sparse_verdict is not None and not run.sparse_verdict.feasible
 
 
@@ -591,10 +700,6 @@ def test_design_loop_keeps_looking_when_feasible_verdict_asks_for_alternatives(
 def test_design_loop_pushes_candidate_history_final_even_when_planner_crashes_mid_iteration(
     tmp_path, monkeypatch
 ):
-    # Attempt 1 succeeds (records itself), attempt 2's planner LLM call raises.
-    # The finally-block backstop must still push candidate_history_final so the
-    # frontend can hide the retry banner instead of getting stuck on
-    # "Attempt 2 of 25".
     call_count = {"i": 0}
 
     def planner_then_crash(*args, **kwargs):
@@ -646,9 +751,6 @@ def test_design_loop_pushes_candidate_history_final_even_when_planner_crashes_mi
 def test_design_loop_winner_is_lowest_sparse_loss_not_latest_attempt(
     tmp_path, monkeypatch
 ):
-    # Attempt 2 has the best sparse loss (0.1); attempt 3 ends the loop with
-    # a worse loss (3.0). The winner — and the lattice handed to full
-    # optimization — must be attempt 2's lattice ("B"), not attempt 3's ("C").
     _install_design_loop_stubs(
         monkeypatch,
         tmp_path,
@@ -673,19 +775,18 @@ def test_design_loop_winner_is_lowest_sparse_loss_not_latest_attempt(
             ),
         ],
         sparse_losses_per_attempt=[
-            [10.0, 8.0, 6.0, 5.0, 4.0, 3.0],  # attempt 1 best 3.0
-            [5.0, 3.0, 1.5, 0.8, 0.3, 0.1],  # attempt 2 best 0.1 ← winner
-            [10.0, 8.0, 6.0, 5.0, 4.0, 3.0],  # attempt 3 best 3.0
+            [10.0, 8.0, 6.0, 5.0, 4.0, 3.0],
+            [5.0, 3.0, 1.5, 0.8, 0.3, 0.1],
+            [10.0, 8.0, 6.0, 5.0, 4.0, 3.0],
         ],
     )
     run = _make_run()
     run.lattice_design = None
     run.simulation_result = None
-    # With the no-improvement cap (B) on the default value of 4, attempt 3's
-    # auto-synthesized verdict (judge skipped via E because 3.0 > 1.2×0.1)
-    # would keep the loop alive past the test's provided lattices. Drop the
-    # streak cap to 1 so the loop terminates on the first non-improving
-    # attempt — that's exactly when the winner-selection check is meaningful.
+    # Drop the no-improvement streak cap to 1 so the loop terminates on the
+    # first non-improving attempt — otherwise the synthesized verdict for
+    # attempt 3 (judge skipped because 3.0 > 1.2× best 0.1) would keep the
+    # loop alive past the test's provided lattices.
     run.max_no_improvement_streak = 1
 
     proceed = _design_loop(run)
@@ -696,9 +797,7 @@ def test_design_loop_winner_is_lowest_sparse_loss_not_latest_attempt(
     assert run.best_sparse_loss == pytest.approx(0.1)
     # The optimization problem must reflect the WINNING lattice's variables,
     # not the last-iterated lattice's — otherwise the full optimizer would
-    # tune knobs that don't exist on the displayed lattice and make zero
-    # progress. With Quadrupole-only lattices the keys are derived from
-    # element name, so winner B's variables exist.
+    # tune knobs that don't exist on the displayed lattice.
     assert run.optimization_problem is not None
     winner_element_names = {el.name for el in run.lattice_design.elements}
     variable_element_names = {
@@ -708,15 +807,10 @@ def test_design_loop_winner_is_lowest_sparse_loss_not_latest_attempt(
 
 
 def test_design_loop_skips_judge_for_clearly_worse_attempts(tmp_path, monkeypatch):
-    """E: the LLM judge isn't called for attempts whose sparse loss is
-    materially worse than the best-so-far (the threshold is 1.2× best).
-    A synthesized verdict keeps the loop alive without burning an LLM call
-    on an obvious loser. The no-improvement cap is what eventually stops it."""
     judge_calls: list[dict] = []
 
     def counting_judge(**kwargs):
         judge_calls.append(kwargs)
-        # First attempt: feasible, want to keep exploring.
         return SparseVerdict(
             feasible=True,
             reason="ok",
@@ -735,7 +829,7 @@ def test_design_loop_skips_judge_for_clearly_worse_attempts(tmp_path, monkeypatc
 
     sim_call_idx = {"i": 0}
 
-    def fake_sim(beam, lattice):
+    def fake_sim(beam, lattice, *, seed=0, num_particles=2000):
         sim_call_idx["i"] += 1
         return SimulationResult(
             status="ok",
@@ -747,8 +841,6 @@ def test_design_loop_skips_judge_for_clearly_worse_attempts(tmp_path, monkeypatc
 
     monkeypatch.setattr(server_module, "simulate_design", fake_sim)
 
-    # Attempt 1: sparse_best_loss=10 (becomes baseline).
-    # Attempts 2..: sparse_best_loss=100 (way worse → judge skipped).
     sparse_call = {"i": 0}
 
     def fake_run_optimization(**kwargs):
@@ -762,15 +854,12 @@ def test_design_loop_skips_judge_for_clearly_worse_attempts(tmp_path, monkeypatc
     run = _make_run()
     run.lattice_design = None
     run.simulation_result = None
-    run.max_no_improvement_streak = 3  # exits after 1 good + 3 losers
+    run.max_no_improvement_streak = 3
 
     _design_loop(run)
 
-    # Judge should have been called exactly ONCE — for the first (baseline)
-    # attempt. The subsequent non-contender attempts got synthesized verdicts.
     assert len(judge_calls) == 1
-    assert len(run.retry_history) == 4  # 1 good + 3 no-improves
-    # The non-contender attempts carry the synthesized reason.
+    assert len(run.retry_history) == 4
     for a in run.retry_history[1:]:
         assert "judge LLM skipped" in a.verdict_reason
 
@@ -778,8 +867,6 @@ def test_design_loop_skips_judge_for_clearly_worse_attempts(tmp_path, monkeypatc
 def test_design_loop_exits_on_no_improvement_streak_even_when_llm_says_retry(
     tmp_path, monkeypatch
 ):
-    """B: the deterministic no-improvement cap fires even if the LLM keeps
-    saying should_retry=True forever."""
     monkeypatch.setattr(server_module, "_runs_dir", tmp_path)
     monkeypatch.setattr(server_module, "resolve_report_llm_config", lambda: object())
     monkeypatch.setattr(
@@ -798,7 +885,7 @@ def test_design_loop_exits_on_no_improvement_streak_even_when_llm_says_retry(
         lambda *args, **kwargs: (_make_quad_lattice("L", 1.0), []),
     )
 
-    def fake_sim(beam, lattice):
+    def fake_sim(beam, lattice, *, seed=0, num_particles=2000):
         return SimulationResult(
             status="ok",
             incoming=_twiss(),
@@ -808,8 +895,8 @@ def test_design_loop_exits_on_no_improvement_streak_even_when_llm_says_retry(
         )
 
     monkeypatch.setattr(server_module, "simulate_design", fake_sim)
-    # All attempts produce IDENTICAL sparse loss so none improves on the
-    # baseline. The cap should fire even though every verdict says retry.
+    # All attempts produce identical sparse loss so none improves on the
+    # baseline; the cap should fire even though every verdict says retry.
     monkeypatch.setattr(
         server_module,
         "run_optimization",
@@ -823,7 +910,6 @@ def test_design_loop_exits_on_no_improvement_streak_even_when_llm_says_retry(
 
     _design_loop(run)
 
-    # 1 baseline attempt + 3 no-improves = 4 total before cap fires.
     assert len(run.retry_history) == 4
 
 
@@ -890,3 +976,92 @@ def test_emit_best_solution_re_simulates_with_tuned_params():
     assert qf.gradient_T_per_m is not None
     assert run.tuned_simulation is not None
     assert run.tuned_simulation.status == "ok"
+    # No sextupoles and no chromaticity target — gate should keep us from
+    # paying the 3x tracking cost.
+    assert run.tuned_chromaticity is None
+
+
+def test_emit_best_solution_includes_chromaticity_when_target_set():
+    pytest.importorskip("cheetah")
+    run = _make_run()
+    run.confirmed_requirements = run.confirmed_requirements.model_copy(
+        update={
+            "target": TargetTwiss(
+                beta_x_m=3.0, beta_y_m=3.0, chromaticity_x=0.0, chromaticity_y=0.0
+            )
+        }
+    )
+    result = OptimizationResult(
+        status="ok",
+        initial_loss=10.0,
+        best_loss=1.0,
+        best_params={"QF.k1_1_per_m2": 1.5, "QD.k1_1_per_m2": -1.5},
+        iterations=[],
+        total_iterations=0,
+    )
+
+    _emit_best_solution(run, result)
+
+    assert run.tuned_chromaticity is not None
+    assert run.tuned_chromaticity.well_defined is True
+
+
+def test_design_loop_continues_when_judge_llm_errors_midway(tmp_path, monkeypatch):
+    """A transient verdict-LLM error on attempt 2 should NOT end the whole
+    design loop. Without this fix one flaky judge call costs the user every
+    subsequent topology — they get a winner from attempt 1 only."""
+    monkeypatch.setattr(server_module, "_runs_dir", tmp_path)
+    monkeypatch.setattr(server_module, "resolve_report_llm_config", lambda: object())
+    monkeypatch.setattr(
+        server_module,
+        "design_lattice_with_constraint_retry",
+        lambda *args, **kwargs: (_make_quad_lattice("L", 1.0), []),
+    )
+
+    def fake_sim(beam, lattice, *, seed=0, num_particles=2000):
+        return SimulationResult(
+            status="ok",
+            incoming=_twiss(),
+            outgoing=_twiss(),
+            per_element=[_twiss()],
+            total_length_m=0.4,
+        )
+
+    monkeypatch.setattr(server_module, "simulate_design", fake_sim)
+    monkeypatch.setattr(
+        server_module,
+        "run_optimization",
+        lambda **kwargs: _stub_sparse_result([10.0, 8.0, 6.0, 4.0, 2.0, 1.0]),
+    )
+
+    verdict_call = {"i": 0}
+
+    def flaky_judge(**kwargs):
+        verdict_call["i"] += 1
+        if verdict_call["i"] == 2:
+            raise RuntimeError("simulated LLM timeout on the 2nd judge call")
+        return SparseVerdict(
+            feasible=True, reason="ok", confidence="medium", should_retry=True
+        )
+
+    monkeypatch.setattr(server_module, "judge_sparse_eval", flaky_judge)
+
+    run = _make_run()
+    run.lattice_design = None
+    run.simulation_result = None
+    run.max_no_improvement_streak = 5
+    run.max_retries = 3
+
+    proceed = _design_loop(run)
+
+    assert proceed is True
+    assert len(run.retry_history) >= 3, (
+        f"loop should have kept trying after the flaky judge call, "
+        f"got {len(run.retry_history)} attempts"
+    )
+    placeholder = next(
+        (a for a in run.retry_history if "Verdict LLM call failed" in a.verdict_reason),
+        None,
+    )
+    assert placeholder is not None
+    assert placeholder.verdict_confidence == "low"

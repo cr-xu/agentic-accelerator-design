@@ -7,6 +7,8 @@ import re
 from collections.abc import Callable
 from typing import Any
 
+from pydantic import ValidationError
+
 from .config import LLMRuntimeConfig
 from .models import LatticeDesign, ParsedRequirements, RetryAttempt
 from .simulation import MissingDependencyError
@@ -50,6 +52,12 @@ _SYSTEM_PROMPT = (
     "HorizontalCorrector/VerticalCorrector.angle_rad (angle_rad_min, _max); "
     "Cavity.voltage_V (voltage_V_min, _max) and Cavity.phase_rad (phase_rad_min, _max). "
     "Any initial value you set must lie inside any bounds you emit. "
+    "SEXTUPOLE PLACEMENT — Sextupoles correct chromaticity only where the "
+    "horizontal dispersion η_x is non-zero (the kick scales as k2·η_x·δp/p). "
+    "Place Sextupoles AFTER a Dipole or inside a known dispersive section. "
+    "A Sextupole sitting in a drift-only region or before any bend has no "
+    "effect on chromaticity and the optimizer will drop its k2 from the "
+    "BO variable set with a visible warning. "
     "USER-SPECIFIED CONSTRAINTS — if the user's notes.lattice text names an "
     "EXACT element count (e.g. 'exactly two quadrupoles', 'use 3 dipoles'), a "
     "FORBIDDEN kind (e.g. 'no dipoles', 'without sextupoles'), an EXCLUSIVE "
@@ -73,11 +81,6 @@ def design_lattice(
     completion_client: CompletionClient | None = None,
     prior_attempts: list[RetryAttempt] | None = None,
 ) -> LatticeDesign:
-    """Generate a validated LatticeDesign from parsed requirements via LiteLLM.
-
-    When `prior_attempts` is non-empty, the user prompt also includes each
-    failed attempt and its failure reason, and instructs the model to produce
-    a meaningfully different topology rather than tweaking strengths."""
     client = completion_client or _load_litellm_completion()
     user_prompt = (
         _build_retry_prompt(requirements, prior_attempts)
@@ -142,8 +145,6 @@ _NUMBER_WORDS = {
     "ten": 10,
 }
 
-# Maps user-facing phrasing to internal element-kind discriminators. Plurals
-# are stripped before lookup so "quadrupoles" matches "quadrupole".
 _KIND_ALIASES = {
     "quadrupole": "quadrupole",
     "quad": "quadrupole",
@@ -169,26 +170,18 @@ _KIND_ALIASES = {
     "corrector": "_any_corrector",
 }
 
-# Named topologies expand to required minimum element-count signatures.
-# These are MINIMUMS — a "triplet" requires at least 3 quadrupoles, but the
-# planner can add drifts, BPMs, markers, etc. on top.
+# Named topologies expand to minimum element counts; planner may add drifts,
+# BPMs, markers on top.
 _TOPOLOGY_SIGNATURES = {
     "triplet": {"quadrupole": 3},
     "doublet": {"quadrupole": 2},
-    "fodo": {"quadrupole": 2},  # one F + one D
+    "fodo": {"quadrupole": 2},
     "chicane": {"dipole": 4},
 }
 
 
 def extract_lattice_constraints(notes_lattice: str | None) -> dict:
-    """Parse user's free-form notes.lattice for hard structural constraints.
-
-    Returns a dict with three optional keys:
-      exact_counts: {kind -> int} — element must appear EXACTLY this many times
-      forbidden_kinds: list[kind] — element must NOT appear at all
-      min_counts: {kind -> int} — element must appear AT LEAST this many times
-                                  (used for named topologies like 'triplet')
-    """
+    """Parse free-form notes.lattice into exact_counts / forbidden_kinds / min_counts."""
     if not notes_lattice:
         return {}
     text = notes_lattice.lower()
@@ -198,7 +191,6 @@ def extract_lattice_constraints(notes_lattice: str | None) -> dict:
 
     digits = r"(\d+|one|two|three|four|five|six|seven|eight|nine|ten)"
     kinds_pattern = r"([a-z][a-z\- ]*?)"
-    # "(?:exactly )? <N> <kind>s?" → exact_counts
     for match in re.finditer(rf"(?:exactly\s+)?{digits}\s+{kinds_pattern}s?\b", text):
         n_str, kind_str = match.group(1), match.group(2).strip()
         n = int(n_str) if n_str.isdigit() else _NUMBER_WORDS.get(n_str)
@@ -207,10 +199,8 @@ def extract_lattice_constraints(notes_lattice: str | None) -> dict:
         kind = _KIND_ALIASES.get(kind_str.rstrip("s"))
         if kind is None or kind.startswith("_"):
             continue
-        # Prefer the most explicit count for this kind — "exactly N" wins.
         exact_counts[kind] = n
 
-    # "no <kind>", "without <kind>", "use only <kinds>"
     for match in re.finditer(r"\bno\s+([a-z][a-z\- ]+?)s?\b", text):
         kind = _KIND_ALIASES.get(match.group(1).strip().rstrip("s"))
         if kind is not None and not kind.startswith("_"):
@@ -220,7 +210,6 @@ def extract_lattice_constraints(notes_lattice: str | None) -> dict:
         if kind is not None and not kind.startswith("_"):
             forbidden.append(kind)
 
-    # Named topologies (triplet, doublet, FODO, chicane) → min counts
     for topology, signature in _TOPOLOGY_SIGNATURES.items():
         if re.search(rf"\b{topology}\b", text):
             for kind, count in signature.items():
@@ -239,7 +228,6 @@ def extract_lattice_constraints(notes_lattice: str | None) -> dict:
 def check_lattice_against_constraints(
     lattice: LatticeDesign, constraints: dict
 ) -> list[str]:
-    """Return a list of human-readable violation messages, or [] if compliant."""
     if not constraints:
         return []
     counts: dict[str, int] = {}
@@ -268,6 +256,64 @@ def check_lattice_against_constraints(
     return violations
 
 
+MAX_VALIDATION_RETRIES = 3
+
+
+def _design_lattice_handling_validation(
+    requirements: ParsedRequirements,
+    config: LLMRuntimeConfig,
+    completion_client: CompletionClient | None,
+    attempts: list[RetryAttempt],
+) -> tuple[LatticeDesign, list[RetryAttempt]]:
+    """Call design_lattice; on Pydantic ValidationError feed the error back to the
+    planner as a synthetic prior attempt and retry. Bounded by MAX_VALIDATION_RETRIES
+    so a persistently-malformed LLM doesn't burn the whole loop.
+
+    Returns the design and the (possibly extended) attempts list. Raises if the
+    planner can't produce a valid LatticeDesign within the retry budget.
+    """
+    working = list(attempts)
+    last_error: ValidationError | None = None
+    for _ in range(MAX_VALIDATION_RETRIES):
+        try:
+            design = design_lattice(
+                requirements,
+                config,
+                completion_client,
+                prior_attempts=working or None,
+            )
+            return design, working
+        except ValidationError as exc:
+            last_error = exc
+            working = working + [_synthetic_attempt_for_validation_error(working, exc)]
+    raise last_error  # type: ignore[misc]
+
+
+def _synthetic_attempt_for_validation_error(
+    prior: list[RetryAttempt], exc: ValidationError
+) -> RetryAttempt:
+    issues = "; ".join(
+        f"{'.'.join(str(p) for p in e['loc'])}: {e['msg']}" for e in exc.errors()
+    )
+    placeholder = LatticeDesign(name="invalid_attempt", elements=[])
+    reason = (
+        "Previous LatticeDesign JSON failed schema validation: "
+        + issues
+        + ". Produce a NEW LatticeDesign that passes validation. Common pitfalls: "
+        "min must be strictly less than max (never equal) for every *_min/_max "
+        "field pair; initial values must lie strictly inside any bounds you set; "
+        "every element kind requires its mandatory strength field (e.g. Sextupole "
+        "needs k2_1_per_m3 OR gradient2_T_per_m2)."
+    )
+    return RetryAttempt(
+        attempt_index=(len(prior) + 1),
+        lattice=placeholder,
+        sim_status="failed",
+        verdict_reason=reason[:800],
+        verdict_confidence="high",
+    )
+
+
 def design_lattice_with_constraint_retry(
     requirements: ParsedRequirements,
     config: LLMRuntimeConfig,
@@ -275,21 +321,18 @@ def design_lattice_with_constraint_retry(
     prior_attempts: list[RetryAttempt] | None = None,
     max_constraint_retries: int = 2,
 ) -> tuple[LatticeDesign, list[str]]:
-    """Design a lattice and re-call the planner up to N times if its output
-    violates hard structural constraints extracted from notes.lattice.
+    """Design a lattice, re-calling the planner up to N times on constraint violations.
 
-    Returns (final_lattice, remaining_violations). If the LLM never produces a
-    compliant lattice after max_constraint_retries+1 tries, the latest lattice
-    is returned with the remaining violations so the caller can decide whether
-    to proceed and warn the user or abort.
+    Returns (final_lattice, remaining_violations) so the caller can decide
+    whether to proceed and warn or abort when violations persist.
     """
     constraints = extract_lattice_constraints(
         requirements.notes.lattice if requirements.notes else None
     )
     attempts: list[RetryAttempt] = list(prior_attempts or [])
 
-    design = design_lattice(
-        requirements, config, completion_client, prior_attempts=attempts or None
+    design, attempts = _design_lattice_handling_validation(
+        requirements, config, completion_client, attempts
     )
     violations = check_lattice_against_constraints(design, constraints)
     if not violations:
@@ -311,8 +354,8 @@ def design_lattice_with_constraint_retry(
             verdict_confidence="high",
         )
         attempts = attempts + [synthetic_prior]
-        design = design_lattice(
-            requirements, config, completion_client, prior_attempts=attempts
+        design, attempts = _design_lattice_handling_validation(
+            requirements, config, completion_client, attempts
         )
         violations = check_lattice_against_constraints(design, constraints)
         if not violations:
@@ -321,7 +364,6 @@ def design_lattice_with_constraint_retry(
 
 
 def _extract_json(text: str) -> dict:
-    """Strip optional ```json fences and parse the rest as JSON."""
     text = text.strip()
     if text.startswith("```"):
         text = text.split("```", 2)[1]
@@ -346,7 +388,7 @@ def _response_text(response: Any) -> str:
 def _load_litellm_completion() -> CompletionClient:
     try:
         from litellm import completion
-    except ImportError as exc:  # pragma: no cover - depends on uv sync.
+    except ImportError as exc:  # pragma: no cover
         raise MissingDependencyError(
             "Lattice design requires `litellm`; run `uv sync`."
         ) from exc

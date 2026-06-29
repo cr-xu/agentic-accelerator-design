@@ -5,7 +5,10 @@ from pydantic import ValidationError
 
 from agentic_accelerator_design.config import LLMRuntimeConfig
 from agentic_accelerator_design.models import ParsedRequirements
-from agentic_accelerator_design.parser import _extract_json, parse_requirements
+from agentic_accelerator_design.parser import (
+    _extract_json,
+    parse_requirements,
+)
 from agentic_accelerator_design.server import _format_validation_error
 
 CONFIG = LLMRuntimeConfig(
@@ -148,3 +151,35 @@ def test_format_validation_error_required_fields():
     msg = _format_validation_error(exc_info.value)
 
     assert "is required" in msg
+
+
+def test_parse_requirements_ignores_legacy_lattice_topology_field():
+    """Old persisted payloads may still carry lattice_topology; Pydantic's default
+    extra='ignore' must drop the field cleanly so old artifacts still parse."""
+    payload = _valid_payload()
+    payload["lattice_topology"] = "ring"
+
+    def fake_completion(**kwargs):
+        return {"choices": [{"message": {"content": json.dumps(payload)}}]}
+
+    reqs = parse_requirements("anything", CONFIG, fake_completion)
+
+    assert not hasattr(reqs, "lattice_topology")
+
+
+def test_parse_requirements_picks_up_chromaticity_target():
+    payload = _valid_payload()
+    payload["target"] = {
+        "beta_x_m": 3.0,
+        "beta_y_m": 3.0,
+        "chromaticity_x": 0.0,
+        "chromaticity_y": 0.0,
+    }
+
+    def fake_completion(**kwargs):
+        return {"choices": [{"message": {"content": json.dumps(payload)}}]}
+
+    reqs = parse_requirements("correct chromaticity to zero", CONFIG, fake_completion)
+
+    assert reqs.target.chromaticity_x == 0.0
+    assert reqs.target.chromaticity_y == 0.0

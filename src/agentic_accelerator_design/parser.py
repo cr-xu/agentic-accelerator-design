@@ -26,7 +26,13 @@ _SYSTEM_PROMPT = (
     "names a count of optimization trials / evaluations / iterations / loops "
     "(e.g. 'run 50 trials', '30 iterations', 'optimize for 100 evaluations'), "
     "set 'optimization_budget' to that integer (minimum 4); otherwise leave it null and "
-    "the system will choose. Return ONLY a JSON object — no markdown fences, "
+    "the system will choose. "
+    "CHROMATICITY TARGETS — if the user mentions chromaticity correction, "
+    "sextupole correction, off-momentum stability, or asks for a chromaticity "
+    "value, set 'target.chromaticity_x' and/or 'target.chromaticity_y' to "
+    "the requested numeric values (commonly 0.0 for full correction). Leave "
+    "them null when the user doesn't ask about chromaticity. "
+    "Return ONLY a JSON object — no markdown fences, "
     "no commentary."
 )
 
@@ -36,7 +42,6 @@ def parse_requirements(
     config: LLMRuntimeConfig,
     completion_client: CompletionClient | None = None,
 ) -> ParsedRequirements:
-    """Parse a natural-language prompt into ParsedRequirements via LiteLLM."""
     client = completion_client or _load_litellm_completion()
     response = client(
         model=config.litellm_model,
@@ -63,7 +68,6 @@ def _build_user_prompt(prompt: str) -> str:
 
 
 def _extract_json(text: str) -> dict:
-    """Strip optional ```json fences and parse the rest as JSON."""
     text = text.strip()
     if text.startswith("```"):
         text = text.split("```", 2)[1]

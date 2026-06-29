@@ -24,11 +24,13 @@ from agentic_accelerator_design.models import (
     TwissPoint,
 )
 from agentic_accelerator_design.optimization import (
+    _compress_for_gp,
     apply_parameters,
     build_optimization_problem,
     build_optimization_spec,
     evaluate_loss,
     problem_to_xopt_vocs,
+    prune_nondispersive_sextupoles,
     run_optimization,
     split_budget,
     suggest_budget,
@@ -201,15 +203,12 @@ def test_build_optimization_problem_blends_one_sided_planner_bound_with_physics(
     problem = build_optimization_problem(lattice, _requirements())
 
     var = problem.variables["QF.k1_1_per_m2"]
-    assert var.lower == 1.0  # planner-supplied
-    assert var.upper == pytest.approx(30.0 / (1.0e9 / 2.99792458e8))  # physics
+    assert var.lower == 1.0
+    assert var.upper == pytest.approx(30.0 / (1.0e9 / 2.99792458e8))
     assert var.bound_source == "physics-default"
 
 
 def test_build_optimization_problem_widens_physics_bounds_to_include_initial():
-    # A 1 GeV electron with a quad initial of k1=50 sits well outside the
-    # physics-default range (~±9); the optimizer should still accept it by
-    # widening the bounds instead of refusing the lattice.
     lattice = LatticeDesign(
         name="L",
         elements=[Quadrupole(name="QF", length_m=0.2, k1_1_per_m2=50.0)],
@@ -223,8 +222,7 @@ def test_build_optimization_problem_widens_physics_bounds_to_include_initial():
 
 
 def test_build_optimization_problem_raises_when_no_field_is_tunable():
-    # Cavity has no physics-default fallback; without planner bounds it stays
-    # fixed. A cavity-only lattice should refuse to optimize.
+    # Cavity has no physics-default fallback; without planner bounds it stays fixed.
     lattice = LatticeDesign(
         name="L",
         elements=[
@@ -477,6 +475,58 @@ def test_evaluate_loss_returns_inf_when_simulation_failed():
     assert math.isinf(evaluate_loss(result, problem, _requirements()))
 
 
+def test_evaluate_loss_chromaticity_path_skips_chrom_when_lattice_omitted():
+    """Without a lattice the chromaticity term must be skipped, not crash."""
+    pytest.importorskip("cheetah")
+    lattice = _two_quad_lattice()
+    target = TargetTwiss(beta_x_m=5.0, beta_y_m=5.0, chromaticity_x=0.0)
+    reqs = _requirements(target=target)
+    problem = build_optimization_problem(lattice, reqs)
+
+    # Perfect-Twiss result so the Twiss term is zero; any non-zero loss would
+    # mean chromaticity was computed despite lattice=None.
+    on_target = SimulationResult(
+        status="ok",
+        incoming=_twiss(5.0, 5.0),
+        outgoing=_twiss(5.0, 5.0),
+        per_element=[_twiss(5.0, 5.0)],
+        total_length_m=1.0,
+    )
+
+    loss = evaluate_loss(on_target, problem, reqs)
+    assert loss == pytest.approx(0.0)
+
+
+def test_evaluate_loss_chromaticity_path_returns_inf_on_unstable_lattice():
+    """A simulation failure must propagate as +inf so BO drops the point."""
+    pytest.importorskip("cheetah")
+    bad_lattice = LatticeDesign(
+        name="bad",
+        elements=[
+            Quadrupole(
+                name="QF",
+                length_m=0.3,
+                k1_1_per_m2=5000.0,
+                k1_1_per_m2_min=-9000.0,
+                k1_1_per_m2_max=9000.0,
+            ),
+            Drift(name="D", length_m=1.0),
+        ],
+    )
+    target = TargetTwiss(beta_x_m=5.0, chromaticity_x=0.0)
+    reqs = _requirements(target=target)
+    problem = build_optimization_problem(bad_lattice, reqs)
+    failed = SimulationResult(
+        status="failed",
+        incoming=_twiss(5.0, 5.0),
+        outgoing=_twiss(float("nan"), float("nan")),
+        per_element=[],
+        total_length_m=0.3,
+        error="diverged",
+    )
+    assert math.isinf(evaluate_loss(failed, problem, reqs, lattice=bad_lattice, seed=7))
+
+
 def test_problem_to_xopt_vocs_round_trip():
     problem = build_optimization_problem(_two_quad_lattice(), _requirements())
 
@@ -557,13 +607,8 @@ def test_run_optimization_finds_lower_loss_than_initial():
 
 
 def test_run_optimization_seed_lands_in_xopt_training_data():
-    """Regression: a 3-quad triplet with physics-default wide bounds + a
-    decent seed used to leave Xopt stuck at the initial loss because the
-    GP never saw the seed (it only saw random_evaluate samples, which at
-    wide bounds often diverge and confuse the noise model). The fix in
-    optimization.py adds the seed to xopt.data before BO. This test asserts
-    the optimizer can actually find improvements from a planner seed when
-    the bounds are wide."""
+    """Regression: with wide physics-default bounds, the planner seed must reach
+    Xopt's training data, otherwise BO stays stuck at the initial loss."""
     lattice = LatticeDesign(
         name="triplet",
         elements=[
@@ -621,10 +666,6 @@ def test_run_optimization_seed_lands_in_xopt_training_data():
 
     assert result.status == "ok"
     assert result.best_loss is not None
-    # The seed loss for this triplet at k1=±1 is ~tens; with the seed in
-    # Xopt's training data and a non-trivial BO budget, the optimizer must
-    # find at least SOME improvement. The buggy behavior was best == initial
-    # to many decimal places.
     assert result.best_loss < result.initial_loss
 
 
@@ -652,6 +693,25 @@ def test_run_optimization_stop_event_breaks_bayes_loop():
     )
 
     assert result.total_iterations < 1 + 2 + 20
+
+
+def test_compress_for_gp_log1p_compresses_cliff_to_gp_range():
+    """Cliff losses (1e8) must compress to a tractable GP scale that doesn't
+    drown the variance among basin samples (0.04). Before the log1p change,
+    handing the GP a raw 1e6 vs a seed of 0.04 made every basin sample look
+    identical to the GP and EI never picked a good acquisition point."""
+    seed = _compress_for_gp(0.04)
+    cliff = _compress_for_gp(1.0e8)
+    inf = _compress_for_gp(float("inf"))
+    nan = _compress_for_gp(float("nan"))
+
+    assert seed == pytest.approx(math.log1p(0.04))
+    assert cliff == pytest.approx(math.log1p(1.0e8))
+    # The cliff-to-seed ratio in log space is bounded; previously it was 25M.
+    assert cliff / seed < 500
+    # Non-finite must collapse to the sentinel — bounded, not 1e30.
+    assert math.isfinite(inf) and inf < 25
+    assert math.isfinite(nan) and nan < 25
 
 
 def test_suggest_budget_scales_with_variable_count():
@@ -715,3 +775,145 @@ def test_parsed_requirements_rejects_nonsense_budget():
     for bad in [0, 3, 1000]:
         with pytest.raises(ValueError):
             ParsedRequirements(summary="x", beam=_beam(), optimization_budget=bad)
+
+
+def _twiss_at(s: float, eta_x: float = 0.0) -> TwissPoint:
+    return TwissPoint(
+        s_m=s,
+        beta_x_m=5.0,
+        alpha_x=0.0,
+        beta_y_m=5.0,
+        alpha_y=0.0,
+        sigma_x_m=1e-4,
+        sigma_y_m=1e-4,
+        energy_eV=1.0e9,
+        dispersion_x_m=eta_x,
+        dispersion_y_m=0.0,
+    )
+
+
+def test_prune_drops_sextupole_in_nondispersive_region():
+    """A sextupole at zero dispersion cannot affect chromaticity, so prune it."""
+    lattice = LatticeDesign(
+        name="x",
+        elements=[
+            Drift(name="D1", length_m=0.5),
+            Quadrupole(
+                name="QF",
+                length_m=0.2,
+                k1_1_per_m2=2.0,
+                k1_1_per_m2_min=-4.0,
+                k1_1_per_m2_max=4.0,
+            ),
+            Drift(name="D2", length_m=0.3),
+            Sextupole(
+                name="SF",
+                length_m=0.2,
+                k2_1_per_m3=5.0,
+                k2_1_per_m3_min=-50.0,
+                k2_1_per_m3_max=50.0,
+            ),
+            Drift(name="D3", length_m=0.5),
+        ],
+    )
+    problem = build_optimization_problem(lattice, _requirements())
+    assert "SF.k2_1_per_m3" in problem.variables
+
+    simulation = SimulationResult(
+        status="ok",
+        incoming=_twiss_at(0.0, eta_x=0.0),
+        outgoing=_twiss_at(1.7, eta_x=0.0),
+        per_element=[_twiss_at(s, eta_x=0.0) for s in (0.0, 0.5, 0.7, 1.0, 1.2, 1.7)],
+        total_length_m=1.7,
+    )
+    pruned = prune_nondispersive_sextupoles(problem, lattice, simulation)
+
+    assert "SF.k2_1_per_m3" not in pruned.variables
+    assert "QF.k1_1_per_m2" in pruned.variables
+    assert "SF.k2_1_per_m3" in pruned.variables_skipped
+    assert "η_x" in pruned.variables_skipped["SF.k2_1_per_m3"]
+
+
+def test_prune_keeps_sextupole_at_dispersive_location():
+    lattice = LatticeDesign(
+        name="x",
+        elements=[
+            Drift(name="D1", length_m=0.5),
+            Sextupole(
+                name="SF",
+                length_m=0.2,
+                k2_1_per_m3=5.0,
+                k2_1_per_m3_min=-50.0,
+                k2_1_per_m3_max=50.0,
+            ),
+            Drift(name="D2", length_m=0.5),
+        ],
+    )
+    problem = build_optimization_problem(lattice, _requirements())
+
+    # 5 cm dispersion at the sextupole — well above the 1 cm threshold.
+    simulation = SimulationResult(
+        status="ok",
+        incoming=_twiss_at(0.0, eta_x=0.0),
+        outgoing=_twiss_at(1.2, eta_x=0.05),
+        per_element=[
+            _twiss_at(0.0, eta_x=0.0),
+            _twiss_at(0.5, eta_x=0.05),
+            _twiss_at(0.7, eta_x=0.05),
+            _twiss_at(1.2, eta_x=0.05),
+        ],
+        total_length_m=1.2,
+    )
+    pruned = prune_nondispersive_sextupoles(problem, lattice, simulation)
+
+    assert "SF.k2_1_per_m3" in pruned.variables
+    assert "SF.k2_1_per_m3" not in pruned.variables_skipped
+
+
+def test_build_optimization_problem_picks_chromaticity_objective_when_targeted():
+    """A chromaticity target must promote the objective to the ξ-aware variant."""
+    lattice = _two_quad_lattice()
+    target = TargetTwiss(beta_x_m=5.0, chromaticity_x=0.0)
+    problem = build_optimization_problem(lattice, _requirements(target=target))
+
+    assert problem.objective == "target_twiss_and_chromaticity_match"
+    assert "ξ_x" in problem.objective_description
+
+
+def test_build_optimization_problem_keeps_plain_twiss_objective_when_no_chromaticity():
+    lattice = _two_quad_lattice()
+    target = TargetTwiss(beta_x_m=5.0)
+    problem = build_optimization_problem(lattice, _requirements(target=target))
+
+    assert problem.objective == "target_twiss_match"
+
+
+def test_prune_refuses_to_empty_variable_list():
+    """Pruning to zero variables would crash downstream callers, so leave them."""
+    lattice = LatticeDesign(
+        name="x",
+        elements=[
+            Drift(name="D1", length_m=0.5),
+            Sextupole(
+                name="SF",
+                length_m=0.2,
+                k2_1_per_m3=5.0,
+                k2_1_per_m3_min=-50.0,
+                k2_1_per_m3_max=50.0,
+            ),
+            Drift(name="D2", length_m=0.5),
+        ],
+    )
+    problem = build_optimization_problem(lattice, _requirements())
+    assert "SF.k2_1_per_m3" in problem.variables
+
+    simulation = SimulationResult(
+        status="ok",
+        incoming=_twiss_at(0.0, eta_x=0.0),
+        outgoing=_twiss_at(1.2, eta_x=0.0),
+        per_element=[_twiss_at(s, eta_x=0.0) for s in (0.0, 0.5, 0.7, 1.2)],
+        total_length_m=1.2,
+    )
+    pruned = prune_nondispersive_sextupoles(problem, lattice, simulation)
+
+    assert "SF.k2_1_per_m3" in pruned.variables

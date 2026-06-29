@@ -20,7 +20,6 @@ SUPPORTED_V1_AGENT_TYPES = {
 
 def validate_v1_agent_types(request: DesignRequest) -> None:
     """Fail clearly when the request asks for an unimplemented agent."""
-
     configured = {
         "planner": request.agents.planner.type,
         "simulation": request.agents.simulation.type,
@@ -42,8 +41,6 @@ def validate_v1_agent_types(request: DesignRequest) -> None:
 
 
 class StaticPlannerAgent(Agent):
-    """Validate fixed-FODO request YAML into a DesignRequest."""
-
     @action
     async def plan(self, request_data: dict) -> dict:
         request = DesignRequest.model_validate(request_data)
@@ -52,8 +49,6 @@ class StaticPlannerAgent(Agent):
 
 
 class CheetahSimulationAgent(Agent):
-    """Create fixed-FODO Cheetah simulation metadata."""
-
     @action
     async def build(self, request_data: dict) -> dict:
         request = DesignRequest.model_validate(request_data)
@@ -62,8 +57,6 @@ class CheetahSimulationAgent(Agent):
 
 
 class OptimizationConfigAgent(Agent):
-    """Create Xopt Expected Improvement configuration."""
-
     @action
     async def build(self, request_data: dict) -> dict:
         request = DesignRequest.model_validate(request_data)
@@ -72,8 +65,6 @@ class OptimizationConfigAgent(Agent):
 
 
 class OptimizationRunnerAgent(Agent):
-    """Run the fixed-FODO Xopt optimization."""
-
     @action
     async def run(
         self,
@@ -89,8 +80,6 @@ class OptimizationRunnerAgent(Agent):
 
 
 class LLMReporterAgent(Agent):
-    """Generate a Markdown report with LiteLLM."""
-
     @action
     async def report(self, result_data: dict) -> str:
         result = ResultRecord.model_validate(result_data)

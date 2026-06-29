@@ -10,7 +10,7 @@ try:  # pragma: no cover - exercised when academy-py is installed.
 except ImportError:  # pragma: no cover - simple local fallback.
 
     class Agent:
-        """Fallback base class for importing agent definitions without Academy."""
+        pass
 
     @overload
     def action(method: F, /) -> F: ...

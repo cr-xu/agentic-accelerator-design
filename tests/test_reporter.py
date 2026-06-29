@@ -2,6 +2,7 @@ import json
 
 import pytest
 
+from agentic_accelerator_design.chromaticity import Chromaticity
 from agentic_accelerator_design.config import LLMRuntimeConfig
 from agentic_accelerator_design.models import (
     BeamInput,
@@ -223,3 +224,93 @@ def test_judge_sparse_eval_strips_json_fences_and_marks_infeasible():
 
     assert verdict.feasible is False
     assert "topology" in verdict.reason
+
+
+def test_generate_report_includes_chromaticity_in_prompt_when_present():
+    requirements, lattice, sim, opt = _v2_inputs()
+    config = LLMRuntimeConfig(
+        model="p/m", provider=None, api_key="k", api_base="https://x/v1"
+    )
+    captured = {}
+
+    def fake(**kwargs):
+        captured["messages"] = kwargs["messages"]
+        return {
+            "choices": [
+                {"message": {"content": json.dumps({"name": "x", "report": "y"})}}
+            ]
+        }
+
+    chrom = Chromaticity(xi_x=-0.7, xi_y=-0.4, well_defined=True)
+    generate_report(
+        requirements, lattice, sim, opt, sim, config, fake, chromaticity=chrom
+    )
+
+    user_msg = captured["messages"][1]["content"]
+    assert "Chromaticity" in user_msg
+    assert "-0.7" in user_msg
+
+
+def test_judge_sparse_eval_receives_chromaticity_in_prompt():
+    requirements, lattice, sim, opt = _v2_inputs()
+    config = LLMRuntimeConfig(
+        model="p/m", provider=None, api_key="k", api_base="https://x/v1"
+    )
+    captured = {}
+
+    def fake(**kwargs):
+        captured["messages"] = kwargs["messages"]
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "feasible": True,
+                                "reason": "ξ converging",
+                                "confidence": "high",
+                            }
+                        )
+                    }
+                }
+            ]
+        }
+
+    chrom = Chromaticity(xi_x=-0.5, xi_y=-0.3, well_defined=True)
+    judge_sparse_eval(requirements, lattice, opt, config, fake, chromaticity=chrom)
+
+    user_msg = captured["messages"][1]["content"]
+    assert "Chromaticity" in user_msg
+    assert "-0.5" in user_msg
+
+
+def test_judge_sparse_eval_marks_unstable_cell_in_prompt():
+    requirements, lattice, sim, opt = _v2_inputs()
+    config = LLMRuntimeConfig(
+        model="p/m", provider=None, api_key="k", api_base="https://x/v1"
+    )
+    captured = {}
+
+    def fake(**kwargs):
+        captured["messages"] = kwargs["messages"]
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "feasible": False,
+                                "reason": "x",
+                                "confidence": "high",
+                            }
+                        )
+                    }
+                }
+            ]
+        }
+
+    bad = Chromaticity(xi_x=None, xi_y=None, well_defined=False)
+    judge_sparse_eval(requirements, lattice, opt, config, fake, chromaticity=bad)
+
+    user_msg = captured["messages"][1]["content"]
+    assert "undefined" in user_msg or "unstable" in user_msg

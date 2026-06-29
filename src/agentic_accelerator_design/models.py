@@ -13,16 +13,12 @@ from pydantic import (
 
 
 class AgentConfig(BaseModel):
-    """Configures one swappable workflow agent."""
-
     model_config = ConfigDict(extra="allow")
 
     type: str
 
 
 class AgentSetConfig(BaseModel):
-    """Agent selection for the v1 workflow."""
-
     planner: AgentConfig = Field(
         default_factory=lambda: AgentConfig(type="static_fodo")
     )
@@ -39,8 +35,6 @@ class AgentSetConfig(BaseModel):
 
 
 class TwissPlane(BaseModel):
-    """Twiss parameters for one plane (x or y)."""
-
     beta_m: PositiveFloat
     alpha: float = 0.0
     dispersion_m: float = 0.0
@@ -48,8 +42,6 @@ class TwissPlane(BaseModel):
 
 
 class BeamInput(BaseModel):
-    """Incoming beam definition captured from parsed design requirements."""
-
     particle: Literal["proton", "electron", "positron"] = "proton"
     energy_eV: PositiveFloat
     energy_spread: float = 0.0  # sigma_E / E, relative
@@ -70,19 +62,20 @@ class TargetTwiss(BaseModel):
     alpha_y: float | None = None
     dispersion_x_m: float | None = None
     dispersion_y_m: float | None = None
+    # When set, the loss includes a chromaticity term (chromatic beta-beat
+    # slope) so the optimizer can drive sextupoles to satisfy it. 0.0 means
+    # full correction.
+    chromaticity_x: float | None = None
+    chromaticity_y: float | None = None
 
 
 class NotesBundle(BaseModel):
-    """Free-form prose channels the parser fills with what doesn't fit structured fields."""
-
     beam: str | None = None
     lattice: str | None = None
     goal: str | None = None
 
 
 class TwissPoint(BaseModel):
-    """Beam Twiss + envelope at one longitudinal position."""
-
     s_m: float
     beta_x_m: float
     alpha_x: float
@@ -91,11 +84,13 @@ class TwissPoint(BaseModel):
     sigma_x_m: float
     sigma_y_m: float
     energy_eV: float
+    # Defaulted so artifacts written before per-element dispersion existed
+    # still deserialize.
+    dispersion_x_m: float = 0.0
+    dispersion_y_m: float = 0.0
 
 
 class SimulationResult(BaseModel):
-    """Outcome of tracking the incoming beam through a LatticeDesign."""
-
     status: Literal["ok", "failed"]
     incoming: TwissPoint
     outgoing: TwissPoint
@@ -106,8 +101,6 @@ class SimulationResult(BaseModel):
 
 
 class ParsedRequirements(BaseModel):
-    """Natural-language design intent parsed into structured fields."""
-
     summary: str
     beam: BeamInput
     target: TargetTwiss | None = None
@@ -122,11 +115,7 @@ def _check_bounds_consistency(
     lower: float | None,
     upper: float | None,
 ) -> None:
-    """Validate planner-supplied optimization bounds for one field.
-
-    Both bounds are optional and may be supplied independently. The initial
-    value (if set) must lie inside whichever bounds are present.
-    """
+    """Each bound is optional; the value (if set) must lie inside whichever are present."""
     if lower is not None and upper is not None and lower >= upper:
         raise ValueError(
             f"{field_name}_min must be strictly less than {field_name}_max"
@@ -332,11 +321,17 @@ class LatticeDesign(BaseModel):
 
 
 class OptimizationProblem(BaseModel):
-    """Search-space + objective derived from a LatticeDesign and ParsedRequirements."""
-
     variables: dict[str, "DesignVariable"]
-    objective: Literal["target_twiss_match", "minimize_final_beta_sum"]
+    objective: Literal[
+        "target_twiss_match",
+        "minimize_final_beta_sum",
+        "target_twiss_and_chromaticity_match",
+    ]
     objective_description: str
+    # Variables the planner emitted that were deliberately removed from BO,
+    # mapped to the human-readable reason (e.g. sextupoles whose chromatic
+    # kick is zero by construction because η_x ≈ 0 at the element).
+    variables_skipped: dict[str, str] = Field(default_factory=dict)
 
     @property
     def initial_point(self) -> dict[str, float]:
@@ -353,8 +348,6 @@ class OptimizationIteration(BaseModel):
 
 
 class OptimizationResult(BaseModel):
-    """Outcome of running Xopt over an OptimizationProblem."""
-
     status: Literal["ok", "failed"]
     initial_loss: float | None
     best_loss: float | None
@@ -365,15 +358,12 @@ class OptimizationResult(BaseModel):
 
 
 class ReportOutput(BaseModel):
-    """LLM-generated run summary: a short name for the Past Runs list and a Markdown report for the Results card."""
-
     name: str = Field(min_length=1, max_length=80)
     report: str
 
 
 class SparseVerdict(BaseModel):
-    """LLM judgement of whether a lattice can be optimized to the user's goal,
-    based on a sparse pre-evaluation pass."""
+    """LLM judgement of whether a lattice can be optimized to the user's goal."""
 
     feasible: bool
     reason: str = Field(min_length=1, max_length=600)
@@ -382,13 +372,7 @@ class SparseVerdict(BaseModel):
 
 
 class RetryAttempt(BaseModel):
-    """One design attempt captured during the outer loop.
-
-    Records every attempt the planner produced — both infeasible ones that
-    triggered a re-plan and feasible ones that the LLM asked to iterate past
-    in search of a better topology. The winner (lowest sparse_best_loss) is
-    selected from these at the end of the loop.
-    """
+    """One design attempt captured during the outer loop. Winner is the lowest sparse_best_loss."""
 
     attempt_index: int = Field(ge=1)
     lattice: LatticeDesign
@@ -400,8 +384,6 @@ class RetryAttempt(BaseModel):
 
 
 class FodoTemplate(BaseModel):
-    """Fixed FODO lattice geometry for the first demo."""
-
     name: Literal["fixed_fodo"] = "fixed_fodo"
     drift_length_m: PositiveFloat
     quadrupole_length_m: PositiveFloat
@@ -409,8 +391,6 @@ class FodoTemplate(BaseModel):
 
 
 class BeamTwiss(BaseModel):
-    """Incoming beam Twiss parameters."""
-
     beta_x_m: PositiveFloat
     alpha_x: float
     beta_y_m: PositiveFloat
@@ -421,8 +401,6 @@ class BeamTwiss(BaseModel):
 
 
 class DesignVariable(BaseModel):
-    """One scalar optimization variable."""
-
     lower: float
     upper: float
     initial: float
@@ -438,15 +416,11 @@ class DesignVariable(BaseModel):
 
 
 class TargetBeta(BaseModel):
-    """Target final beta functions."""
-
     beta_x_m: PositiveFloat
     beta_y_m: PositiveFloat
 
 
 class OptimizerConfig(BaseModel):
-    """Xopt Bayesian optimization settings."""
-
     generator: Literal["expected_improvement"] = "expected_improvement"
     seed: int = 42
     random_evaluations: int = Field(default=5, ge=1)
@@ -454,8 +428,6 @@ class OptimizerConfig(BaseModel):
 
 
 class DesignRequest(BaseModel):
-    """Validated request consumed by downstream agents."""
-
     agents: AgentSetConfig = Field(default_factory=AgentSetConfig)
     template: FodoTemplate
     beam: BeamTwiss
@@ -491,16 +463,12 @@ class DesignRequest(BaseModel):
 
 
 class SimulationSpec(BaseModel):
-    """Serializable Cheetah simulation metadata."""
-
     template: FodoTemplate
     beam: BeamTwiss
     lattice_metadata: dict[str, Any]
 
 
 class OptimizationSpec(BaseModel):
-    """Serializable Xopt optimization configuration."""
-
     generator: dict[str, Any]
     vocs: dict[str, Any]
     seed: int
@@ -509,8 +477,6 @@ class OptimizationSpec(BaseModel):
 
 
 class RunSpec(BaseModel):
-    """Validated execution bundle for the local Academy demo path."""
-
     backend: Literal["academy_local"] = "academy_local"
     request: DesignRequest
     simulation: SimulationSpec
@@ -518,8 +484,6 @@ class RunSpec(BaseModel):
 
 
 class EvaluationResult(BaseModel):
-    """One evaluated lattice setting."""
-
     qf_k1: float
     qd_k1: float
     beta_x_m: float
@@ -528,8 +492,6 @@ class EvaluationResult(BaseModel):
 
 
 class ResultRecord(BaseModel):
-    """Run result and artifact index."""
-
     status: Literal["success", "failed"]
     initial_loss: float | None = None
     best_loss: float | None = None

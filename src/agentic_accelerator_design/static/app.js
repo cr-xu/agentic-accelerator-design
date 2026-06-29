@@ -80,9 +80,8 @@ function showThinkingFor(step) {
   showSection(sectionId);
   const body = document.getElementById(bodyId);
   if (!body) return;
-  // If the body already has real content (e.g., the prior attempt's chart in
-  // preeval-body), don't overwrite it with a spinner — let the prior data stay
-  // visible until the next attempt's real data starts streaming in.
+  // Preserve prior attempt's real content (e.g. previous chart) until the next
+  // attempt's data starts streaming in, rather than replacing it with a spinner.
   const first = body.firstElementChild;
   const hasRealContent =
     body.children.length > 0 && !(first && first.classList.contains('thinking-placeholder'));
@@ -94,9 +93,8 @@ function showThinkingFor(step) {
 }
 
 function clearThinkingPlaceholders(step) {
-  // Without `step`, clear all placeholders globally (used on reset paths).
-  // With `step`, only clear the placeholder inside that step's body — so a
-  // step-planner thinking-off event doesn't wipe the step-preeval placeholder.
+  // Scoped to one step's body so a thinking-off event from one step doesn't
+  // wipe another step's still-active placeholder. Omit `step` to clear all.
   if (step) {
     const bodyId = STEP_TO_BODY[step];
     const body = bodyId ? document.getElementById(bodyId) : null;
@@ -258,6 +256,7 @@ async function fetchRuns() {
 
 function statusBadge(status) {
   if (status === 'ok' || status === 'success') return '<span class="badge badge-success">Success</span>';
+  if (status === 'partial')                    return '<span class="badge badge-warning">Partial</span>';
   if (status === 'incomplete')                 return '<span class="badge badge-running">Incomplete</span>';
   if (status === 'infeasible')                 return '<span class="badge badge-warning">Infeasible</span>';
   return '<span class="badge badge-failure">Failure</span>';
@@ -292,7 +291,7 @@ function _groupHeaderHTML(group) {
   const promptPreview = group.prompt === '__no_prompt__'
     ? '(no prompt)'
     : group.prompt.length > 100 ? group.prompt.slice(0, 100) + '…' : group.prompt;
-  const latest = group.runs[0]; // sorted by date desc by the server
+  const latest = group.runs[0]; // server returns runs sorted by date desc
   const latestBadge = statusBadge(latest.status);
   const chevron = isExpanded ? '▾' : '▸';
   return `<tr data-group-key="${esc(group.prompt)}" class="run-group-header${isExpanded ? ' expanded' : ''}">
@@ -494,6 +493,10 @@ function hydrateFromRun(data) {
     state.lastSimulation = a.simulation;
   }
 
+  if (a.optimization_problem?.variables_skipped) {
+    state.lastSkippedVariables = a.optimization_problem.variables_skipped;
+  }
+
   if (a.sparse_eval) {
     state.sparseResult = a.sparse_eval;
     state.sparseIterations = a.sparse_eval.iterations || [];
@@ -635,9 +638,6 @@ async function confirmRun() {
   applyMode();
   setRunning(true);
   stepDone('step-parser');
-  // Pre-eval now stands in as the "the pipeline is working" indicator across
-  // the whole design loop — replaces the per-attempt thinking that used to
-  // appear on the Beamline Layout (which only reveals once the winner is in).
   showThinkingFor('step-preeval');
 
   try {
@@ -764,6 +764,16 @@ function connectSSE(runId) {
     state.lastSimulation = JSON.parse(e.data);
   });
 
+  src.addEventListener('chromaticity', e => {
+    state.lastChromaticity = JSON.parse(e.data);
+    renderPreEvalChromaticity(state.lastChromaticity);
+  });
+
+  src.addEventListener('variables_skipped', e => {
+    const data = JSON.parse(e.data);
+    renderSkippedVariables(data.skipped || {});
+  });
+
   src.addEventListener('best_solution', e => {
     const best = JSON.parse(e.data);
     state.lastBestSolution = best;
@@ -846,9 +856,8 @@ function connectSSE(runId) {
   src.addEventListener('retry_attempting', e => {
     const data = JSON.parse(e.data);
     state.retryHistory.push(data.prior);
-    // Keep the prior attempt's chart visible until the next attempt's first
-    // sparse iter actually arrives — the lazy reset happens in the
-    // sparse_eval_iter handler when it sees iter index 0.
+    // Lazy reset: keep prior attempt's chart until the next attempt's first
+    // sparse iter actually arrives (handled in sparse_eval_iter at index 0).
     state.sparseResetPending = true;
     showRetryBanner(data.attempt, data.max_attempts, data.prior);
     renderRetryHistory();
@@ -1488,11 +1497,37 @@ function renderSparseEval({ status }) {
     verdictBlock = `<div class="sim-status">${judging}<span>${iterations.length}${total ? ' / ' + total : ''} evaluations</span></div>`;
   }
 
+  const chromBlock = renderChromaticityBlock(state.lastChromaticity);
+  const skippedBlock = renderSkippedVariablesBlock(state.lastSkippedVariables);
+
   body.innerHTML = `
     ${verdictBlock}
+    ${chromBlock}
+    ${skippedBlock}
     ${renderLossChart(iterations, initialLoss, bestLoss)}
     ${renderOptimizationSummary(initialLoss, bestLoss, iterations.length)}
   `;
+}
+
+function renderPreEvalChromaticity(chrom) {
+  state.lastChromaticity = chrom;
+  renderSparseEval({ status: state.sparseResult ? 'final' : 'live' });
+}
+
+function renderSkippedVariables(skipped) {
+  state.lastSkippedVariables = skipped;
+  renderSparseEval({ status: state.sparseResult ? 'final' : 'live' });
+}
+
+function renderSkippedVariablesBlock(skipped) {
+  if (!skipped || Object.keys(skipped).length === 0) return '';
+  const rows = Object.entries(skipped).map(([name, reason]) =>
+    `<li><code>${esc(name)}</code> — ${esc(reason)}</li>`
+  ).join('');
+  return `<details class="skipped-variables">
+    <summary>${Object.keys(skipped).length} variable(s) skipped by the optimizer</summary>
+    <ul>${rows}</ul>
+  </details>`;
 }
 
 function renderOptimizationSkipped(reason) {
@@ -1634,7 +1669,7 @@ function boundSourceBadge(source) {
   return '';
 }
 
-function renderBestSolution({ tuned_lattice, tuned_simulation, initial_loss, best_loss, best_params }) {
+function renderBestSolution({ tuned_lattice, tuned_simulation, initial_loss, best_loss, best_params, chromaticity }) {
   const body = document.getElementById('best-solution-body');
   const ok = tuned_simulation.status === 'ok';
   const improvement = (Number.isFinite(initial_loss) && Number.isFinite(best_loss) && initial_loss > 0)
@@ -1644,6 +1679,7 @@ function renderBestSolution({ tuned_lattice, tuned_simulation, initial_loss, bes
     ? '<span class="badge badge-success">Re-simulated</span>'
     : '<span class="badge badge-failure">Re-sim failed</span>';
   const improvementText = improvement == null ? '' : ` · ${improvement.toFixed(1)}% loss reduction`;
+  const chromBlock = renderChromaticityBlock(chromaticity);
 
   const elements = tuned_lattice.elements || [];
   const overlay = state.lastSimulation
@@ -1668,11 +1704,24 @@ function renderBestSolution({ tuned_lattice, tuned_simulation, initial_loss, bes
   body.innerHTML = `
     <div class="sim-status">${statusBadge}<span>Loss ${fmtLoss(initial_loss)} → ${fmtLoss(best_loss)}${improvementText}</span></div>
     ${errorBlock}
+    ${chromBlock}
     ${overlay}
     ${compare}
     ${renderBestParamsTable(best_params, state.optimizationProblem)}
     ${perElement}
   `;
+}
+
+function renderChromaticityBlock(chrom) {
+  if (!chrom) return '';
+  if (!chrom.well_defined) {
+    return `<div class="chromaticity-row"><span class="muted">Chromaticity undefined — cell unstable at perturbed momentum.</span></div>`;
+  }
+  const fmt = v => (v == null || !Number.isFinite(v)) ? '—' : (v >= 0 ? '+' : '') + v.toFixed(3);
+  return `<div class="chromaticity-row">
+    <span>ξ_x = <strong>${fmt(chrom.xi_x)}</strong></span>
+    <span>ξ_y = <strong>${fmt(chrom.xi_y)}</strong></span>
+  </div>`;
 }
 
 function renderOverlayBetaPlot(initialPoints, tunedPoints, elements) {
@@ -1834,13 +1883,23 @@ function renderReport({ name, report }) {
     ? (1 - bestLoss / initial) * 100
     : null;
   const iterations = state.optimizationIterations?.length || null;
-  const status = best?.tuned_simulation?.status === 'ok' ? 'success' : (best ? 'partial' : 'none');
+  // Prefer the server's honest quality verdict (BO improvement + targets met)
+  // over the old client-side heuristic (only "did re-sim succeed"). Fall back
+  // to the heuristic when an older artifact lacks quality_status.
+  let status;
+  if (best?.quality_status) {
+    status = best.quality_status;
+  } else {
+    status = best?.tuned_simulation?.status === 'ok' ? 'ok' : (best ? 'partial' : 'none');
+  }
+  const reason = best?.quality_reason || '';
 
   body.innerHTML = `
     <div class="report-hero">
       <div class="report-hero-name">${esc(name || 'Run')}</div>
       ${reportStatusPill(status)}
     </div>
+    ${reason ? `<div class="report-quality-reason muted">${esc(reason)}</div>` : ''}
     ${renderReportStats(initial, bestLoss, reductionPct, iterations)}
     ${renderReportBetaCompare(target, best?.tuned_simulation?.outgoing)}
     ${renderReportTunedParams(best?.best_params, state.optimizationProblem)}
@@ -1849,8 +1908,10 @@ function renderReport({ name, report }) {
 }
 
 function reportStatusPill(status) {
-  if (status === 'success') return '<span class="report-pill report-pill-ok">✓ Success</span>';
-  if (status === 'partial') return '<span class="report-pill report-pill-partial">Partial</span>';
+  if (status === 'ok' || status === 'success') return '<span class="report-pill report-pill-ok">✓ Success</span>';
+  if (status === 'partial')                    return '<span class="report-pill report-pill-partial">Partial</span>';
+  if (status === 'infeasible')                 return '<span class="report-pill report-pill-partial">Infeasible</span>';
+  if (status === 'failed')                     return '<span class="report-pill report-pill-partial">Failed</span>';
   return '';
 }
 
@@ -1984,7 +2045,13 @@ function formatTick(v) {
 }
 
 function collectEdits() {
-  const result = {};
+  // Seed from the parsed payload so fields the form doesn't render
+  // (e.g. chromaticity_x/y) survive the round-trip. Otherwise the parser
+  // sets them but the user's Confirm strips them, and the optimizer
+  // silently runs without them.
+  const result = state.lastRequirements
+    ? JSON.parse(JSON.stringify(state.lastRequirements))
+    : {};
   document.querySelectorAll('#requirements-body [data-path]').forEach(el => {
     const path = el.dataset.path;
     const type = el.dataset.type;
@@ -1993,7 +2060,12 @@ function collectEdits() {
       return;
     }
     const raw = el.value.trim();
-    if (raw === '') return;
+    if (raw === '') {
+      // Now that the seed carries values forward, an empty input must
+      // actively clear the seeded value rather than be silently skipped.
+      setByPath(result, path, null);
+      return;
+    }
     if (type === 'number') {
       const num = parseFloat(raw);
       if (Number.isNaN(num)) return;
