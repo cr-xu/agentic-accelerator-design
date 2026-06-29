@@ -400,10 +400,7 @@ def run_optimization(
             params = {k: float(v) for k, v in inputs.items()}
             loss = evaluate_at(params)
             record(params, loss)
-            # Clip divergent/NaN losses to a large-but-finite ceiling so the GP
-            # noise model stays coherent — a huge clamp drowns out variance
-            # among merely-bad samples and prevents EI from locating the basin.
-            return {"loss": float(loss) if math.isfinite(loss) else 1.0e6}
+            return {"loss": _compress_for_gp(loss)}
 
         vocs = VOCS(**problem_to_xopt_vocs(problem))
         generator = ExpectedImprovementGenerator(vocs=vocs)
@@ -413,6 +410,8 @@ def run_optimization(
 
         # Seed Xopt's training data with the planner's initial point — without
         # this the GP starts empty and EI can never locate the seed's basin.
+        # Same log1p compression as evaluator_fn so the seed lives on the same
+        # scale as every other point the GP sees.
         seed_loss_recorded = state["best_loss"]
         if math.isfinite(seed_loss_recorded):
             try:
@@ -420,7 +419,12 @@ def run_optimization(
 
                 xopt.add_data(
                     _pd.DataFrame(
-                        [{**initial_params, "loss": float(seed_loss_recorded)}]
+                        [
+                            {
+                                **initial_params,
+                                "loss": _compress_for_gp(seed_loss_recorded),
+                            }
+                        ]
                     )
                 )
             except Exception:
@@ -492,6 +496,26 @@ def _sanitize_loss(loss: float | None) -> float | None:
     if loss is None:
         return None
     return float(loss) if math.isfinite(loss) else None
+
+
+# Cap so even an inf/NaN sim still lands at a finite, bounded log value (~20).
+# log1p(1e9) ≈ 20.7, log1p(1.0) ≈ 0.69, log1p(0.04) ≈ 0.039 — three decades
+# of useful raw loss compress into a one-decade GP-friendly band.
+_GP_LOSS_SENTINEL = 1.0e9
+
+
+def _compress_for_gp(loss: float) -> float:
+    """Log1p-compress the loss before handing it to the GP.
+
+    Raw losses span 0.01 → 1e8 when the beam blows up at the bounds; that
+    dynamic range destroys the GP's noise model and EI never locates the
+    basin. log1p maps that into ~0.01 → ~18, so cliffs and good samples
+    coexist on the same scale. Non-finite (failed sim) clamps to the
+    sentinel so the GP still sees a definite-bad value.
+    """
+    if not math.isfinite(loss):
+        loss = _GP_LOSS_SENTINEL
+    return math.log1p(max(0.0, float(loss)))
 
 
 def build_optimization_spec(request: DesignRequest) -> OptimizationSpec:

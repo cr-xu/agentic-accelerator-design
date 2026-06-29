@@ -24,6 +24,7 @@ from agentic_accelerator_design.models import (
     TwissPoint,
 )
 from agentic_accelerator_design.optimization import (
+    _compress_for_gp,
     apply_parameters,
     build_optimization_problem,
     build_optimization_spec,
@@ -692,6 +693,25 @@ def test_run_optimization_stop_event_breaks_bayes_loop():
     )
 
     assert result.total_iterations < 1 + 2 + 20
+
+
+def test_compress_for_gp_log1p_compresses_cliff_to_gp_range():
+    """Cliff losses (1e8) must compress to a tractable GP scale that doesn't
+    drown the variance among basin samples (0.04). Before the log1p change,
+    handing the GP a raw 1e6 vs a seed of 0.04 made every basin sample look
+    identical to the GP and EI never picked a good acquisition point."""
+    seed = _compress_for_gp(0.04)
+    cliff = _compress_for_gp(1.0e8)
+    inf = _compress_for_gp(float("inf"))
+    nan = _compress_for_gp(float("nan"))
+
+    assert seed == pytest.approx(math.log1p(0.04))
+    assert cliff == pytest.approx(math.log1p(1.0e8))
+    # The cliff-to-seed ratio in log space is bounded; previously it was 25M.
+    assert cliff / seed < 500
+    # Non-finite must collapse to the sentinel — bounded, not 1e30.
+    assert math.isfinite(inf) and inf < 25
+    assert math.isfinite(nan) and nan < 25
 
 
 def test_suggest_budget_scales_with_variable_count():
