@@ -6,10 +6,7 @@ import os
 from collections.abc import Mapping
 from pathlib import Path
 
-import yaml
 from pydantic import AnyUrl, BaseModel
-
-from .models import DesignRequest
 
 GLOBAL_MODEL_ENV = "AAD_MODEL"
 GLOBAL_PROVIDER_ENV = "AAD_PROVIDER"
@@ -40,18 +37,6 @@ class LLMRuntimeConfig(BaseModel):
     @property
     def litellm_model(self) -> str:
         return format_litellm_model_name(self.provider, self.model)
-
-
-def load_request_yaml(path: Path) -> dict:
-    with path.open("r", encoding="utf-8") as file:
-        data = yaml.safe_load(file)
-    if not isinstance(data, dict):
-        raise ValueError(f"{path} must contain a YAML mapping")
-    return data
-
-
-def parse_design_request(path: Path) -> DesignRequest:
-    return DesignRequest.model_validate(load_request_yaml(path))
 
 
 def load_env_file(path: Path) -> None:

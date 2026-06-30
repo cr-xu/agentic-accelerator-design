@@ -12,28 +12,6 @@ from pydantic import (
 )
 
 
-class AgentConfig(BaseModel):
-    model_config = ConfigDict(extra="allow")
-
-    type: str
-
-
-class AgentSetConfig(BaseModel):
-    planner: AgentConfig = Field(
-        default_factory=lambda: AgentConfig(type="static_fodo")
-    )
-    simulation: AgentConfig = Field(
-        default_factory=lambda: AgentConfig(type="cheetah_static_fodo")
-    )
-    optimization_config: AgentConfig = Field(
-        default_factory=lambda: AgentConfig(type="xopt_expected_improvement")
-    )
-    optimization_runner: AgentConfig = Field(
-        default_factory=lambda: AgentConfig(type="xopt_local")
-    )
-    reporter: AgentConfig = Field(default_factory=lambda: AgentConfig(type="litellm"))
-
-
 class TwissPlane(BaseModel):
     beta_m: PositiveFloat
     alpha: float = 0.0
@@ -445,23 +423,6 @@ class RetryAttempt(BaseModel):
     sparse_best_loss: float | None = None
 
 
-class FodoTemplate(BaseModel):
-    name: Literal["fixed_fodo"] = "fixed_fodo"
-    drift_length_m: PositiveFloat
-    quadrupole_length_m: PositiveFloat
-    final_drift_length_m: PositiveFloat
-
-
-class BeamTwiss(BaseModel):
-    beta_x_m: PositiveFloat
-    alpha_x: float
-    beta_y_m: PositiveFloat
-    alpha_y: float
-    emittance_x_m_rad: PositiveFloat
-    emittance_y_m_rad: PositiveFloat
-    energy_eV: PositiveFloat
-
-
 class DesignVariable(BaseModel):
     lower: float
     upper: float
@@ -477,88 +438,3 @@ class DesignVariable(BaseModel):
         return self
 
 
-class TargetBeta(BaseModel):
-    beta_x_m: PositiveFloat
-    beta_y_m: PositiveFloat
-
-
-class OptimizerConfig(BaseModel):
-    generator: Literal["expected_improvement"] = "expected_improvement"
-    seed: int = 42
-    random_evaluations: int = Field(default=5, ge=1)
-    bayes_evaluations: int = Field(default=20, ge=1)
-
-
-class DesignRequest(BaseModel):
-    agents: AgentSetConfig = Field(default_factory=AgentSetConfig)
-    template: FodoTemplate
-    beam: BeamTwiss
-    variables: dict[str, DesignVariable]
-    target: TargetBeta
-    optimizer: OptimizerConfig
-
-    @field_validator("variables")
-    @classmethod
-    def validate_variable_names(
-        cls,
-        variables: dict[str, DesignVariable],
-    ) -> dict[str, DesignVariable]:
-        expected = {"qf_k1", "qd_k1"}
-        actual = set(variables)
-        if actual != expected:
-            raise ValueError(f"fixed_fodo variables must be exactly {sorted(expected)}")
-        return variables
-
-    @model_validator(mode="after")
-    def validate_fodo_polarity(self) -> "DesignRequest":
-        qf = self.variables["qf_k1"]
-        qd = self.variables["qd_k1"]
-        if qf.lower < 0:
-            raise ValueError("qf_k1 must preserve focusing polarity with lower >= 0")
-        if qd.upper > 0:
-            raise ValueError("qd_k1 must preserve defocusing polarity with upper <= 0")
-        return self
-
-    @property
-    def initial_parameters(self) -> dict[str, float]:
-        return {name: variable.initial for name, variable in self.variables.items()}
-
-
-class SimulationSpec(BaseModel):
-    template: FodoTemplate
-    beam: BeamTwiss
-    lattice_metadata: dict[str, Any]
-
-
-class OptimizationSpec(BaseModel):
-    generator: dict[str, Any]
-    vocs: dict[str, Any]
-    seed: int
-    random_evaluations: int
-    bayes_evaluations: int
-
-
-class RunSpec(BaseModel):
-    backend: Literal["academy_local"] = "academy_local"
-    request: DesignRequest
-    simulation: SimulationSpec
-    optimization: OptimizationSpec
-
-
-class EvaluationResult(BaseModel):
-    qf_k1: float
-    qd_k1: float
-    beta_x_m: float
-    beta_y_m: float
-    beta_loss: float
-
-
-class ResultRecord(BaseModel):
-    status: Literal["success", "failed"]
-    initial_loss: float | None = None
-    best_loss: float | None = None
-    best_parameters: dict[str, float] = Field(default_factory=dict)
-    final_beta: dict[str, float] = Field(default_factory=dict)
-    history: list[dict[str, Any]] = Field(default_factory=list)
-    artifacts: dict[str, str] = Field(default_factory=dict)
-    error: str | None = None
