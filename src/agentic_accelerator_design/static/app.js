@@ -430,7 +430,11 @@ async function loadRun(runId) {
     const res = await fetch(`/api/run/${runId}`);
     if (!res.ok) throw new Error();
     const data = await res.json();
-    toggleRunsPanel();
+    // Only toggle the runs panel if it's open. Without this guard, the
+    // `?autoload=<id>` URL path (which never opened the panel) ends up
+    // toggling it OPEN over the just-hydrated run.
+    const panel = document.getElementById('runs-panel');
+    if (panel && !panel.classList.contains('hidden')) toggleRunsPanel();
     hydrateFromRun(data);
   } catch {
     showError('Could not load run.');
