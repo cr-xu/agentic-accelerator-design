@@ -2085,32 +2085,46 @@ function renderParetoParallelCoords(front, objectiveNames, recommendedIndex) {
   const innerH = H - M.top - M.bottom;
   const axisX = i => M.left + (N === 1 ? innerW / 2 : (i / (N - 1)) * innerW);
 
-  // Per-axis max independently — objectives live on different scales.
-  const maxes = objectiveNames.map(n => {
+  // Per-axis max independently — objectives live on different scales. Switch
+  // each axis to log10(value + 1) when the front's dynamic range on that
+  // axis spans more than 20×, so a single outlier Pareto point with residual
+  // 5000 doesn't squash the recommended point (residual ~1) onto the
+  // baseline. Linear when the spread is mild.
+  const axisScales = objectiveNames.map(n => {
     const vals = front.map(pt => pt.losses?.[n]).filter(Number.isFinite);
-    const m = vals.length ? Math.max(...vals) : 1;
-    return niceCeil(m * 1.05 || 1);
+    if (!vals.length) return { log: false, max: 1 };
+    const max = Math.max(...vals);
+    const min = Math.min(...vals);
+    const log = max > 0 && (max / Math.max(min, 1e-6)) > 20;
+    return log
+      ? { log: true, max: Math.log10(max + 1) }
+      : { log: false, max: niceCeil(max * 1.05 || 1) };
   });
   const yOf = (val, i) => {
     if (!Number.isFinite(val)) return null;
-    const m = maxes[i];
-    return M.top + innerH - (val / Math.max(1e-9, m)) * innerH;
+    const s = axisScales[i];
+    const norm = s.log ? Math.log10(Math.max(val, 0) + 1) : val;
+    return M.top + innerH - (norm / Math.max(1e-9, s.max)) * innerH;
   };
 
   const axes = objectiveNames.map((n, i) => {
     const x = axisX(i).toFixed(1);
     const yTop = M.top.toFixed(1);
     const yBot = (M.top + innerH).toFixed(1);
+    const s = axisScales[i];
+    const topLabel = s.log
+      ? `${formatTick(Math.pow(10, s.max) - 1)}`
+      : `${formatTick(s.max)}`;
+    const scaleHint = s.log ? '<tspan class="pc-axis-scale"> (log)</tspan>' : '';
     return `
       <line class="pc-axis" x1="${x}" x2="${x}" y1="${yTop}" y2="${yBot}"/>
-      <text class="pc-axis-name" x="${x}" y="${(M.top - 14).toFixed(1)}" text-anchor="middle">${esc(n)}</text>
-      <text class="pc-axis-tick" x="${x}" y="${yTop}" text-anchor="middle" dy="-2">${formatTick(maxes[i])}</text>
+      <text class="pc-axis-name" x="${x}" y="${(M.top - 14).toFixed(1)}" text-anchor="middle">${esc(n)}${scaleHint}</text>
+      <text class="pc-axis-tick" x="${x}" y="${yTop}" text-anchor="middle" dy="-2">${topLabel}</text>
       <text class="pc-axis-tick" x="${x}" y="${(M.top + innerH + 12).toFixed(1)}" text-anchor="middle">0</text>
     `;
   }).join('');
 
-  const polylines = front.map((pt, i) => {
-    const isRec = i === recommendedIndex;
+  const renderLine = (pt, i, isRec) => {
     const points = objectiveNames.map((n, k) => {
       const y = yOf(pt.losses?.[n], k);
       if (y == null) return null;
@@ -2118,9 +2132,25 @@ function renderParetoParallelCoords(front, objectiveNames, recommendedIndex) {
     });
     if (points.some(p => p == null)) return '';
     const cls = isRec ? 'pc-line pc-line-recommended' : 'pc-line';
-    const titleParts = objectiveNames.map((n, k) => `${n}=${fmtObj(pt.losses?.[n])}`).join(', ');
+    const titleParts = objectiveNames.map(n => `${n}=${fmtObj(pt.losses?.[n])}`).join(', ');
     return `<polyline class="${cls}" points="${points.join(' ')}"><title>${esc((isRec ? '★ recommended — ' : `point ${i} — `) + titleParts)}</title></polyline>`;
-  }).join('');
+  };
+
+  // Render non-recommended lines first, then the recommended line LAST so it
+  // sits on top of every other polyline in z-order — otherwise it gets
+  // covered by the 23 other lines drawn after it.
+  const others = front
+    .map((pt, i) => (i === recommendedIndex ? '' : renderLine(pt, i, false)))
+    .join('');
+  const rec = recommendedIndex != null && front[recommendedIndex]
+    ? renderLine(front[recommendedIndex], recommendedIndex, true)
+    : '';
+  const polylines = others + rec;
+
+  const anyLog = axisScales.some(s => s.log);
+  const scaleHint = anyLog
+    ? ' Axes flagged (log) use log10 because the Pareto front\'s residuals span more than 20× on that objective.'
+    : '';
 
   return `
     <div class="pareto-plot">
@@ -2129,7 +2159,7 @@ function renderParetoParallelCoords(front, objectiveNames, recommendedIndex) {
         <g class="pc-axes">${axes}</g>
         <g class="pc-lines">${polylines}</g>
       </svg>
-      <div class="pareto-plot-hint">Each polyline is one Pareto design. Lines that cross steeply between two axes mean those objectives conflict; parallel lines mean they're aligned. Lower is better on every axis.</div>
+      <div class="pareto-plot-hint">Each polyline is one Pareto design. Lines that cross steeply between two axes mean those objectives conflict; parallel lines mean they're aligned. Lower is better on every axis.${scaleHint}</div>
     </div>
   `;
 }
