@@ -328,8 +328,8 @@ def scalarize_objectives(losses: dict[str, float] | None) -> float:
 def pick_recommended_point(
     pareto_front: list[ParetoPoint], objective_names: list[str]
 ) -> int | None:
-    """Index of the Pareto point closest to the ideal-zero point under L∞ distance, tie-broken by L1 sum. Returns None for an empty front."""
-    if not pareto_front:
+    """Index of the Pareto point closest to the ideal-zero point under L∞ distance, tie-broken by L1 sum. Returns None for an empty front OR for empty objective_names (Chebyshev is undefined without axes — better to surface "no recommendation" than to crash on max() of an empty sequence)."""
+    if not pareto_front or not objective_names:
         return None
     best_i = 0
     best_key: tuple[float, float] = (float("inf"), float("inf"))
