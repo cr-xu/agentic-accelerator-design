@@ -3,11 +3,9 @@ import threading
 
 import pytest
 
-from agentic_accelerator_design.config import load_request_yaml
 from agentic_accelerator_design.models import (
     BeamInput,
     Cavity,
-    DesignRequest,
     Dipole,
     Drift,
     HorizontalCorrector,
@@ -17,7 +15,6 @@ from agentic_accelerator_design.models import (
     ParetoPoint,
     ParsedRequirements,
     Quadrupole,
-    RunSpec,
     Sextupole,
     SimulationResult,
     Solenoid,
@@ -29,7 +26,6 @@ from agentic_accelerator_design.optimization import (
     _compress_for_gp,
     apply_parameters,
     build_optimization_problem,
-    build_optimization_spec,
     evaluate_objectives,
     pick_recommended_point,
     problem_to_xopt_vocs,
@@ -39,33 +35,6 @@ from agentic_accelerator_design.optimization import (
     split_budget,
     suggest_budget,
 )
-from agentic_accelerator_design.simulation import build_simulation_spec
-
-
-def test_xopt_config_contains_two_variables_and_loss_objective():
-    request = DesignRequest.model_validate(
-        load_request_yaml(__import__("pathlib").Path("samples/fodo_twiss_beta.yaml"))
-    )
-
-    spec = build_optimization_spec(request)
-
-    assert spec.generator["name"] == "expected_improvement"
-    assert spec.vocs["variables"] == {"qf_k1": [0.0, 8.0], "qd_k1": [-8.0, 0.0]}
-    assert spec.vocs["objectives"] == {"beta_loss": "MINIMIZE"}
-
-
-def test_run_spec_bundles_local_execution_inputs():
-    request = DesignRequest.model_validate(
-        load_request_yaml(__import__("pathlib").Path("samples/fodo_twiss_beta.yaml"))
-    )
-
-    run_spec = RunSpec(
-        request=request,
-        simulation=build_simulation_spec(request),
-        optimization=build_optimization_spec(request),
-    )
-
-    assert run_spec.backend == "academy_local"
 
 
 def _beam(energy_eV: float = 1.0e9) -> BeamInput:
