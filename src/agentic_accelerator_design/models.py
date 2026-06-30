@@ -307,9 +307,9 @@ class OptimizationProblem(BaseModel):
     # hypervolume reference point by MOBO when len(objectives) > 1.
     reference_point: dict[str, float]
     objective_description: str
-    # True when only one objective is active OR when MOBO is intentionally
-    # disabled (commit 1 sets this for every problem so the legacy EI path
-    # stays in charge; commit 2 will flip it on multi-objective problems).
+    # True when only one objective is active; run_optimization takes the
+    # legacy ExpectedImprovement path in that case so the one-target run is
+    # bit-for-bit comparable to pre-MOBO behavior.
     single_objective_fallback: bool = True
     # Variables the planner emitted that were deliberately removed from BO,
     # mapped to the human-readable reason (e.g. sextupoles whose chromatic
@@ -361,14 +361,14 @@ class OptimizationIteration(BaseModel):
     # and the LLM judge in sparse-eval. Equals the L∞ (Chebyshev) distance to
     # the ideal-zero point over `losses`. None signals an infeasible point.
     loss: float | None
-    # Per-objective vector; None when infeasible. Always populated on feasible
-    # points so commit 2's MOBO branch and downstream UI can use it.
+    # Per-objective vector; None when infeasible. Always populated on
+    # feasible points so the MOBO branch and downstream UI can use it.
     losses: dict[str, float] | None = None
     is_best_so_far: bool
 
 
 class ParetoPoint(BaseModel):
-    """One non-dominated design from the MOBO front (populated by commit 2)."""
+    """One non-dominated design from the MOBO front."""
 
     params: dict[str, float]
     losses: dict[str, float]
@@ -386,8 +386,7 @@ class OptimizationResult(BaseModel):
     # Per-objective values at the seed and at the recommended point.
     initial_losses: dict[str, float] | None = None
     best_losses: dict[str, float] | None = None
-    # Full Pareto front (single entry in single-objective mode, populated by
-    # commit 2 in MOBO mode).
+    # Full Pareto front; single entry in single-objective mode.
     pareto_front: list[ParetoPoint] = Field(default_factory=list)
     # Index into pareto_front for the deterministically-recommended design.
     recommended_point_index: int | None = None

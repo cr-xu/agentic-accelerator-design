@@ -125,8 +125,8 @@ def build_optimization_problem(
         )
     objectives, description = _select_objectives(requirements.target)
     # Conservative default: a residual of 1.0 already means "100% off-target on
-    # β" or "unit absolute error on α/ξ". Commit 2 will sharpen this from the
-    # actual seed residuals before constructing the MOBO generator.
+    # β" or "unit absolute error on α/ξ". _build_mobo_xopt sharpens this from
+    # the actual seed residuals before constructing the MOBO generator.
     reference_point = {name: 1.0 for name in objectives}
     return OptimizationProblem(
         variables=variables,
