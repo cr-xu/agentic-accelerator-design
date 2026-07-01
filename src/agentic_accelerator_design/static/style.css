@@ -762,6 +762,7 @@ circle.opt-plot-dot    { fill: var(--text-muted); opacity: .55; }
 .badge-failure { background: var(--red-lt);   color: var(--red); }
 .badge-running { background: var(--blue-lt);  color: var(--blue); }
 .badge-warning { background: var(--yellow-lt); color: var(--yellow); }
+.badge-mo      { background: #ede5ff;        color: #5e3eaa; }
 
 .preeval-verdict {
   border: 1px solid var(--border);
@@ -894,3 +895,129 @@ circle.opt-plot-dot    { fill: var(--text-muted); opacity: .55; }
   display: inline-block;
 }
 @keyframes spin { to { transform: rotate(360deg); } }
+
+/* --- Per-objective table (multi-objective + single-objective fallback) ----- */
+
+.obj-block { margin: 14px 0 6px; }
+.obj-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.obj-table th, .obj-table td {
+  padding: 6px 10px;
+  text-align: right;
+  border-bottom: 1px solid var(--bg);
+}
+.obj-table th {
+  font-weight: 600;
+  color: var(--text-muted);
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.obj-table th:first-child, .obj-table td:first-child { text-align: left; }
+.obj-table tbody tr:last-child td { border-bottom: none; }
+.obj-table td code { font-family: ui-monospace, monospace; font-size: 12px; }
+.obj-delta { font-variant-numeric: tabular-nums; font-weight: 600; }
+.obj-delta-better { color: var(--green); }
+.obj-delta-worse  { color: var(--red); }
+.obj-delta-flat   { color: var(--text-muted); }
+.obj-pareto-hint {
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+/* --- Pareto-front visualisations: scatter + parallel coordinates + table -- */
+
+.pareto-plot {
+  margin: 14px 0;
+  padding: 12px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.pareto-plot-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+  margin-bottom: 8px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.pareto-plot-hint {
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+.pareto-plot svg {
+  display: block;
+  /* Fill the card; viewBox + preserveAspectRatio scale labels proportionally
+     so the plot stays readable at any card width and any N-objective layout. */
+  width: 100%;
+  height: auto;
+  font-family: var(--font);
+  font-size: 11px;
+  /* Axis names sit near the SVG edges; let them spill past the viewBox
+     rather than clip when they're longer than half the axis spacing. */
+  overflow: visible;
+}
+
+/* 2D scatter */
+.pareto-grid line { stroke: var(--border); stroke-width: 0.5; stroke-dasharray: 2,3; }
+.pareto-axes line { stroke: var(--text-muted); stroke-width: 1; }
+.pareto-tick-labels text { fill: var(--text-muted); }
+.pareto-axis-label { fill: var(--text); font-weight: 600; font-size: 13px; }
+.pareto-dot { fill: var(--blue); fill-opacity: 0.6; stroke: var(--blue); stroke-width: 1; }
+.pareto-dot:hover { fill-opacity: 1; }
+.pareto-dot-recommended {
+  fill: var(--yellow-lt);
+  stroke: var(--yellow);
+  stroke-width: 2.5;
+  fill-opacity: 1;
+}
+.pareto-ideal circle { fill: var(--green); fill-opacity: 0.9; }
+.pareto-ideal text { fill: var(--green); font-size: 11px; font-weight: 600; }
+
+/* Parallel coordinates */
+.pc-axis { stroke: var(--text-muted); stroke-width: 1; }
+.pc-axis-name { fill: var(--text); font-weight: 600; font-size: 13px; }
+.pc-axis-scale { fill: var(--text-muted); font-weight: 400; font-size: 11px; }
+.pc-axis-tick { fill: var(--text-muted); font-size: 11px; }
+.pc-line {
+  fill: none;
+  stroke: var(--blue);
+  stroke-width: 1.5;
+  stroke-opacity: 0.45;
+}
+.pc-line:hover { stroke-opacity: 1; stroke-width: 2.5; }
+.pc-line-recommended {
+  stroke: var(--yellow);
+  stroke-width: 3;
+  stroke-opacity: 1;
+}
+
+/* All-front detail table */
+.pareto-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  margin-top: 8px;
+}
+.pareto-table th, .pareto-table td {
+  padding: 4px 8px;
+  text-align: right;
+  border-bottom: 1px solid var(--bg);
+}
+.pareto-table th {
+  font-weight: 600;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  font-size: 11px;
+}
+.pareto-table td.pareto-idx, .pareto-table th:first-child { text-align: left; font-variant-numeric: tabular-nums; }
+.pareto-row-recommended { background: var(--yellow-lt); }
+.pareto-row-recommended td { font-weight: 600; }

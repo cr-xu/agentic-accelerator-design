@@ -8,6 +8,7 @@ const state = {
   lastRequirements: null,
   mode: 'edit',
   optimizationProblem: null,
+  optimizationResult: null,
   optimizationIterations: [],
   sparseIterations: [],
   sparseResult: null,
@@ -429,7 +430,11 @@ async function loadRun(runId) {
     const res = await fetch(`/api/run/${runId}`);
     if (!res.ok) throw new Error();
     const data = await res.json();
-    toggleRunsPanel();
+    // Only toggle the runs panel if it's open. Without this guard, the
+    // `?autoload=<id>` URL path (which never opened the panel) ends up
+    // toggling it OPEN over the just-hydrated run.
+    const panel = document.getElementById('runs-panel');
+    if (panel && !panel.classList.contains('hidden')) toggleRunsPanel();
     hydrateFromRun(data);
   } catch {
     showError('Could not load run.');
@@ -455,6 +460,7 @@ function hydrateFromRun(data) {
   STEPS.forEach(stepReset);
   SECTIONS.forEach(s => hideSection(s));
   state.optimizationProblem = null;
+  state.optimizationResult = null;
   state.optimizationIterations = [];
   state.sparseIterations = [];
   state.sparseResult = null;
@@ -518,6 +524,7 @@ function hydrateFromRun(data) {
 
   if (a.optimization) {
     if (a.optimization_problem) state.optimizationProblem = a.optimization_problem;
+    state.optimizationResult = a.optimization;
     state.optimizationIterations = a.optimization.iterations || [];
     renderOptimization({ status: 'final', result: a.optimization });
     showSection('sec-optimization');
@@ -620,6 +627,7 @@ async function editParsed() {
   stepReset('step-best');
   stepReset('step-reporter');
   state.optimizationProblem = null;
+  state.optimizationResult = null;
   state.optimizationIterations = [];
   state.sparseIterations = [];
   state.sparseResult = null;
@@ -682,6 +690,7 @@ function resetUI() {
   clearThinkingPlaceholders();
   state.mode = 'edit';
   state.optimizationProblem = null;
+  state.optimizationResult = null;
   state.optimizationIterations = [];
   state.sparseIterations = [];
   state.sparseResult = null;
@@ -805,6 +814,7 @@ function connectSSE(runId) {
 
   src.addEventListener('optimization_problem', e => {
     state.optimizationProblem = JSON.parse(e.data);
+    state.optimizationResult = null;
     state.optimizationIterations = [];
     renderOptimization({ status: 'running' });
   });
@@ -815,7 +825,8 @@ function connectSSE(runId) {
   });
 
   src.addEventListener('optimization', e => {
-    renderOptimization({ status: 'final', result: JSON.parse(e.data) });
+    state.optimizationResult = JSON.parse(e.data);
+    renderOptimization({ status: 'final', result: state.optimizationResult });
   });
 
   src.addEventListener('optimization_skipped', e => {
@@ -1441,6 +1452,15 @@ function renderOptimization({ status, result }) {
         : '<span class="badge badge-failure">Failed</span>')
     : '<span class="badge badge-running">Running</span>';
 
+  // Multi-objective indicator — visible from the moment the problem arrives so
+  // the user can see "we're optimizing N things at once" before any
+  // iterations land.
+  const objectives = problem?.objectives ? Object.keys(problem.objectives) : (final?.objective_names || []);
+  const isMO = objectives.length >= 2 && !problem?.single_objective_fallback;
+  const moBadge = isMO
+    ? `<span class="badge badge-mo" title="${esc(objectives.join(', '))}">Multi-objective · ${objectives.length} objectives</span>`
+    : '';
+
   const progress = total && iterations.length
     ? `<span class="opt-progress">${iterations.length} / ${total} evaluations</span>`
     : '';
@@ -1453,12 +1473,20 @@ function renderOptimization({ status, result }) {
     ? `<p class="opt-objective"><strong>Objective:</strong> ${esc(problem.objective_description)}</p>`
     : '';
 
+  // Per-objective initial → recommended once the run is final; the live loss
+  // chart already shows the Chebyshev scalar over time, which is the right
+  // single-number summary for the streaming view.
+  const objectiveBlock = (final && final.objective_names && final.best_losses)
+    ? renderObjectiveBlock(final)
+    : '';
+
   body.innerHTML = `
-    <div class="sim-status">${badge}${progress}</div>
+    <div class="sim-status">${badge}${moBadge}${progress}</div>
     ${objective}
     ${errorBlock}
     ${renderLossChart(iterations, initialLoss, bestLoss)}
     ${renderOptimizationSummary(initialLoss, bestLoss, iterations.length)}
+    ${objectiveBlock}
     ${renderVariableTable(problem, bestParams)}
   `;
 }
@@ -1669,7 +1697,12 @@ function boundSourceBadge(source) {
   return '';
 }
 
-function renderBestSolution({ tuned_lattice, tuned_simulation, initial_loss, best_loss, best_params, chromaticity }) {
+function renderBestSolution(payload) {
+  const {
+    tuned_lattice, tuned_simulation, initial_loss, best_loss, best_params,
+    chromaticity, objective_names, initial_losses, best_losses,
+    recommended_point_index, pareto_front_size,
+  } = payload;
   const body = document.getElementById('best-solution-body');
   const ok = tuned_simulation.status === 'ok';
   const improvement = (Number.isFinite(initial_loss) && Number.isFinite(best_loss) && initial_loss > 0)
@@ -1678,8 +1711,33 @@ function renderBestSolution({ tuned_lattice, tuned_simulation, initial_loss, bes
   const statusBadge = ok
     ? '<span class="badge badge-success">Re-simulated</span>'
     : '<span class="badge badge-failure">Re-sim failed</span>';
-  const improvementText = improvement == null ? '' : ` · ${improvement.toFixed(1)}% loss reduction`;
+  const improvementText = improvement == null ? '' : ` · ${improvement.toFixed(1)}% worst-objective reduction`;
   const chromBlock = renderChromaticityBlock(chromaticity);
+
+  const isMO = Array.isArray(objective_names) && objective_names.length >= 2;
+  const moBadge = isMO
+    ? `<span class="badge badge-mo">Multi-objective · ${objective_names.length} objectives</span>`
+    : '';
+
+  // Per-objective initial → recommended table drawn from the best_solution
+  // payload directly so it appears even on past-run reload.
+  const objectiveBlock = (objective_names && best_losses)
+    ? `<div class="obj-block">
+         ${renderObjectiveTable(objective_names, initial_losses, best_losses)}
+         ${pareto_front_size != null && pareto_front_size > 1
+           ? `<div class="obj-pareto-hint">Pareto front contains <strong>${pareto_front_size}</strong> non-dominated point${pareto_front_size === 1 ? '' : 's'} · recommended point <strong>#${recommended_point_index}</strong> picked by L∞ (Chebyshev) distance to the ideal-zero point.</div>`
+           : ''}
+       </div>`
+    : '';
+
+  // Pareto-front visualisation needs the full pareto_front list. The
+  // best_solution payload only carries pareto_front_size; the full list lives
+  // on state.optimizationResult (the SSE `optimization` event or past-run
+  // hydration). If that's missing (older artifacts) we skip the plot but the
+  // objective table above still shows the headline tradeoff.
+  const paretoBlock = (state.optimizationResult && isMO)
+    ? renderParetoFront(state.optimizationResult)
+    : '';
 
   const elements = tuned_lattice.elements || [];
   const overlay = state.lastSimulation
@@ -1702,9 +1760,11 @@ function renderBestSolution({ tuned_lattice, tuned_simulation, initial_loss, bes
     : '';
 
   body.innerHTML = `
-    <div class="sim-status">${statusBadge}<span>Loss ${fmtLoss(initial_loss)} → ${fmtLoss(best_loss)}${improvementText}</span></div>
+    <div class="sim-status">${statusBadge}${moBadge}<span>Loss ${fmtLoss(initial_loss)} → ${fmtLoss(best_loss)}${improvementText}</span></div>
     ${errorBlock}
     ${chromBlock}
+    ${objectiveBlock}
+    ${paretoBlock}
     ${overlay}
     ${compare}
     ${renderBestParamsTable(best_params, state.optimizationProblem)}
@@ -1871,6 +1931,252 @@ function renderBestParamsTable(bestParams, problem) {
     </details>
   `;
 }
+
+// ---------- Multi-objective: per-objective initial → recommended table -----
+
+function fmtObj(v) {
+  if (v == null || !Number.isFinite(v)) return '—';
+  const a = Math.abs(v);
+  if (a === 0) return '0';
+  if (a < 0.01 || a >= 1000) return v.toExponential(2);
+  return v.toFixed(3);
+}
+
+function objectiveDeltaCell(initial, best) {
+  if (initial == null || best == null || !Number.isFinite(initial) || !Number.isFinite(best)) {
+    return '<td class="obj-delta">—</td>';
+  }
+  if (initial === 0) {
+    if (best === 0) return '<td class="obj-delta obj-delta-flat">0</td>';
+    return `<td class="obj-delta obj-delta-worse">+∞%</td>`;
+  }
+  const delta = best - initial;
+  const pct = (delta / Math.abs(initial)) * 100;
+  if (Math.abs(pct) < 0.5) {
+    return `<td class="obj-delta obj-delta-flat">${pct.toFixed(1)}%</td>`;
+  }
+  // Per-objective residuals are minimize-only — negative delta is improvement.
+  const cls = delta < 0 ? 'obj-delta-better' : 'obj-delta-worse';
+  const sign = delta > 0 ? '+' : '';
+  return `<td class="obj-delta ${cls}">${sign}${pct.toFixed(0)}%</td>`;
+}
+
+function renderObjectiveTable(objectiveNames, initialLosses, bestLosses) {
+  if (!objectiveNames || !objectiveNames.length || !bestLosses) return '';
+  const rows = objectiveNames.map(name => {
+    const init = initialLosses?.[name];
+    const best = bestLosses?.[name];
+    return `<tr>
+      <td><code>${esc(name)}</code></td>
+      <td>${fmtObj(init)}</td>
+      <td>${fmtObj(best)}</td>
+      ${objectiveDeltaCell(init, best)}
+    </tr>`;
+  }).join('');
+  return `
+    <table class="obj-table">
+      <thead><tr><th>Objective</th><th>Seed residual</th><th>Recommended</th><th>Δ</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table>
+  `;
+}
+
+function renderObjectiveBlock(opt) {
+  if (!opt) return '';
+  const names = opt.objective_names || [];
+  if (!names.length) return '';
+  const table = renderObjectiveTable(names, opt.initial_losses, opt.best_losses);
+  return `<div class="obj-block">${table}</div>`;
+}
+
+// ---------- Pareto-front visualisation: table + scatter + parallel coords --
+
+function renderParetoFrontTable(front, objectiveNames, recommendedIndex) {
+  if (!front || !front.length) return '';
+  const header = `<tr><th>#</th>${objectiveNames.map(n => `<th>${esc(n)}</th>`).join('')}</tr>`;
+  const rows = front.map((pt, i) => {
+    const marker = i === recommendedIndex ? '★' : '';
+    const cls = i === recommendedIndex ? 'pareto-row pareto-row-recommended' : 'pareto-row';
+    const cells = objectiveNames.map(n => `<td>${fmtObj(pt.losses?.[n])}</td>`).join('');
+    return `<tr class="${cls}"><td class="pareto-idx">${marker}${i}</td>${cells}</tr>`;
+  }).join('');
+  return `
+    <details class="sim-details">
+      <summary>All ${front.length} Pareto-front point(s) <span class="muted">(★ = recommended)</span></summary>
+      <table class="pareto-table">
+        <thead>${header}</thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </details>
+  `;
+}
+
+function renderParetoScatter(front, objectiveNames, recommendedIndex) {
+  if (!front || front.length < 1 || objectiveNames.length !== 2) return '';
+  const [xName, yName] = objectiveNames;
+  const pts = front.map((pt, i) => ({
+    x: pt.losses?.[xName],
+    y: pt.losses?.[yName],
+    i,
+  })).filter(p => Number.isFinite(p.x) && Number.isFinite(p.y));
+  if (pts.length < 1) return '';
+
+  const W = 520, H = 320;
+  const M = { top: 16, right: 24, bottom: 48, left: 64 };
+  const innerW = W - M.left - M.right;
+  const innerH = H - M.top - M.bottom;
+  const xs = pts.map(p => p.x), ys = pts.map(p => p.y);
+  const xMax = niceCeil(Math.max(...xs) * 1.05 || 1);
+  const yMax = niceCeil(Math.max(...ys) * 1.05 || 1);
+  const xPx = v => M.left + (v / Math.max(1e-9, xMax)) * innerW;
+  const yPx = v => M.top + innerH - (v / Math.max(1e-9, yMax)) * innerH;
+
+  const xTicks = niceTicks(0, xMax, 5);
+  const yTicks = niceTicks(0, yMax, 5);
+  const grid = [
+    ...xTicks.map(t => `<line x1="${xPx(t).toFixed(1)}" x2="${xPx(t).toFixed(1)}" y1="${M.top}" y2="${M.top + innerH}"/>`),
+    ...yTicks.map(t => `<line x1="${M.left}" x2="${M.left + innerW}" y1="${yPx(t).toFixed(1)}" y2="${yPx(t).toFixed(1)}"/>`),
+  ].join('');
+  const xLabels = xTicks.map(t =>
+    `<text x="${xPx(t).toFixed(1)}" y="${(M.top + innerH + 14).toFixed(1)}" text-anchor="middle">${formatTick(t)}</text>`,
+  ).join('');
+  const yLabels = yTicks.map(t =>
+    `<text x="${M.left - 6}" y="${(yPx(t) + 3).toFixed(1)}" text-anchor="end">${formatTick(t)}</text>`,
+  ).join('');
+
+  const ideal = `<g class="pareto-ideal">
+    <circle cx="${xPx(0).toFixed(1)}" cy="${yPx(0).toFixed(1)}" r="5"/>
+    <text x="${(xPx(0) + 10).toFixed(1)}" y="${(yPx(0) - 6).toFixed(1)}">ideal</text>
+  </g>`;
+
+  const dots = pts.map(p => {
+    const isRec = p.i === recommendedIndex;
+    const cls = isRec ? 'pareto-dot pareto-dot-recommended' : 'pareto-dot';
+    const r = isRec ? 7 : 4;
+    const title = `point ${p.i}: ${xName}=${fmtObj(p.x)}, ${yName}=${fmtObj(p.y)}${isRec ? ' ★ recommended' : ''}`;
+    return `<circle cx="${xPx(p.x).toFixed(1)}" cy="${yPx(p.y).toFixed(1)}" r="${r}" class="${cls}"><title>${esc(title)}</title></circle>`;
+  }).join('');
+
+  return `
+    <div class="pareto-plot">
+      <div class="pareto-plot-title">Pareto front (${pts.length} point${pts.length === 1 ? '' : 's'}) · ★ recommended (L∞ closest to ideal-zero)</div>
+      <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">
+        <g class="pareto-grid">${grid}</g>
+        <g class="pareto-axes">
+          <line x1="${M.left}" x2="${M.left + innerW}" y1="${M.top + innerH}" y2="${M.top + innerH}"/>
+          <line x1="${M.left}" x2="${M.left}" y1="${M.top}" y2="${M.top + innerH}"/>
+        </g>
+        <g class="pareto-tick-labels">${xLabels}${yLabels}</g>
+        ${ideal}
+        <g class="pareto-dots">${dots}</g>
+        <text class="pareto-axis-label" x="${(M.left + innerW / 2).toFixed(1)}" y="${H - 8}" text-anchor="middle">${esc(xName)} residual</text>
+        <text class="pareto-axis-label" x="${-(M.top + innerH / 2).toFixed(1)}" y="14" text-anchor="middle" transform="rotate(-90)">${esc(yName)} residual</text>
+      </svg>
+    </div>
+  `;
+}
+
+function renderParetoParallelCoords(front, objectiveNames, recommendedIndex) {
+  if (!front || front.length < 1 || objectiveNames.length < 2) return '';
+  const N = objectiveNames.length;
+  const W = 720, H = 320;
+  const M = { top: 32, right: 24, bottom: 36, left: 24 };
+  const innerW = W - M.left - M.right;
+  const innerH = H - M.top - M.bottom;
+  const axisX = i => M.left + (N === 1 ? innerW / 2 : (i / (N - 1)) * innerW);
+
+  // Per-axis max independently — objectives live on different scales. Switch
+  // each axis to log10(value + 1) when the front's dynamic range on that
+  // axis spans more than 20×, so a single outlier Pareto point with residual
+  // 5000 doesn't squash the recommended point (residual ~1) onto the
+  // baseline. Linear when the spread is mild.
+  const axisScales = objectiveNames.map(n => {
+    const vals = front.map(pt => pt.losses?.[n]).filter(Number.isFinite);
+    if (!vals.length) return { log: false, max: 1 };
+    const max = Math.max(...vals);
+    const min = Math.min(...vals);
+    const log = max > 0 && (max / Math.max(min, 1e-6)) > 20;
+    return log
+      ? { log: true, max: Math.log10(max + 1) }
+      : { log: false, max: niceCeil(max * 1.05 || 1) };
+  });
+  const yOf = (val, i) => {
+    if (!Number.isFinite(val)) return null;
+    const s = axisScales[i];
+    const norm = s.log ? Math.log10(Math.max(val, 0) + 1) : val;
+    return M.top + innerH - (norm / Math.max(1e-9, s.max)) * innerH;
+  };
+
+  const axes = objectiveNames.map((n, i) => {
+    const x = axisX(i).toFixed(1);
+    const yTop = M.top.toFixed(1);
+    const yBot = (M.top + innerH).toFixed(1);
+    const s = axisScales[i];
+    const topLabel = s.log
+      ? `${formatTick(Math.pow(10, s.max) - 1)}`
+      : `${formatTick(s.max)}`;
+    const scaleHint = s.log ? '<tspan class="pc-axis-scale"> (log)</tspan>' : '';
+    return `
+      <line class="pc-axis" x1="${x}" x2="${x}" y1="${yTop}" y2="${yBot}"/>
+      <text class="pc-axis-name" x="${x}" y="${(M.top - 14).toFixed(1)}" text-anchor="middle">${esc(n)}${scaleHint}</text>
+      <text class="pc-axis-tick" x="${x}" y="${yTop}" text-anchor="middle" dy="-2">${topLabel}</text>
+      <text class="pc-axis-tick" x="${x}" y="${(M.top + innerH + 12).toFixed(1)}" text-anchor="middle">0</text>
+    `;
+  }).join('');
+
+  const renderLine = (pt, i, isRec) => {
+    const points = objectiveNames.map((n, k) => {
+      const y = yOf(pt.losses?.[n], k);
+      if (y == null) return null;
+      return `${axisX(k).toFixed(1)},${y.toFixed(1)}`;
+    });
+    if (points.some(p => p == null)) return '';
+    const cls = isRec ? 'pc-line pc-line-recommended' : 'pc-line';
+    const titleParts = objectiveNames.map(n => `${n}=${fmtObj(pt.losses?.[n])}`).join(', ');
+    return `<polyline class="${cls}" points="${points.join(' ')}"><title>${esc((isRec ? '★ recommended — ' : `point ${i} — `) + titleParts)}</title></polyline>`;
+  };
+
+  // Render non-recommended lines first, then the recommended line LAST so it
+  // sits on top of every other polyline in z-order — otherwise it gets
+  // covered by the 23 other lines drawn after it.
+  const others = front
+    .map((pt, i) => (i === recommendedIndex ? '' : renderLine(pt, i, false)))
+    .join('');
+  const rec = recommendedIndex != null && front[recommendedIndex]
+    ? renderLine(front[recommendedIndex], recommendedIndex, true)
+    : '';
+  const polylines = others + rec;
+
+  const anyLog = axisScales.some(s => s.log);
+  const scaleHint = anyLog
+    ? ' Axes flagged (log) use log10 because the Pareto front\'s residuals span more than 20× on that objective.'
+    : '';
+
+  return `
+    <div class="pareto-plot">
+      <div class="pareto-plot-title">Pareto front (${front.length} point${front.length === 1 ? '' : 's'}) · parallel coordinates · ★ recommended (L∞ closest to ideal-zero)</div>
+      <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">
+        <g class="pc-axes">${axes}</g>
+        <g class="pc-lines">${polylines}</g>
+      </svg>
+      <div class="pareto-plot-hint">Each polyline is one Pareto design. Lines that cross steeply between two axes mean those objectives conflict; parallel lines mean they're aligned. Lower is better on every axis.${scaleHint}</div>
+    </div>
+  `;
+}
+
+function renderParetoFront(result) {
+  if (!result || !result.pareto_front || !result.pareto_front.length) return '';
+  const names = result.objective_names || [];
+  if (!names.length) return '';
+  const front = result.pareto_front;
+  const recIdx = result.recommended_point_index;
+  const plot = names.length === 2
+    ? renderParetoScatter(front, names, recIdx)
+    : renderParetoParallelCoords(front, names, recIdx);
+  return `${plot}${renderParetoFrontTable(front, names, recIdx)}`;
+}
+
+// ---------------------------------------------------------------------------
 
 function renderReport({ name, report }) {
   const body = document.getElementById('results-body');
@@ -2156,3 +2462,8 @@ document.getElementById('btn-confirm').addEventListener('click', confirmRun);
 document.getElementById('btn-scrap').addEventListener('click', scrapRun);
 
 stepRunning('step-prompt');
+
+// QA shortcut: visiting /?autoload=<run_id> hydrates that past run on load
+// so headless screenshot tools can verify rendering without click-driving.
+const _autoload = new URLSearchParams(location.search).get('autoload');
+if (_autoload) loadRun(_autoload);

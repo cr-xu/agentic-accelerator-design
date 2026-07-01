@@ -3,19 +3,18 @@ import threading
 
 import pytest
 
-from agentic_accelerator_design.config import load_request_yaml
 from agentic_accelerator_design.models import (
     BeamInput,
     Cavity,
-    DesignRequest,
     Dipole,
     Drift,
     HorizontalCorrector,
     LatticeDesign,
     NotesBundle,
+    OptimizationProblem,
+    ParetoPoint,
     ParsedRequirements,
     Quadrupole,
-    RunSpec,
     Sextupole,
     SimulationResult,
     Solenoid,
@@ -27,41 +26,15 @@ from agentic_accelerator_design.optimization import (
     _compress_for_gp,
     apply_parameters,
     build_optimization_problem,
-    build_optimization_spec,
-    evaluate_loss,
+    evaluate_objectives,
+    pick_recommended_point,
     problem_to_xopt_vocs,
     prune_nondispersive_sextupoles,
     run_optimization,
+    scalarize_objectives,
     split_budget,
     suggest_budget,
 )
-from agentic_accelerator_design.simulation import build_simulation_spec
-
-
-def test_xopt_config_contains_two_variables_and_loss_objective():
-    request = DesignRequest.model_validate(
-        load_request_yaml(__import__("pathlib").Path("samples/fodo_twiss_beta.yaml"))
-    )
-
-    spec = build_optimization_spec(request)
-
-    assert spec.generator["name"] == "expected_improvement"
-    assert spec.vocs["variables"] == {"qf_k1": [0.0, 8.0], "qd_k1": [-8.0, 0.0]}
-    assert spec.vocs["objectives"] == {"beta_loss": "MINIMIZE"}
-
-
-def test_run_spec_bundles_local_execution_inputs():
-    request = DesignRequest.model_validate(
-        load_request_yaml(__import__("pathlib").Path("samples/fodo_twiss_beta.yaml"))
-    )
-
-    run_spec = RunSpec(
-        request=request,
-        simulation=build_simulation_spec(request),
-        optimization=build_optimization_spec(request),
-    )
-
-    assert run_spec.backend == "academy_local"
 
 
 def _beam(energy_eV: float = 1.0e9) -> BeamInput:
@@ -145,16 +118,51 @@ def test_build_optimization_problem_target_match_objective_when_target_set():
 
     problem = build_optimization_problem(lattice, _requirements(target=target))
 
-    assert problem.objective == "target_twiss_match"
+    assert problem.objectives == {
+        "beta_x_match": "MINIMIZE",
+        "beta_y_match": "MINIMIZE",
+    }
+    # Two objectives → multi-objective MOBO path.
+    assert problem.single_objective_fallback is False
+    assert set(problem.reference_point) == set(problem.objectives)
     assert "β_x → 3" in problem.objective_description
     assert "β_y → 5" in problem.objective_description
+
+
+def test_build_optimization_problem_single_objective_when_only_one_target_field():
+    lattice = _two_quad_lattice()
+    target = TargetTwiss(beta_x_m=5.0)
+
+    problem = build_optimization_problem(lattice, _requirements(target=target))
+
+    assert problem.objectives == {"beta_x_match": "MINIMIZE"}
+    # One objective → legacy single-objective EI path.
+    assert problem.single_objective_fallback is True
+
+
+def test_pick_recommended_point_chebyshev_minimizes_worst_objective():
+    objective_names = ["a", "b"]
+    front = [
+        ParetoPoint(params={"x": 0.0}, losses={"a": 0.1, "b": 0.9}),
+        ParetoPoint(params={"x": 1.0}, losses={"a": 0.5, "b": 0.5}),
+        ParetoPoint(params={"x": 2.0}, losses={"a": 0.8, "b": 0.2}),
+    ]
+    # L∞ distances: 0.9, 0.5, 0.8 → index 1 wins.
+    assert pick_recommended_point(front, objective_names) == 1
+
+
+def test_pick_recommended_point_returns_none_for_empty_front():
+    assert pick_recommended_point([], ["a"]) is None
 
 
 def test_build_optimization_problem_falls_back_when_no_target():
     problem = build_optimization_problem(_two_quad_lattice(), _requirements())
 
-    assert problem.objective == "minimize_final_beta_sum"
-    assert "β_x + β_y" in problem.objective_description
+    assert problem.objectives == {
+        "final_beta_x": "MINIMIZE",
+        "final_beta_y": "MINIMIZE",
+    }
+    assert "β_x and β_y" in problem.objective_description
 
 
 def test_build_optimization_problem_falls_back_when_target_is_all_none():
@@ -163,7 +171,32 @@ def test_build_optimization_problem_falls_back_when_target_is_all_none():
 
     problem = build_optimization_problem(lattice, _requirements(target=target))
 
-    assert problem.objective == "minimize_final_beta_sum"
+    assert problem.objectives == {
+        "final_beta_x": "MINIMIZE",
+        "final_beta_y": "MINIMIZE",
+    }
+
+
+def test_build_optimization_problem_emits_one_objective_per_target_field():
+    lattice = _two_quad_lattice()
+    target = TargetTwiss(
+        beta_x_m=5.0,
+        beta_y_m=8.0,
+        alpha_x=0.0,
+        chromaticity_x=1.0,
+        chromaticity_y=2.0,
+    )
+
+    problem = build_optimization_problem(lattice, _requirements(target=target))
+
+    assert set(problem.objectives) == {
+        "beta_x_match",
+        "beta_y_match",
+        "alpha_x_match",
+        "chrom_x_match",
+        "chrom_y_match",
+    }
+    assert all(v == 1.0 for v in problem.reference_point.values())
 
 
 def test_build_optimization_problem_falls_back_to_physics_default_when_no_bounds_set():
@@ -394,7 +427,7 @@ def test_apply_parameters_leaves_unrelated_elements_alone():
     assert tuned.elements[3].k1_1_per_m2 == -2.0
 
 
-def test_evaluate_loss_target_match_is_zero_when_on_target():
+def test_evaluate_objectives_target_match_is_zero_when_on_target():
     target = TargetTwiss(beta_x_m=3.0, beta_y_m=5.0, alpha_x=0.0, alpha_y=0.0)
     problem = build_optimization_problem(
         _two_quad_lattice(), _requirements(target=target)
@@ -407,10 +440,17 @@ def test_evaluate_loss_target_match_is_zero_when_on_target():
         total_length_m=1.0,
     )
 
-    assert evaluate_loss(result, problem, _requirements(target=target)) == 0.0
+    losses = evaluate_objectives(result, problem, _requirements(target=target))
+
+    assert losses == {
+        "beta_x_match": pytest.approx(0.0),
+        "beta_y_match": pytest.approx(0.0),
+        "alpha_x_match": pytest.approx(0.0),
+        "alpha_y_match": pytest.approx(0.0),
+    }
 
 
-def test_evaluate_loss_target_match_squares_relative_error():
+def test_evaluate_objectives_target_match_squares_relative_error():
     target = TargetTwiss(beta_x_m=4.0, beta_y_m=10.0)
     problem = build_optimization_problem(
         _two_quad_lattice(), _requirements(target=target)
@@ -423,13 +463,16 @@ def test_evaluate_loss_target_match_squares_relative_error():
         total_length_m=1.0,
     )
 
-    loss = evaluate_loss(result, problem, _requirements(target=target))
+    losses = evaluate_objectives(result, problem, _requirements(target=target))
 
-    # (2-4)/4 = -0.5 → 0.25; (5-10)/10 = -0.5 → 0.25; sum = 0.5
-    assert loss == pytest.approx(0.5)
+    # (2-4)/4 = -0.5 → 0.25; (5-10)/10 = -0.5 → 0.25
+    assert losses == {
+        "beta_x_match": pytest.approx(0.25),
+        "beta_y_match": pytest.approx(0.25),
+    }
 
 
-def test_evaluate_loss_target_match_adds_alpha_terms():
+def test_evaluate_objectives_target_match_adds_alpha_terms():
     target = TargetTwiss(beta_x_m=1.0, alpha_x=0.0, alpha_y=2.0)
     problem = build_optimization_problem(
         _two_quad_lattice(), _requirements(target=target)
@@ -442,13 +485,17 @@ def test_evaluate_loss_target_match_adds_alpha_terms():
         total_length_m=1.0,
     )
 
-    loss = evaluate_loss(result, problem, _requirements(target=target))
+    losses = evaluate_objectives(result, problem, _requirements(target=target))
 
     # beta_x ok (0), alpha_x: (1-0)^2 = 1, alpha_y: (0-2)^2 = 4
-    assert loss == pytest.approx(5.0)
+    assert losses == {
+        "beta_x_match": pytest.approx(0.0),
+        "alpha_x_match": pytest.approx(1.0),
+        "alpha_y_match": pytest.approx(4.0),
+    }
 
 
-def test_evaluate_loss_minimize_final_beta_sum_returns_sum():
+def test_evaluate_objectives_minimize_final_beta_emits_per_plane():
     problem = build_optimization_problem(_two_quad_lattice(), _requirements())
     result = SimulationResult(
         status="ok",
@@ -458,10 +505,15 @@ def test_evaluate_loss_minimize_final_beta_sum_returns_sum():
         total_length_m=1.0,
     )
 
-    assert evaluate_loss(result, problem, _requirements()) == pytest.approx(8.0)
+    losses = evaluate_objectives(result, problem, _requirements())
+
+    assert losses == {
+        "final_beta_x": pytest.approx(3.5),
+        "final_beta_y": pytest.approx(4.5),
+    }
 
 
-def test_evaluate_loss_returns_inf_when_simulation_failed():
+def test_evaluate_objectives_returns_none_when_simulation_failed():
     problem = build_optimization_problem(_two_quad_lattice(), _requirements())
     result = SimulationResult(
         status="failed",
@@ -472,18 +524,18 @@ def test_evaluate_loss_returns_inf_when_simulation_failed():
         error="diverged",
     )
 
-    assert math.isinf(evaluate_loss(result, problem, _requirements()))
+    assert evaluate_objectives(result, problem, _requirements()) is None
 
 
-def test_evaluate_loss_chromaticity_path_skips_chrom_when_lattice_omitted():
-    """Without a lattice the chromaticity term must be skipped, not crash."""
+def test_evaluate_objectives_chromaticity_path_skips_chrom_when_lattice_omitted():
+    """Without a lattice the chromaticity entries are dropped (Twiss entries still flow)."""
     pytest.importorskip("cheetah")
     lattice = _two_quad_lattice()
     target = TargetTwiss(beta_x_m=5.0, beta_y_m=5.0, chromaticity_x=0.0)
     reqs = _requirements(target=target)
     problem = build_optimization_problem(lattice, reqs)
 
-    # Perfect-Twiss result so the Twiss term is zero; any non-zero loss would
+    # Perfect-Twiss result so the Twiss term is zero; any non-zero entry would
     # mean chromaticity was computed despite lattice=None.
     on_target = SimulationResult(
         status="ok",
@@ -493,12 +545,15 @@ def test_evaluate_loss_chromaticity_path_skips_chrom_when_lattice_omitted():
         total_length_m=1.0,
     )
 
-    loss = evaluate_loss(on_target, problem, reqs)
-    assert loss == pytest.approx(0.0)
+    losses = evaluate_objectives(on_target, problem, reqs)
+    assert losses == {
+        "beta_x_match": pytest.approx(0.0),
+        "beta_y_match": pytest.approx(0.0),
+    }
 
 
-def test_evaluate_loss_chromaticity_path_returns_inf_on_unstable_lattice():
-    """A simulation failure must propagate as +inf so BO drops the point."""
+def test_evaluate_objectives_chromaticity_path_returns_none_on_unstable_lattice():
+    """A simulation failure must propagate as None so BO drops the point."""
     pytest.importorskip("cheetah")
     bad_lattice = LatticeDesign(
         name="bad",
@@ -524,10 +579,20 @@ def test_evaluate_loss_chromaticity_path_returns_inf_on_unstable_lattice():
         total_length_m=0.3,
         error="diverged",
     )
-    assert math.isinf(evaluate_loss(failed, problem, reqs, lattice=bad_lattice, seed=7))
+    assert (
+        evaluate_objectives(failed, problem, reqs, lattice=bad_lattice, seed=7) is None
+    )
 
 
-def test_problem_to_xopt_vocs_round_trip():
+def test_scalarize_objectives_returns_chebyshev_and_inf_for_none():
+    assert scalarize_objectives({"a": 0.1, "b": 0.9}) == pytest.approx(0.9)
+    assert math.isinf(scalarize_objectives(None))
+    assert scalarize_objectives({}) == 0.0
+
+
+def test_problem_to_xopt_vocs_emits_per_objective_keys_when_multi_objective():
+    # No target → 2 objectives (final_beta_x/y) → MOBO branch → vocs carries
+    # the per-objective dict so MOBOGenerator can build one GP per objective.
     problem = build_optimization_problem(_two_quad_lattice(), _requirements())
 
     vocs = problem_to_xopt_vocs(problem)
@@ -537,8 +602,21 @@ def test_problem_to_xopt_vocs_round_trip():
             "QF.k1_1_per_m2": [-4.0, 4.0],
             "QD.k1_1_per_m2": [-4.0, 4.0],
         },
-        "objectives": {"loss": "MINIMIZE"},
+        "objectives": {"final_beta_x": "MINIMIZE", "final_beta_y": "MINIMIZE"},
     }
+
+
+def test_problem_to_xopt_vocs_emits_legacy_loss_key_when_single_objective():
+    # One-target problem stays on the legacy ExpectedImprovement path whose
+    # evaluator returns `{"loss": ...}`; vocs must declare the same key.
+    target = TargetTwiss(beta_x_m=5.0)
+    problem = build_optimization_problem(
+        _two_quad_lattice(), _requirements(target=target)
+    )
+
+    vocs = problem_to_xopt_vocs(problem)
+
+    assert vocs["objectives"] == {"loss": "MINIMIZE"}
 
 
 def test_run_optimization_records_initial_point_as_iteration_zero():
@@ -667,6 +745,131 @@ def test_run_optimization_seed_lands_in_xopt_training_data():
     assert result.status == "ok"
     assert result.best_loss is not None
     assert result.best_loss < result.initial_loss
+
+
+def test_run_optimization_mobo_populates_pareto_front_and_recommended_point():
+    """End-to-end MOBO smoke: multi-target problem → MOBO branch → result must
+    carry a non-empty Pareto front, a valid recommended_point_index, and a
+    consistent best_params/best_losses/best_loss triple. Catches schema and
+    wiring regressions that the simpler "best_loss decreased" assertion misses.
+    """
+    pytest.importorskip("cheetah")
+    lattice = _two_quad_lattice()
+    requirements = _requirements(
+        target=TargetTwiss(beta_x_m=3.0, beta_y_m=3.0, alpha_x=0.0)
+    )
+    problem = build_optimization_problem(lattice, requirements)
+    # Sanity: 3 targets → MOBO branch.
+    assert problem.single_objective_fallback is False
+    assert set(problem.objectives) == {
+        "beta_x_match",
+        "beta_y_match",
+        "alpha_x_match",
+    }
+
+    result = run_optimization(
+        problem=problem,
+        beam=requirements.beam,
+        lattice=lattice,
+        requirements=requirements,
+        random_evaluations=4,
+        bayes_evaluations=6,
+        seed=11,
+    )
+
+    assert result.status == "ok"
+    # Schema: per-objective vectors and Pareto front are populated.
+    assert result.objective_names == list(problem.objectives)
+    assert result.initial_losses is not None
+    assert set(result.initial_losses) == set(problem.objectives)
+    assert result.best_losses is not None
+    assert set(result.best_losses) == set(problem.objectives)
+    assert len(result.pareto_front) >= 1
+    assert result.recommended_point_index is not None
+    assert 0 <= result.recommended_point_index < len(result.pareto_front)
+    # Consistency: best_params/best_losses must equal the recommended point.
+    recommended = result.pareto_front[result.recommended_point_index]
+    assert recommended.params == result.best_params
+    assert recommended.losses == result.best_losses
+    # best_loss is the Chebyshev of the recommended point's losses.
+    assert result.best_loss == pytest.approx(max(result.best_losses.values()))
+    # Every iteration with a feasible result must carry a `losses` dict.
+    feasible_iters = [it for it in result.iterations if it.losses is not None]
+    assert feasible_iters, "expected at least one feasible iteration"
+    for it in feasible_iters:
+        assert set(it.losses).issubset(set(problem.objectives))
+    # Pareto front contains only non-dominated points (verify against history).
+    for i, pi in enumerate(result.pareto_front):
+        for j, pj in enumerate(result.pareto_front):
+            if i == j:
+                continue
+            # No other front point dominates pi.
+            le_all = all(pj.losses[n] <= pi.losses[n] for n in result.objective_names)
+            lt_any = any(pj.losses[n] < pi.losses[n] for n in result.objective_names)
+            assert not (le_all and lt_any), f"point {i} dominated by point {j}"
+
+
+def test_run_optimization_single_objective_fallback_records_pareto_front_of_one():
+    """One-target problem takes the legacy EI path; the result still fills the
+    new schema fields, with a one-entry Pareto front at the best-recorded
+    design."""
+    pytest.importorskip("cheetah")
+    lattice = _two_quad_lattice()
+    requirements = _requirements(target=TargetTwiss(beta_x_m=3.0))
+    problem = build_optimization_problem(lattice, requirements)
+    assert problem.single_objective_fallback is True
+
+    result = run_optimization(
+        problem=problem,
+        beam=requirements.beam,
+        lattice=lattice,
+        requirements=requirements,
+        random_evaluations=3,
+        bayes_evaluations=4,
+        seed=11,
+    )
+
+    assert result.status == "ok"
+    assert result.objective_names == ["beta_x_match"]
+    assert result.best_losses is not None and set(result.best_losses) == {
+        "beta_x_match"
+    }
+    # Single-objective fallback emits a one-entry "front" so downstream code
+    # that iterates over result.pareto_front keeps working.
+    assert len(result.pareto_front) == 1
+    assert result.recommended_point_index == 0
+    # The scalar matches Chebyshev of the one-entry vector.
+    assert result.best_loss == pytest.approx(result.best_losses["beta_x_match"])
+
+
+def test_optimization_problem_back_compat_validator_migrates_legacy_objective():
+    """A past run's optimization_problem.json carries the old `objective:
+    Literal[...]` field. The model_validator must accept it without raising
+    so server-side past-run reload survives."""
+    legacy_payload = {
+        "variables": {
+            "QF.k1_1_per_m2": {
+                "lower": -4.0,
+                "upper": 4.0,
+                "initial": 2.0,
+                "bound_source": "planner",
+            },
+        },
+        "objective": "target_twiss_match",  # legacy field
+        "objective_description": "Match β_x → 3 m.",
+        "variables_skipped": {},
+    }
+
+    problem = OptimizationProblem.model_validate(legacy_payload)
+
+    # Migration installed a stand-in objective + reference point and routed
+    # the loaded problem onto the single-objective EI path so re-running an
+    # old artifact doesn't accidentally take the MOBO branch with garbage
+    # reference points.
+    assert problem.objectives == {"legacy_loss": "MINIMIZE"}
+    assert problem.reference_point == {"legacy_loss": 1.0}
+    assert problem.single_objective_fallback is True
+    assert problem.objective_description == "Match β_x → 3 m."
 
 
 def test_run_optimization_stop_event_breaks_bayes_loop():
@@ -871,12 +1074,12 @@ def test_prune_keeps_sextupole_at_dispersive_location():
 
 
 def test_build_optimization_problem_picks_chromaticity_objective_when_targeted():
-    """A chromaticity target must promote the objective to the ξ-aware variant."""
+    """A chromaticity target must add its own per-objective entry."""
     lattice = _two_quad_lattice()
     target = TargetTwiss(beta_x_m=5.0, chromaticity_x=0.0)
     problem = build_optimization_problem(lattice, _requirements(target=target))
 
-    assert problem.objective == "target_twiss_and_chromaticity_match"
+    assert set(problem.objectives) == {"beta_x_match", "chrom_x_match"}
     assert "ξ_x" in problem.objective_description
 
 
@@ -885,7 +1088,7 @@ def test_build_optimization_problem_keeps_plain_twiss_objective_when_no_chromati
     target = TargetTwiss(beta_x_m=5.0)
     problem = build_optimization_problem(lattice, _requirements(target=target))
 
-    assert problem.objective == "target_twiss_match"
+    assert problem.objectives == {"beta_x_match": "MINIMIZE"}
 
 
 def test_prune_refuses_to_empty_variable_list():

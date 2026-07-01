@@ -13,7 +13,6 @@ from .models import (
     OptimizationResult,
     ParsedRequirements,
     ReportOutput,
-    ResultRecord,
     SimulationResult,
     SparseVerdict,
 )
@@ -111,6 +110,20 @@ def _build_v2_prompt(
             f"{optimization.total_iterations} evaluations; "
             f"best params {optimization.best_params}."
         )
+        if optimization.best_losses and optimization.initial_losses:
+            lines = ["Per-objective residuals (initial → recommended):"]
+            for name in optimization.objective_names:
+                init_v = optimization.initial_losses.get(name)
+                best_v = optimization.best_losses.get(name)
+                if init_v is None or best_v is None:
+                    continue
+                lines.append(f"  {name}: {init_v:.3g} → {best_v:.3g}")
+            lines.append(
+                f"Pareto front: {len(optimization.pareto_front)} non-dominated "
+                "point(s); recommended point picked by L∞ (Chebyshev) distance "
+                "to the ideal-zero point."
+            )
+            parts.append("\n".join(lines))
     if tuned_simulation is not None:
         parts.append(
             f"Tuned simulation outgoing β_x={tuned_simulation.outgoing.beta_x_m:.3g} m, "
@@ -240,34 +253,6 @@ def _build_sparse_verdict_prompt(
     return "\n\n".join(parts)
 
 
-class LiteLLMReporter:
-    def __init__(self, completion_client: CompletionClient | None = None):
-        self._completion_client = completion_client
-
-    def generate(self, result: ResultRecord, config: LLMRuntimeConfig) -> str:
-        client = self._completion_client or _load_litellm_completion()
-        response = client(
-            model=config.litellm_model,
-            api_key=config.api_key,
-            api_base=str(config.api_base),
-            messages=[
-                {
-                    "role": "system",
-                    "content": (
-                        "Write concise accelerator optimization reports in "
-                        "Markdown. Do not include secrets or environment values. "
-                        "Only describe artifacts from the provided artifact list."
-                    ),
-                },
-                {
-                    "role": "user",
-                    "content": _build_prompt(result),
-                },
-            ],
-        )
-        return _response_text(response)
-
-
 def _load_litellm_completion() -> CompletionClient:
     try:
         from litellm import completion
@@ -276,18 +261,6 @@ def _load_litellm_completion() -> CompletionClient:
             "LLM reporting requires `litellm`; run `uv sync`."
         ) from exc
     return completion
-
-
-def _build_prompt(result: ResultRecord) -> str:
-    return (
-        "Summarize this fixed-FODO Twiss beta matching run.\n\n"
-        f"Status: {result.status}\n"
-        f"Initial loss: {result.initial_loss}\n"
-        f"Best loss: {result.best_loss}\n"
-        f"Best parameters: {result.best_parameters}\n"
-        f"Final beta: {result.final_beta}\n"
-        f"Artifact names: {sorted(result.artifacts)}\n"
-    )
 
 
 def _response_text(response: Any) -> str:

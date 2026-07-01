@@ -9,45 +9,18 @@ from agentic_accelerator_design.models import (
     LatticeDesign,
     NotesBundle,
     OptimizationResult,
+    ParetoPoint,
     ParsedRequirements,
     Quadrupole,
-    ResultRecord,
     SimulationResult,
     TargetTwiss,
     TwissPlane,
     TwissPoint,
 )
 from agentic_accelerator_design.reporter import (
-    LiteLLMReporter,
     generate_report,
     judge_sparse_eval,
 )
-
-
-def test_litellm_reporter_uses_injected_client():
-    def fake_completion(**kwargs):
-        assert kwargs["model"] == "provider/model"
-        assert kwargs["api_key"] == "secret"
-        assert kwargs["api_base"] == "https://llm.example.test/v1"
-        return {"choices": [{"message": {"content": "# Report\n\nDone."}}]}
-
-    result = ResultRecord(
-        status="success",
-        initial_loss=1.0,
-        best_loss=0.5,
-        best_parameters={"qf_k1": 1.0, "qd_k1": -1.0},
-        final_beta={"beta_x_m": 3.0, "beta_y_m": 3.0},
-    )
-    config = LLMRuntimeConfig(
-        model="provider/model",
-        provider=None,
-        api_key="secret",
-        api_base="https://llm.example.test/v1",
-    )
-
-    report = LiteLLMReporter(fake_completion).generate(result, config)
-
-    assert report.startswith("# Report")
 
 
 def _v2_inputs():
@@ -224,6 +197,51 @@ def test_judge_sparse_eval_strips_json_fences_and_marks_infeasible():
 
     assert verdict.feasible is False
     assert "topology" in verdict.reason
+
+
+def test_generate_report_includes_per_objective_residuals_when_populated():
+    """When MOBO has populated per-objective vectors on the result, the report
+    LLM must see the initial → recommended residuals per objective, not just
+    the scalar headline."""
+    requirements, lattice, sim, _ = _v2_inputs()
+    opt = OptimizationResult(
+        status="ok",
+        initial_loss=10.0,
+        best_loss=0.5,
+        best_params={"QF.k1_1_per_m2": 1.5},
+        objective_names=["beta_x_match", "beta_y_match"],
+        initial_losses={"beta_x_match": 10.0, "beta_y_match": 4.0},
+        best_losses={"beta_x_match": 0.5, "beta_y_match": 0.2},
+        pareto_front=[
+            ParetoPoint(
+                params={"QF.k1_1_per_m2": 1.5},
+                losses={"beta_x_match": 0.5, "beta_y_match": 0.2},
+            )
+        ],
+        recommended_point_index=0,
+        iterations=[],
+        total_iterations=10,
+    )
+    config = LLMRuntimeConfig(
+        model="p/m", provider=None, api_key="k", api_base="https://x/v1"
+    )
+    captured = {}
+
+    def fake(**kwargs):
+        captured["messages"] = kwargs["messages"]
+        return {
+            "choices": [
+                {"message": {"content": json.dumps({"name": "x", "report": "y"})}}
+            ]
+        }
+
+    generate_report(requirements, lattice, sim, opt, sim, config, fake)
+
+    user_msg = captured["messages"][1]["content"]
+    assert "Per-objective residuals" in user_msg
+    assert "beta_x_match" in user_msg
+    assert "beta_y_match" in user_msg
+    assert "Pareto front" in user_msg
 
 
 def test_generate_report_includes_chromaticity_in_prompt_when_present():

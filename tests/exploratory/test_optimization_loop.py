@@ -1,6 +1,6 @@
 """Exploratory probes around build_optimization_problem and the eval/budget stack.
 
-These tests use evaluate_loss directly and avoid the full Xopt loop wherever
+These tests use evaluate_objectives directly and avoid the full Xopt loop wherever
 possible. Where run_optimization is exercised, the budget is kept tiny.
 """
 
@@ -28,9 +28,10 @@ from agentic_accelerator_design.models import (
 from agentic_accelerator_design.optimization import (
     apply_parameters,
     build_optimization_problem,
-    evaluate_loss,
+    evaluate_objectives,
     problem_to_xopt_vocs,
     prune_nondispersive_sextupoles,
+    scalarize_objectives,
     split_budget,
     suggest_budget,
 )
@@ -209,7 +210,7 @@ def test_apply_parameters_overwrites_element_strengths_with_new_values():
     assert by_name["SD"].gradient2_T_per_m2 is None
 
 
-def test_evaluate_loss_on_initial_point_is_finite_for_sane_lattice():
+def test_evaluate_objectives_on_initial_point_is_finite_for_sane_lattice():
     """A sane initial point and a real simulation must not produce NaN/inf loss."""
     pytest.importorskip("cheetah")
     from agentic_accelerator_design.simulation import simulate_design
@@ -220,10 +221,11 @@ def test_evaluate_loss_on_initial_point_is_finite_for_sane_lattice():
     tuned = apply_parameters(lattice, problem.initial_point)
 
     sim = simulate_design(requirements.beam, tuned, seed=7, num_particles=2000)
-    loss = evaluate_loss(sim, problem, requirements, lattice=tuned, seed=7)
+    losses = evaluate_objectives(sim, problem, requirements, lattice=tuned, seed=7)
 
-    assert math.isfinite(loss), f"loss={loss!r} sim.status={sim.status}"
-    assert loss >= 0.0
+    assert losses is not None, f"sim.status={sim.status}"
+    assert all(math.isfinite(v) and v >= 0.0 for v in losses.values())
+    assert math.isfinite(scalarize_objectives(losses))
 
 
 def test_prune_drops_sextupole_upstream_of_every_dipole():
@@ -308,8 +310,13 @@ def test_problem_to_xopt_vocs_has_required_vocs_keys():
         assert lo < hi
         assert lo == problem.variables[name].lower
         assert hi == problem.variables[name].upper
-    # objectives is a {name: direction} dict
-    assert vocs["objectives"] == {"loss": "MINIMIZE"}
+    # objectives is a {name: direction} dict. Multi-objective problems hand
+    # MOBO the per-objective keys directly; single-objective fallback keeps
+    # the legacy {"loss": "MINIMIZE"} shape for the EI evaluator.
+    if problem.single_objective_fallback:
+        assert vocs["objectives"] == {"loss": "MINIMIZE"}
+    else:
+        assert vocs["objectives"] == dict(problem.objectives)
 
 
 def test_suggest_budget_grows_monotonically_with_variable_count():
@@ -371,8 +378,10 @@ def test_initial_point_round_trip_through_OptimizationProblem_property():
     new_vars["QF.k1_1_per_m2"] = qf.model_copy(update={"initial": 0.5})
     updated = OptimizationProblem(
         variables=new_vars,
-        objective=problem.objective,
+        objectives=dict(problem.objectives),
+        reference_point=dict(problem.reference_point),
         objective_description=problem.objective_description,
+        single_objective_fallback=problem.single_objective_fallback,
     )
 
     assert updated.initial_point["QF.k1_1_per_m2"] == 0.5
