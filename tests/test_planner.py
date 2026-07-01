@@ -1,0 +1,438 @@
+import json
+
+import pytest
+from pydantic import ValidationError
+
+from agentic_accelerator_design.config import LLMRuntimeConfig
+from agentic_accelerator_design.models import (
+    BeamInput,
+    LatticeDesign,
+    NotesBundle,
+    ParsedRequirements,
+    Quadrupole,
+    RetryAttempt,
+    TargetTwiss,
+    TwissPlane,
+)
+from agentic_accelerator_design.planner import (
+    _extract_json,
+    check_lattice_against_constraints,
+    design_lattice,
+    design_lattice_with_constraint_retry,
+    extract_lattice_constraints,
+)
+
+CONFIG = LLMRuntimeConfig(
+    model="provider/model",
+    provider=None,
+    api_key="secret",
+    api_base="https://llm.example.test/v1",
+)
+
+
+def _requirements() -> ParsedRequirements:
+    return ParsedRequirements(
+        summary="Match a 100 MeV proton beam to beta=3m in both planes.",
+        beam=BeamInput(
+            particle="proton",
+            energy_eV=1.0e8,
+            twiss_x=TwissPlane(beta_m=2.0),
+            twiss_y=TwissPlane(beta_m=2.0),
+            emittance_x_normalized_m_rad=1.0e-6,
+            emittance_y_normalized_m_rad=1.0e-6,
+        ),
+        target=TargetTwiss(beta_x_m=3.0, beta_y_m=3.0),
+        objective="match_target_twiss",
+        notes=NotesBundle(lattice="fodo cell, total ~4 m"),
+    )
+
+
+def _valid_design() -> dict:
+    return {
+        "name": "FODO cell",
+        "description": "Single FODO cell matched to beta=3m.",
+        "elements": [
+            {"kind": "drift", "name": "D1", "length_m": 0.5},
+            {
+                "kind": "quadrupole",
+                "name": "QF",
+                "length_m": 0.3,
+                "k1_1_per_m2": 2.0,
+            },
+            {"kind": "drift", "name": "D2", "length_m": 1.4},
+            {
+                "kind": "quadrupole",
+                "name": "QD",
+                "length_m": 0.3,
+                "k1_1_per_m2": -2.0,
+            },
+            {"kind": "drift", "name": "D3", "length_m": 0.5},
+        ],
+    }
+
+
+def test_design_lattice_returns_validated_model():
+    def fake_completion(**kwargs):
+        assert kwargs["model"] == "provider/model"
+        assert kwargs["api_key"] == "secret"
+        return {"choices": [{"message": {"content": json.dumps(_valid_design())}}]}
+
+    design = design_lattice(_requirements(), CONFIG, fake_completion)
+
+    assert isinstance(design, LatticeDesign)
+    assert design.name == "FODO cell"
+    assert len(design.elements) == 5
+    assert design.elements[1].kind == "quadrupole"
+    assert design.elements[1].k1_1_per_m2 == 2.0
+    assert design.total_length_m == pytest.approx(3.0)
+
+
+def test_design_lattice_strips_markdown_fences():
+    payload = json.dumps(_valid_design())
+
+    def fake_completion(**kwargs):
+        return {"choices": [{"message": {"content": f"```json\n{payload}\n```"}}]}
+
+    design = design_lattice(_requirements(), CONFIG, fake_completion)
+
+    assert design.elements[0].kind == "drift"
+
+
+def test_design_lattice_raises_on_unknown_element_kind():
+    bad = _valid_design()
+    bad["elements"].append({"kind": "wiggler", "name": "W1", "length_m": 1.0})
+
+    def fake_completion(**kwargs):
+        return {"choices": [{"message": {"content": json.dumps(bad)}}]}
+
+    with pytest.raises(ValidationError):
+        design_lattice(_requirements(), CONFIG, fake_completion)
+
+
+def test_design_lattice_raises_on_missing_kind():
+    bad = _valid_design()
+    bad["elements"][0] = {"name": "D1", "length_m": 0.5}
+
+    def fake_completion(**kwargs):
+        return {"choices": [{"message": {"content": json.dumps(bad)}}]}
+
+    with pytest.raises(ValidationError):
+        design_lattice(_requirements(), CONFIG, fake_completion)
+
+
+def test_design_lattice_retry_prompt_carries_prior_attempt_and_reason():
+    prior = RetryAttempt(
+        attempt_index=1,
+        lattice=LatticeDesign(
+            name="failed FODO",
+            elements=[Quadrupole(name="QF", length_m=0.3, k1_1_per_m2=2.0)],
+        ),
+        sim_status="ok",
+        verdict_reason="Loss stuck at 12 — single quad cannot match both planes.",
+        verdict_confidence="high",
+    )
+    captured: dict = {}
+
+    def fake_completion(**kwargs):
+        captured["messages"] = kwargs["messages"]
+        return {"choices": [{"message": {"content": json.dumps(_valid_design())}}]}
+
+    design_lattice(_requirements(), CONFIG, fake_completion, prior_attempts=[prior])
+
+    user_msg = captured["messages"][1]["content"]
+    assert "PRIOR ATTEMPTS THAT FAILED" in user_msg
+    assert "Attempt 1" in user_msg
+    assert "single quad cannot match" in user_msg
+    assert "meaningful topology changes" in user_msg
+
+
+def test_design_lattice_omits_retry_block_when_no_prior_attempts():
+    captured: dict = {}
+
+    def fake_completion(**kwargs):
+        captured["messages"] = kwargs["messages"]
+        return {"choices": [{"message": {"content": json.dumps(_valid_design())}}]}
+
+    design_lattice(_requirements(), CONFIG, fake_completion)
+
+    assert "PRIOR ATTEMPTS" not in captured["messages"][1]["content"]
+
+
+def test_extract_lattice_constraints_picks_up_exact_count_phrasings():
+    assert extract_lattice_constraints(
+        "Use exactly two quadrupoles in this matching section."
+    ) == {
+        "exact_counts": {"quadrupole": 2},
+    }
+    assert extract_lattice_constraints("3 dipoles arranged as a chicane.") == {
+        "exact_counts": {"dipole": 3},
+        "min_counts": {"dipole": 4},
+    }
+    assert extract_lattice_constraints(
+        "EXACTLY 4 quads with thin drifts between them."
+    ) == {
+        "exact_counts": {"quadrupole": 4},
+    }
+
+
+def test_extract_lattice_constraints_picks_up_forbidden_kinds():
+    out = extract_lattice_constraints("no sextupoles allowed in this section.")
+    assert out == {"forbidden_kinds": ["sextupole"]}
+    out = extract_lattice_constraints("Match without dipoles.")
+    assert out == {"forbidden_kinds": ["dipole"]}
+
+
+def test_extract_lattice_constraints_expands_named_topology_to_min_counts():
+    assert extract_lattice_constraints("Use a quadrupole triplet for final focus.") == {
+        "min_counts": {"quadrupole": 3},
+    }
+    assert extract_lattice_constraints("Doublet topology with a final drift.") == {
+        "min_counts": {"quadrupole": 2},
+    }
+
+
+def test_extract_lattice_constraints_returns_empty_for_unconstrained_notes():
+    assert extract_lattice_constraints("") == {}
+    assert extract_lattice_constraints(None) == {}
+    assert extract_lattice_constraints("1 GeV beam, round optics, 5 m of space.") == {}
+
+
+def test_check_lattice_against_constraints_returns_empty_when_compliant():
+    lattice = LatticeDesign(
+        name="L",
+        elements=[
+            Quadrupole(name="Q1", length_m=0.2, k1_1_per_m2=1.0),
+            Quadrupole(name="Q2", length_m=0.2, k1_1_per_m2=-1.0),
+        ],
+    )
+    constraints = {"exact_counts": {"quadrupole": 2}, "forbidden_kinds": ["dipole"]}
+    assert check_lattice_against_constraints(lattice, constraints) == []
+
+
+def test_check_lattice_against_constraints_catches_count_mismatch():
+    lattice = LatticeDesign(
+        name="L",
+        elements=[
+            Quadrupole(name="Q1", length_m=0.2, k1_1_per_m2=1.0),
+            Quadrupole(name="Q2", length_m=0.2, k1_1_per_m2=-1.0),
+            Quadrupole(name="Q3", length_m=0.2, k1_1_per_m2=0.5),
+        ],
+    )
+    violations = check_lattice_against_constraints(
+        lattice, {"exact_counts": {"quadrupole": 2}}
+    )
+    assert len(violations) == 1
+    assert "exactly 2" in violations[0]
+    assert "has 3" in violations[0]
+
+
+def test_check_lattice_against_constraints_catches_forbidden_kind():
+    from agentic_accelerator_design.models import Dipole
+
+    lattice = LatticeDesign(
+        name="L",
+        elements=[
+            Quadrupole(name="Q1", length_m=0.2, k1_1_per_m2=1.0),
+            Dipole(name="B1", length_m=1.0, bend_angle_rad=0.05),
+        ],
+    )
+    violations = check_lattice_against_constraints(
+        lattice, {"forbidden_kinds": ["dipole"]}
+    )
+    assert len(violations) == 1
+    assert "dipole" in violations[0]
+
+
+def test_design_lattice_with_constraint_retry_returns_first_design_when_compliant():
+    requirements = ParsedRequirements(
+        summary="x",
+        beam=BeamInput(
+            particle="electron",
+            energy_eV=1.0e9,
+            twiss_x=TwissPlane(beta_m=2.0),
+            twiss_y=TwissPlane(beta_m=2.0),
+            emittance_x_normalized_m_rad=1.0e-6,
+            emittance_y_normalized_m_rad=1.0e-6,
+        ),
+        target=TargetTwiss(beta_x_m=3.0, beta_y_m=3.0),
+        notes=NotesBundle(lattice="use exactly two quadrupoles"),
+    )
+    compliant_design = {
+        "name": "doublet",
+        "elements": [
+            {"kind": "quadrupole", "name": "Q1", "length_m": 0.2, "k1_1_per_m2": 1.0},
+            {"kind": "quadrupole", "name": "Q2", "length_m": 0.2, "k1_1_per_m2": -1.0},
+        ],
+    }
+    call_count = {"n": 0}
+
+    def fake_completion(**kwargs):
+        call_count["n"] += 1
+        return {"choices": [{"message": {"content": json.dumps(compliant_design)}}]}
+
+    design, violations = design_lattice_with_constraint_retry(
+        requirements, CONFIG, fake_completion
+    )
+
+    assert violations == []
+    assert len(design.elements) == 2
+    assert call_count["n"] == 1
+
+
+def test_design_lattice_with_constraint_retry_re_calls_when_first_design_violates():
+    requirements = ParsedRequirements(
+        summary="x",
+        beam=BeamInput(
+            particle="electron",
+            energy_eV=1.0e9,
+            twiss_x=TwissPlane(beta_m=2.0),
+            twiss_y=TwissPlane(beta_m=2.0),
+            emittance_x_normalized_m_rad=1.0e-6,
+            emittance_y_normalized_m_rad=1.0e-6,
+        ),
+        target=TargetTwiss(beta_x_m=3.0, beta_y_m=3.0),
+        notes=NotesBundle(lattice="use exactly two quadrupoles"),
+    )
+    bad_design = {
+        "name": "too_many",
+        "elements": [
+            {"kind": "quadrupole", "name": f"Q{i}", "length_m": 0.2, "k1_1_per_m2": 1.0}
+            for i in range(4)
+        ],
+    }
+    good_design = {
+        "name": "doublet",
+        "elements": [
+            {"kind": "quadrupole", "name": "Q1", "length_m": 0.2, "k1_1_per_m2": 1.0},
+            {"kind": "quadrupole", "name": "Q2", "length_m": 0.2, "k1_1_per_m2": -1.0},
+        ],
+    }
+    call_count = {"n": 0}
+
+    def fake_completion(**kwargs):
+        call_count["n"] += 1
+        payload = bad_design if call_count["n"] == 1 else good_design
+        return {"choices": [{"message": {"content": json.dumps(payload)}}]}
+
+    design, violations = design_lattice_with_constraint_retry(
+        requirements, CONFIG, fake_completion
+    )
+
+    assert violations == []
+    assert len(design.elements) == 2
+    assert call_count["n"] == 2
+
+
+def test_design_lattice_with_constraint_retry_surfaces_unresolved_violations():
+    requirements = ParsedRequirements(
+        summary="x",
+        beam=BeamInput(
+            particle="electron",
+            energy_eV=1.0e9,
+            twiss_x=TwissPlane(beta_m=2.0),
+            twiss_y=TwissPlane(beta_m=2.0),
+            emittance_x_normalized_m_rad=1.0e-6,
+            emittance_y_normalized_m_rad=1.0e-6,
+        ),
+        target=TargetTwiss(beta_x_m=3.0, beta_y_m=3.0),
+        notes=NotesBundle(lattice="use exactly two quadrupoles"),
+    )
+    bad_design = {
+        "name": "too_many",
+        "elements": [
+            {"kind": "quadrupole", "name": f"Q{i}", "length_m": 0.2, "k1_1_per_m2": 1.0}
+            for i in range(4)
+        ],
+    }
+
+    def always_bad(**kwargs):
+        return {"choices": [{"message": {"content": json.dumps(bad_design)}}]}
+
+    design, violations = design_lattice_with_constraint_retry(
+        requirements, CONFIG, always_bad, max_constraint_retries=2
+    )
+
+    assert design is not None
+    assert violations
+
+
+def test_extract_json_plain_text():
+    assert _extract_json('{"a": 1}') == {"a": 1}
+
+
+def test_extract_json_json_fences():
+    assert _extract_json('```json\n{"a": 1}\n```') == {"a": 1}
+
+
+def test_extract_json_bare_fences():
+    assert _extract_json('```\n{"a": 1}\n```') == {"a": 1}
+
+
+def test_design_lattice_retries_on_validation_error_then_succeeds():
+    """A planner LLM that first emits an invalid Dipole (equal min/max bounds)
+    and then a valid lattice on retry should succeed end-to-end rather than
+    crashing the run."""
+    invalid_then_valid = iter(
+        [
+            json.dumps(
+                {
+                    "name": "bad_dipole",
+                    "elements": [
+                        {
+                            "kind": "dipole",
+                            "name": "B1",
+                            "length_m": 0.5,
+                            "bend_angle_rad": 0.1,
+                            "bend_angle_rad_min": 0.15707963,
+                            "bend_angle_rad_max": 0.15707963,
+                        }
+                    ],
+                }
+            ),
+            json.dumps(_valid_design()),
+        ]
+    )
+    captured_prompts: list[str] = []
+
+    def fake(**kwargs):
+        captured_prompts.append(kwargs["messages"][-1]["content"])
+        return {"choices": [{"message": {"content": next(invalid_then_valid)}}]}
+
+    design, violations = design_lattice_with_constraint_retry(
+        _requirements(), CONFIG, fake
+    )
+
+    assert design.name == "FODO cell"
+    assert violations == []
+    assert len(captured_prompts) == 2
+    assert "schema validation" in captured_prompts[1]
+    assert "min must be strictly less than max" in captured_prompts[1]
+
+
+def test_design_lattice_raises_validation_error_after_budget_exhausted():
+    """If the planner keeps emitting invalid JSON, we give up after the
+    retry budget rather than looping forever."""
+    bad = json.dumps(
+        {
+            "name": "bad",
+            "elements": [
+                {
+                    "kind": "dipole",
+                    "name": "B1",
+                    "length_m": 0.5,
+                    "bend_angle_rad": 0.1,
+                    "bend_angle_rad_min": 0.15707963,
+                    "bend_angle_rad_max": 0.15707963,
+                }
+            ],
+        }
+    )
+    call_count = {"n": 0}
+
+    def always_bad(**kwargs):
+        call_count["n"] += 1
+        return {"choices": [{"message": {"content": bad}}]}
+
+    with pytest.raises(ValidationError):
+        design_lattice_with_constraint_retry(_requirements(), CONFIG, always_bad)
+    assert call_count["n"] == 3  # MAX_VALIDATION_RETRIES

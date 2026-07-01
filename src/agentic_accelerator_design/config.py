@@ -6,10 +6,7 @@ import os
 from collections.abc import Mapping
 from pathlib import Path
 
-import yaml
 from pydantic import AnyUrl, BaseModel
-
-from .models import DesignRequest
 
 GLOBAL_MODEL_ENV = "AAD_MODEL"
 GLOBAL_PROVIDER_ENV = "AAD_PROVIDER"
@@ -32,8 +29,6 @@ LITELLM_PROVIDER_PREFIXES = {
 
 
 class LLMRuntimeConfig(BaseModel):
-    """Resolved LLM runtime config without exposing secrets in artifacts."""
-
     model: str
     provider: str | None = None
     api_key: str
@@ -44,21 +39,8 @@ class LLMRuntimeConfig(BaseModel):
         return format_litellm_model_name(self.provider, self.model)
 
 
-def load_request_yaml(path: Path) -> dict:
-    with path.open("r", encoding="utf-8") as file:
-        data = yaml.safe_load(file)
-    if not isinstance(data, dict):
-        raise ValueError(f"{path} must contain a YAML mapping")
-    return data
-
-
-def parse_design_request(path: Path) -> DesignRequest:
-    return DesignRequest.model_validate(load_request_yaml(path))
-
-
 def load_env_file(path: Path) -> None:
     """Load KEY=VALUE entries into the process environment if a file exists."""
-
     if not path.exists():
         return
 
@@ -84,7 +66,6 @@ def resolve_report_llm_config(
     env: Mapping[str, str] | None = None,
 ) -> LLMRuntimeConfig:
     """Resolve reporter config from reporter-specific vars with global fallback."""
-
     values = env if env is not None else os.environ
     model = values.get(REPORT_MODEL_ENV) or values.get(GLOBAL_MODEL_ENV)
     raw_provider = values.get(REPORT_PROVIDER_ENV) or values.get(GLOBAL_PROVIDER_ENV)
@@ -118,7 +99,6 @@ def resolve_report_llm_config(
 
 def format_litellm_model_name(provider: str | None, model: str) -> str:
     """Map provider/model config to the model string LiteLLM expects."""
-
     if not provider:
         return model
 

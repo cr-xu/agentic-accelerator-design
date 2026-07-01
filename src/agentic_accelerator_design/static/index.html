@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Agentic Accelerator Design</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+
+<header>
+  <div class="header-inner">
+    <span class="logo">Agentic Accelerator Design</span>
+    <div class="header-spacer"></div>
+    <button class="btn btn-outline" id="btn-past-runs">Past Runs ▾</button>
+    <button class="btn btn-danger" id="btn-stop" disabled>■ Stop</button>
+    <button class="btn btn-primary" id="btn-new">＋ New Design</button>
+  </div>
+</header>
+
+<div id="runs-panel" class="runs-panel hidden">
+  <div class="runs-panel-inner">
+    <div class="runs-panel-header">
+      <span class="runs-panel-title">Past Runs</span>
+      <div class="runs-panel-actions">
+        <button class="btn btn-outline" id="btn-select-runs" type="button">Select</button>
+        <button class="btn btn-danger hidden" id="btn-delete-runs" type="button" disabled>Delete</button>
+        <button class="btn btn-outline hidden" id="btn-cancel-select" type="button">Cancel</button>
+        <button class="runs-close" id="btn-close-runs">✕</button>
+      </div>
+    </div>
+    <div class="runs-table-wrap">
+      <table class="runs-table">
+        <thead>
+          <tr>
+            <th class="run-select"><input type="checkbox" id="runs-select-all" aria-label="Select all runs"></th>
+            <th>Name</th>
+            <th>Status</th>
+            <th>Best Loss</th>
+            <th>Date</th>
+          </tr>
+        </thead>
+        <tbody id="runs-table-body">
+          <tr><td colspan="5" class="runs-empty">No past runs found.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<div class="pipeline-bar">
+  <div class="pipeline-inner">
+    <div class="pipe-step" id="step-prompt">1 · Prompt</div>
+    <div class="pipe-arrow">›</div>
+    <div class="pipe-step" id="step-parser">2 · Requirements</div>
+    <div class="pipe-arrow">›</div>
+    <div class="pipe-step" id="step-planner">3 · Design</div>
+    <div class="pipe-arrow">›</div>
+    <div class="pipe-step" id="step-preeval">4 · Pre-eval</div>
+    <div class="pipe-arrow">›</div>
+    <div class="pipe-step" id="step-budget">5 · Budget</div>
+    <div class="pipe-arrow">›</div>
+    <div class="pipe-step" id="step-optimizer">6 · Optimize</div>
+    <div class="pipe-arrow">›</div>
+    <div class="pipe-step" id="step-best">7 · Best</div>
+    <div class="pipe-arrow">›</div>
+    <div class="pipe-step" id="step-reporter">8 · Report</div>
+  </div>
+</div>
+
+<main>
+
+  <section id="sec-prompt" class="section visible">
+    <div class="card">
+      <div class="card-title">Lattice Design Request</div>
+      <p class="card-subtitle">Describe the accelerator lattice you want to design. The pipeline will parse your requirements, design the lattice, and run Bayesian optimisation.</p>
+      <textarea id="prompt-input" placeholder="e.g. I need a FODO lattice to transport a 100 MeV proton beam with final beta functions matched to 3 m in both planes."></textarea>
+      <div class="prompt-actions">
+        <button class="btn btn-primary" id="btn-run">▶ Run Design Pipeline</button>
+        <span class="prompt-example" id="btn-example">Use example prompt</span>
+        <span class="prompt-example hidden" id="btn-edit">✎ Edit prompt</span>
+      </div>
+    </div>
+  </section>
+
+  <section id="sec-requirements" class="section hidden">
+    <div class="card">
+      <div class="card-title">Parsed Requirements</div>
+      <div id="requirements-body"></div>
+      <div class="card-actions">
+        <button class="btn btn-primary" id="btn-confirm">✓ Confirm</button>
+        <button class="btn btn-outline hidden" id="btn-edit-parsed">✎ Edit parsed requirements</button>
+        <button class="btn btn-outline" id="btn-scrap">✗ Scrap</button>
+      </div>
+    </div>
+  </section>
+
+  <section id="sec-preeval" class="section hidden">
+    <div class="card">
+      <div class="card-title">Pre-eval</div>
+      <div id="preeval-body"></div>
+    </div>
+  </section>
+
+  <section id="sec-retries" class="section hidden">
+    <div class="card">
+      <div class="card-title">Candidate History</div>
+      <div id="retries-body"></div>
+    </div>
+  </section>
+
+  <div id="retry-banner" class="retry-banner hidden">
+    <span class="retry-banner-pill" id="retry-banner-pill"></span>
+    <span id="retry-banner-text"></span>
+  </div>
+
+  <section id="sec-lattice" class="section hidden">
+    <div class="card">
+      <div class="card-title">Beamline Layout</div>
+      <div id="lattice-diagram"></div>
+    </div>
+  </section>
+
+  <section id="sec-opt-budget" class="section hidden">
+    <div class="card">
+      <div class="card-title">Optimization Budget</div>
+      <div id="budget-body"></div>
+    </div>
+  </section>
+
+  <section id="sec-optimization" class="section hidden">
+    <div class="card">
+      <div class="card-title">Bayesian Optimisation</div>
+      <div id="optimization-body"></div>
+    </div>
+  </section>
+
+  <section id="sec-best-solution" class="section hidden">
+    <div class="card">
+      <div class="card-title">Best Solution</div>
+      <div id="best-solution-body"></div>
+    </div>
+  </section>
+
+  <section id="sec-results" class="section hidden">
+    <div class="card">
+      <div class="card-title">Results</div>
+      <div id="results-body"></div>
+    </div>
+  </section>
+
+  <div id="error-banner" class="error-banner hidden">
+    <strong>Error:</strong> <span id="error-msg"></span>
+  </div>
+
+</main>
+
+<script src="/app.js"></script>
+</body>
+</html>

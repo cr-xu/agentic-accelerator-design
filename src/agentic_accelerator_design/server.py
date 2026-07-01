@@ -1,0 +1,1318 @@
+"""Web server for the Agentic Accelerator Design dashboard."""
+
+from __future__ import annotations
+
+import asyncio
+import datetime as _dt
+import hashlib
+import json
+import re
+import shutil
+import threading
+import uuid
+from collections.abc import AsyncIterator
+from pathlib import Path
+
+import uvicorn
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ValidationError
+from starlette.types import Scope
+
+from .chromaticity import Chromaticity, compute_chromaticity
+from .config import resolve_report_llm_config
+from .models import (
+    LatticeDesign,
+    OptimizationProblem,
+    OptimizationResult,
+    ParsedRequirements,
+    RetryAttempt,
+    SimulationResult,
+    SparseVerdict,
+)
+from .optimization import (
+    apply_parameters,
+    build_optimization_problem,
+    prune_nondispersive_sextupoles,
+    run_optimization,
+    split_budget,
+    suggest_budget,
+)
+from .parser import parse_requirements
+from .planner import design_lattice_with_constraint_retry
+from .reporter import generate_report, judge_sparse_eval
+from .simulation import augment_lattice_units, simulate_design
+
+_FRIENDLY_LABELS = {
+    "summary": "Summary",
+    "beam.particle": "Beam · Particle",
+    "beam.energy_eV": "Beam · Energy",
+    "beam.energy_spread": "Beam · σ_E / E",
+    "beam.bunch_charge_C": "Beam · Bunch charge",
+    "beam.bunch_length_m": "Beam · σ_z",
+    "beam.emittance_x_normalized_m_rad": "Beam · ε_x norm",
+    "beam.emittance_y_normalized_m_rad": "Beam · ε_y norm",
+    "beam.twiss_x.beta_m": "Incoming Twiss · β_x",
+    "beam.twiss_x.alpha": "Incoming Twiss · α_x",
+    "beam.twiss_x.dispersion_m": "Incoming Twiss · η_x",
+    "beam.twiss_x.dispersion_prime": "Incoming Twiss · η'_x",
+    "beam.twiss_y.beta_m": "Incoming Twiss · β_y",
+    "beam.twiss_y.alpha": "Incoming Twiss · α_y",
+    "beam.twiss_y.dispersion_m": "Incoming Twiss · η_y",
+    "beam.twiss_y.dispersion_prime": "Incoming Twiss · η'_y",
+    "target.beta_x_m": "Target · β_x",
+    "target.alpha_x": "Target · α_x",
+    "target.beta_y_m": "Target · β_y",
+    "target.alpha_y": "Target · α_y",
+    "target.dispersion_x_m": "Target · η_x",
+    "target.dispersion_y_m": "Target · η_y",
+    "objective": "Objective",
+    "notes.beam": "Notes · Beam",
+    "notes.lattice": "Notes · Lattice",
+    "notes.goal": "Notes · Goal",
+}
+
+
+def _format_validation_error(exc: ValidationError) -> str:
+    parts = []
+    for err in exc.errors():
+        loc = ".".join(str(p) for p in err["loc"])
+        label = _FRIENDLY_LABELS.get(loc, loc)
+        msg = err["msg"]
+        if msg == "Field required":
+            parts.append(f"{label} is required")
+        else:
+            msg = msg.replace("Input should be", "must be").rstrip(".")
+            parts.append(f"{label}: {msg}")
+    return "; ".join(parts) + "."
+
+
+STATIC_DIR = Path(__file__).parent / "static"
+
+app = FastAPI(title="Agentic Accelerator Design")
+app.state.runs = {}
+
+_runs_dir: Path = Path("runs")
+
+
+class Run:
+    """State for a single pipeline run with SSE fan-out to many subscribers."""
+
+    def __init__(
+        self, run_id: str, loop: asyncio.AbstractEventLoop, prompt: str
+    ) -> None:
+        self.run_id = run_id
+        self.prompt = prompt
+        self._loop = loop
+        self._subscribers: list[asyncio.Queue[dict | None]] = []
+        self._history: list[dict] = []
+        self._done = False
+        self.stop_event = threading.Event()
+        # Deterministic per-run seed: distinct across runs, reproducible within
+        # a run. Cross-host reproducibility is not promised.
+        self.seed: int = int.from_bytes(
+            hashlib.sha256(run_id.encode()).digest()[:4], "big"
+        )
+        self.parsed_requirements: ParsedRequirements | None = None
+        self.confirmed_requirements: ParsedRequirements | None = None
+        self.lattice_design: LatticeDesign | None = None
+        self.simulation_result: SimulationResult | None = None
+        self.optimization_problem: OptimizationProblem | None = None
+        self.optimization_result: OptimizationResult | None = None
+        self.sparse_eval_result: OptimizationResult | None = None
+        self.sparse_verdict: SparseVerdict | None = None
+        self.budget_event = threading.Event()
+        self.budget_value: int | None = None
+        self.tuned_lattice: LatticeDesign | None = None
+        self.tuned_simulation: SimulationResult | None = None
+        self.report_name: str | None = None
+        self.retry_history: list[RetryAttempt] = []
+        # Backstop against runaway re-planning; verdict LLM controls early exit.
+        self.max_retries: int = 24
+        self.max_no_improvement_streak: int = 4
+        self.best_lattice: LatticeDesign | None = None
+        self.best_simulation: SimulationResult | None = None
+        self.best_sparse_result: OptimizationResult | None = None
+        self.best_sparse_verdict: SparseVerdict | None = None
+        self.best_sparse_loss: float | None = None
+        self.best_attempt_index: int | None = None
+        self._history_finalized: bool = False
+        self.chromaticity: Chromaticity | None = None
+        self.tuned_chromaticity: Chromaticity | None = None
+
+    def push(self, event: str, data: object | None = None) -> None:
+        """Safe to call from any thread."""
+        payload = {"event": event, "data": data or {}}
+        self._loop.call_soon_threadsafe(self._deliver, payload)
+
+    def close(self) -> None:
+        """Safe to call from any thread."""
+        self._loop.call_soon_threadsafe(self._close)
+
+    def subscribe(self) -> asyncio.Queue[dict | None]:
+        """Replay buffered history so late subscribers don't miss early events."""
+        q: asyncio.Queue[dict | None] = asyncio.Queue()
+        for event in self._history:
+            q.put_nowait(event)
+        if self._done:
+            q.put_nowait(None)
+        else:
+            self._subscribers.append(q)
+        return q
+
+    def unsubscribe(self, q: asyncio.Queue[dict | None]) -> None:
+        if q in self._subscribers:
+            self._subscribers.remove(q)
+
+    def _deliver(self, payload: dict) -> None:
+        if self._done:
+            return
+        self._history.append(payload)
+        for q in self._subscribers:
+            q.put_nowait(payload)
+
+    def _close(self) -> None:
+        if self._done:
+            return
+        self._done = True
+        for q in self._subscribers:
+            q.put_nowait(None)
+        self._subscribers.clear()
+
+
+class StartRequest(BaseModel):
+    prompt: str
+    requirements: dict | None = None
+
+
+class RunIdRequest(BaseModel):
+    run_id: str
+
+
+class BudgetRequest(BaseModel):
+    run_id: str
+    budget: int
+
+
+class DeleteRunsRequest(BaseModel):
+    run_ids: list[str]
+
+
+_RUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def _get_run(run_id: str) -> Run:
+    runs: dict[str, Run] = app.state.runs
+    if run_id not in runs:
+        raise HTTPException(status_code=404, detail=f"Unknown run_id {run_id!r}.")
+    return runs[run_id]
+
+
+@app.get("/api/events")
+async def api_events(run_id: str):
+    run = _get_run(run_id)
+    queue = run.subscribe()
+
+    async def stream() -> AsyncIterator[str]:
+        try:
+            while True:
+                try:
+                    item = await asyncio.wait_for(queue.get(), timeout=15.0)
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+                    continue
+                if item is None:
+                    return
+                yield f"event: {item['event']}\ndata: {json.dumps(item['data'])}\n\n"
+        finally:
+            run.unsubscribe(queue)
+
+    return StreamingResponse(
+        stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.post("/api/start")
+async def api_start(req: StartRequest):
+    loop = asyncio.get_running_loop()
+    run_id = uuid.uuid4().hex[:12]
+    run = Run(run_id=run_id, loop=loop, prompt=req.prompt)
+
+    prefilled: ParsedRequirements | None = None
+    if req.requirements is not None:
+        try:
+            prefilled = ParsedRequirements.model_validate(req.requirements)
+        except ValidationError as exc:
+            raise HTTPException(
+                status_code=400, detail=_format_validation_error(exc)
+            ) from exc
+
+    app.state.runs[run_id] = run
+    thread = threading.Thread(
+        target=_run_pipeline,
+        args=(run, prefilled),
+        daemon=True,
+    )
+    thread.start()
+    return {"run_id": run_id}
+
+
+@app.post("/api/stop")
+async def api_stop(req: RunIdRequest):
+    run = _get_run(req.run_id)
+    run.stop_event.set()
+    run.budget_event.set()
+    run.push("restart", {"prompt": run.prompt})
+    run.close()
+    return {"ok": True}
+
+
+@app.post("/api/set_budget")
+async def api_set_budget(req: BudgetRequest):
+    run = _get_run(req.run_id)
+    if not (1 <= req.budget <= 500):
+        raise HTTPException(status_code=400, detail="Budget must be between 1 and 500.")
+    run.budget_value = req.budget
+    run.budget_event.set()
+    return {"ok": True}
+
+
+@app.get("/api/runs")
+async def api_runs():
+    if not _runs_dir.exists():
+        return []
+    summaries = []
+    for run_dir in _runs_dir.iterdir():
+        if not run_dir.is_dir():
+            continue
+        result_path = run_dir / "result.json"
+        if not result_path.exists():
+            continue
+        data = json.loads(result_path.read_text())
+        summaries.append(
+            {
+                "id": run_dir.name,
+                "name": data.get("name", run_dir.name),
+                "status": data.get("status", "unknown"),
+                "best_loss": data.get("best_loss"),
+                "date": data.get("date"),
+                "prompt": data.get("prompt", ""),
+            }
+        )
+    summaries.sort(key=lambda r: r.get("date") or "", reverse=True)
+    return summaries
+
+
+@app.post("/api/runs/delete")
+async def api_runs_delete(req: DeleteRunsRequest):
+    runs_root = _runs_dir.resolve()
+    deleted: list[str] = []
+    failed: list[dict[str, str]] = []
+    for run_id in req.run_ids:
+        if not _RUN_ID_RE.match(run_id):
+            failed.append({"id": run_id, "error": "invalid id"})
+            continue
+        run_dir = (_runs_dir / run_id).resolve()
+        try:
+            run_dir.relative_to(runs_root)
+        except ValueError:
+            failed.append({"id": run_id, "error": "outside runs dir"})
+            continue
+        if not run_dir.is_dir():
+            failed.append({"id": run_id, "error": "not found"})
+            continue
+        try:
+            shutil.rmtree(run_dir)
+        except OSError as exc:
+            failed.append({"id": run_id, "error": str(exc)})
+            continue
+        deleted.append(run_id)
+        app.state.runs.pop(run_id, None)
+    return {"deleted": deleted, "failed": failed}
+
+
+@app.get("/api/run/{run_id}")
+async def api_run(run_id: str):
+    run_dir = _runs_dir / run_id
+    result_path = run_dir / "result.json"
+    if not result_path.exists():
+        raise HTTPException(status_code=404, detail="Run not found.")
+    result = json.loads(result_path.read_text())
+    artifacts: dict[str, object] = {}
+    for key, filename in result.get("artifacts", {}).items():
+        path = run_dir / filename
+        if not path.exists():
+            continue
+        if filename.endswith(".json"):
+            artifacts[key] = json.loads(path.read_text())
+        else:
+            artifacts[key] = path.read_text()
+    result["artifacts"] = artifacts
+    return result
+
+
+def _run_pipeline(run: Run, prefilled: ParsedRequirements | None) -> None:
+    error: str | None = None
+    try:
+        run.push("started", {"run_id": run.run_id, "prompt": run.prompt})
+        _save_artifact(run, "prompt.txt", run.prompt)
+        if prefilled is None:
+            _parse_step(run)
+        else:
+            run.parsed_requirements = prefilled
+            run.confirmed_requirements = prefilled
+            _save_artifact(run, "requirements.json", prefilled.model_dump(mode="json"))
+            run.push("step", {"step": "step-parser", "status": "done"})
+            run.push("section", {"id": "sec-requirements"})
+            run.push("requirements", prefilled.model_dump(mode="json"))
+            if _design_loop(run):
+                if _budget_step(run):
+                    _optimization_step(run)
+            _report_step(run)
+        run.push("done", {"run_id": run.run_id})
+    except Exception as exc:
+        error = str(exc)
+        run.push("error_msg", {"message": error})
+    finally:
+        _finalize_run(run, error)
+        run.close()
+
+
+def _save_artifact(run: Run, filename: str, payload) -> None:
+    """Write one artifact; payload is str or JSON-serializable."""
+    run_dir = _runs_dir / run.run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    path = run_dir / filename
+    if isinstance(payload, str):
+        path.write_text(payload)
+    else:
+        path.write_text(json.dumps(payload, indent=2))
+
+
+# Quality thresholds for the honest success signal. "ok" requires BOTH
+# meaningful BO improvement AND targets within tolerance; anything that
+# falls short of either is "partial" so users (and the autonomous loop
+# in V3) can tell "we got there" from "we tried but didn't get there."
+_MIN_IMPROVEMENT_FRACTION = 0.05
+_BETA_REL_TOLERANCE = 0.20
+_ALPHA_ABS_TOLERANCE = 0.20
+_CHROMATICITY_ABS_TOLERANCE = 0.5
+
+
+def _evaluate_run_quality(run: "Run", error: str | None) -> tuple[str, str]:
+    """Return (status, reason) for the result-quality contract.
+
+    Status taxonomy: failed > infeasible > incomplete > partial > ok. "ok" is
+    reserved for runs that meaningfully improved the seed AND landed within
+    tolerance of the requested targets (when targets exist); everything in
+    between is "partial".
+    """
+    if error is not None:
+        return "failed", error
+    if run.sparse_verdict is not None and not run.sparse_verdict.feasible:
+        return "infeasible", run.sparse_verdict.reason or "verdict marked infeasible"
+    if run.optimization_result is None:
+        return "incomplete", "optimization step did not run"
+    opt = run.optimization_result
+    if opt.status != "ok" or opt.best_loss is None:
+        return "failed", opt.error or "optimization returned no best loss"
+
+    initial = opt.initial_loss or 0.0
+    best = opt.best_loss
+    improvement = (initial - best) / max(abs(initial), 1.0e-9) if initial > 0 else 0.0
+
+    # Per-objective regression check: even when the recommended point has a
+    # better Chebyshev distance overall, the picker can sit on the front in a
+    # spot where one objective got materially worse than the seed. Catch that
+    # honestly rather than calling it a clean win.
+    regressed: list[str] = []
+    if opt.initial_losses and opt.best_losses:
+        for name in opt.objective_names:
+            seed_val = opt.initial_losses.get(name)
+            best_val = opt.best_losses.get(name)
+            if seed_val is None or best_val is None:
+                continue
+            delta = best_val - seed_val
+            denom = max(abs(seed_val), 1.0e-9)
+            if delta / denom > _MIN_IMPROVEMENT_FRACTION:
+                regressed.append(
+                    f"{name}: {seed_val:.3g} → {best_val:.3g} "
+                    f"(+{delta / denom * 100:.0f}%)"
+                )
+
+    target = run.confirmed_requirements.target if run.confirmed_requirements else None
+    tuned_out = run.tuned_simulation.outgoing if run.tuned_simulation else None
+    misses: list[str] = []
+    if target is not None and tuned_out is not None:
+        if (
+            target.beta_x_m is not None
+            and abs(tuned_out.beta_x_m - target.beta_x_m) / max(target.beta_x_m, 1.0e-9)
+            > _BETA_REL_TOLERANCE
+        ):
+            misses.append(
+                f"β_x={tuned_out.beta_x_m:.3g} vs target {target.beta_x_m:.3g}"
+            )
+        if (
+            target.beta_y_m is not None
+            and abs(tuned_out.beta_y_m - target.beta_y_m) / max(target.beta_y_m, 1.0e-9)
+            > _BETA_REL_TOLERANCE
+        ):
+            misses.append(
+                f"β_y={tuned_out.beta_y_m:.3g} vs target {target.beta_y_m:.3g}"
+            )
+        if (
+            target.alpha_x is not None
+            and abs(tuned_out.alpha_x - target.alpha_x) > _ALPHA_ABS_TOLERANCE
+        ):
+            misses.append(
+                f"α_x={tuned_out.alpha_x:+.3g} vs target {target.alpha_x:+.3g}"
+            )
+        if (
+            target.alpha_y is not None
+            and abs(tuned_out.alpha_y - target.alpha_y) > _ALPHA_ABS_TOLERANCE
+        ):
+            misses.append(
+                f"α_y={tuned_out.alpha_y:+.3g} vs target {target.alpha_y:+.3g}"
+            )
+    chrom = run.tuned_chromaticity
+    if target is not None and chrom is not None and chrom.well_defined:
+        if (
+            target.chromaticity_x is not None
+            and chrom.xi_x is not None
+            and abs(chrom.xi_x - target.chromaticity_x) > _CHROMATICITY_ABS_TOLERANCE
+        ):
+            misses.append(
+                f"ξ_x={chrom.xi_x:+.3g} vs target {target.chromaticity_x:+.3g}"
+            )
+        if (
+            target.chromaticity_y is not None
+            and chrom.xi_y is not None
+            and abs(chrom.xi_y - target.chromaticity_y) > _CHROMATICITY_ABS_TOLERANCE
+        ):
+            misses.append(
+                f"ξ_y={chrom.xi_y:+.3g} vs target {target.chromaticity_y:+.3g}"
+            )
+
+    if improvement < _MIN_IMPROVEMENT_FRACTION:
+        return (
+            "partial",
+            f"BO improvement {improvement * 100:.1f}% < "
+            f"{_MIN_IMPROVEMENT_FRACTION * 100:.0f}% threshold; "
+            "optimizer returned the planner seed",
+        )
+    if regressed:
+        return (
+            "partial",
+            "objective regressed past tolerance: " + "; ".join(regressed),
+        )
+    if misses:
+        return "partial", "targets missed: " + "; ".join(misses)
+    if target is None:
+        return (
+            "ok",
+            f"BO improved loss by {improvement * 100:.1f}% (no target specified)",
+        )
+    return (
+        "ok",
+        f"BO improved loss by {improvement * 100:.1f}% and tuned outputs hit all targets",
+    )
+
+
+def _finalize_run(run: Run, error: str | None) -> None:
+    """Write the result.json index that /api/runs reads."""
+    # Parse-only drafts (no user confirmation) are not persisted.
+    if run.confirmed_requirements is None:
+        return
+    artifacts: dict[str, str] = {"prompt": "prompt.txt"}
+    if (_runs_dir / run.run_id / "requirements.json").exists():
+        artifacts["requirements"] = "requirements.json"
+    if run.lattice_design is not None:
+        artifacts["lattice"] = "lattice.json"
+    if run.simulation_result is not None:
+        artifacts["simulation"] = "simulation.json"
+    if run.optimization_problem is not None:
+        artifacts["optimization_problem"] = "optimization_problem.json"
+    if run.sparse_eval_result is not None:
+        artifacts["sparse_eval"] = "sparse_eval.json"
+    if run.sparse_verdict is not None:
+        artifacts["sparse_verdict"] = "sparse_verdict.json"
+    if run.retry_history:
+        artifacts["retries"] = "retries.json"
+    if run.optimization_result is not None:
+        artifacts["optimization"] = "optimization.json"
+    if run.tuned_lattice is not None:
+        artifacts["best_solution"] = "best_solution.json"
+    if (_runs_dir / run.run_id / "report.json").exists():
+        artifacts["report"] = "report.json"
+        artifacts["report_md"] = "report.md"
+
+    status, quality_reason = _evaluate_run_quality(run, error)
+
+    opt_result = run.optimization_result
+    best_loss = opt_result.best_loss if opt_result else None
+    objective_names = list(opt_result.objective_names) if opt_result else []
+    best_losses = (
+        dict(opt_result.best_losses) if opt_result and opt_result.best_losses else None
+    )
+    summary = {
+        "id": run.run_id,
+        "name": run.report_name or run.run_id,
+        "status": status,
+        "quality_reason": quality_reason,
+        # Persistent V3 hook: a "partial" run is exactly the case where the
+        # autonomous outer loop should try again with new planner context.
+        # V2 surfaces this; V3 consumes it.
+        "replan_recommended": status == "partial",
+        "best_loss": best_loss,
+        "objective_names": objective_names,
+        "best_losses": best_losses,
+        "date": _dt.datetime.now().isoformat(timespec="seconds"),
+        "prompt": run.prompt,
+        "error": error,
+        "artifacts": artifacts,
+        "attempts": len(run.retry_history) + 1,
+    }
+    _save_artifact(run, "result.json", summary)
+    run.push("result_quality", {"status": status, "reason": quality_reason})
+
+
+def _parse_step(run: Run) -> None:
+    run.push("step", {"step": "step-parser", "status": "running"})
+    run.push("thinking", {"active": True, "step": "step-parser"})
+    try:
+        config = resolve_report_llm_config()
+        requirements = parse_requirements(run.prompt, config)
+    finally:
+        run.push("thinking", {"active": False, "step": "step-parser"})
+    run.parsed_requirements = requirements
+    _save_artifact(run, "requirements.json", requirements.model_dump(mode="json"))
+    run.push("step", {"step": "step-parser", "status": "done"})
+    run.push("section", {"id": "sec-requirements"})
+    run.push("requirements", requirements.model_dump(mode="json"))
+
+
+def _design_step(run: Run) -> None:
+    assert run.confirmed_requirements is not None
+    run.push("step", {"step": "step-planner", "status": "running"})
+    run.push("thinking", {"active": True, "step": "step-planner"})
+    try:
+        config = resolve_report_llm_config()
+        design, remaining_violations = design_lattice_with_constraint_retry(
+            run.confirmed_requirements,
+            config,
+            prior_attempts=run.retry_history or None,
+        )
+    finally:
+        run.push("thinking", {"active": False, "step": "step-planner"})
+    design = augment_lattice_units(run.confirmed_requirements.beam, design)
+    run.lattice_design = design
+    _save_artifact(run, "lattice.json", design.model_dump(mode="json"))
+    if remaining_violations:
+        run.push(
+            "constraint_warning",
+            {"violations": remaining_violations},
+        )
+    run.push("step", {"step": "step-planner", "status": "done"})
+
+
+def _design_loop(run: Run) -> bool:
+    """Run design → simulate → preeval until the verdict LLM declares done or
+    the no-improvement / max-retries ceiling is hit. Returns True iff the loop
+    ended with a feasible winner."""
+    max_attempts = run.max_retries + 1
+    no_improvement_streak = 0
+    try:
+        for attempt in range(1, max_attempts + 1):
+            if run.stop_event.is_set():
+                return _finalize_winner(run)
+            if attempt > 1:
+                prior = run.retry_history[-1]
+                run.push(
+                    "retry_attempting",
+                    {
+                        "attempt": attempt,
+                        "max_attempts": max_attempts,
+                        "prior": prior.model_dump(mode="json"),
+                    },
+                )
+                run.optimization_problem = None
+                run.sparse_eval_result = None
+                run.sparse_verdict = None
+            _design_step(run)
+            _simulation_step(run)
+
+            sim_ok = (
+                run.simulation_result is not None
+                and run.simulation_result.status == "ok"
+            )
+            if not sim_ok:
+                _record_attempt(
+                    run,
+                    attempt,
+                    was_feasible=False,
+                    sim_status="failed",
+                    reason="Simulation failed — beam diverged or topology unstable.",
+                    confidence=None,
+                    sparse_best_loss=None,
+                )
+                _update_best_if_better(run, attempt, sparse_loss=None)
+                no_improvement_streak += 1
+                if no_improvement_streak >= run.max_no_improvement_streak:
+                    return _finalize_winner(run)
+                if attempt < max_attempts and not run.stop_event.is_set():
+                    run.push("step", {"step": "step-preeval", "status": "skipped"})
+                    continue
+                return _finalize_winner(run)
+
+            if not _run_sparse_pass(run):
+                return _finalize_winner(run)
+
+            sparse = run.sparse_eval_result
+            sparse_loss = sparse.best_loss if sparse is not None else None
+
+            # Skip the LLM judge when this attempt clearly can't win — saves a
+            # call on an obvious loser without removing it from the candidate
+            # history.
+            best_before = run.best_sparse_loss
+            if _is_contender(sparse_loss, best_before):
+                verdict = _judge_via_llm(run)
+                if verdict is None:
+                    # Judge LLM failed (timeout, rate limit, malformed JSON).
+                    # Synthesize a placeholder verdict so this attempt is still
+                    # recorded and the loop continues to the next planner try
+                    # instead of bailing on one transient error.
+                    verdict = SparseVerdict(
+                        feasible=True,
+                        reason=(
+                            f"Verdict LLM call failed for sparse loss "
+                            f"{sparse_loss:.3g}; treating as feasible-unknown "
+                            "and continuing to the next attempt."
+                        ),
+                        confidence="low",
+                        should_retry=True,
+                    )
+                _record_verdict_and_pushes(run, verdict)
+            else:
+                ratio = sparse_loss / best_before if best_before else float("inf")
+                verdict = SparseVerdict(
+                    feasible=False,
+                    reason=(
+                        f"Sparse loss {sparse_loss:.3g} is {ratio:.1f}× the "
+                        f"best-so-far ({best_before:.3g}); judge LLM skipped to "
+                        "save budget on a clearly-worse attempt."
+                    ),
+                    confidence="high",
+                    should_retry=True,
+                )
+                _record_verdict_and_pushes(run, verdict)
+
+            improved = _update_best_if_better(run, attempt, sparse_loss)
+            _record_attempt(
+                run,
+                attempt,
+                was_feasible=verdict.feasible,
+                sim_status="ok",
+                reason=verdict.reason,
+                confidence=verdict.confidence,
+                sparse_best_loss=sparse_loss,
+            )
+
+            if improved:
+                no_improvement_streak = 0
+            else:
+                no_improvement_streak += 1
+            if no_improvement_streak >= run.max_no_improvement_streak:
+                return _finalize_winner(run)
+
+            keep_looking = verdict.should_retry
+            if not keep_looking:
+                return _finalize_winner(run)
+            if attempt >= max_attempts or run.stop_event.is_set():
+                return _finalize_winner(run)
+    finally:
+        # On exception mid-iteration the loop never reaches _finalize_winner;
+        # without this push the UI would be stuck on "Attempt N of 25".
+        if not getattr(run, "_history_finalized", False):
+            _persist_retry_history(run)
+            if run.retry_history:
+                run.push(
+                    "candidate_history_final",
+                    {
+                        "candidates": [
+                            a.model_dump(mode="json") for a in run.retry_history
+                        ],
+                        "winner_attempt_index": run.best_attempt_index,
+                    },
+                )
+            run._history_finalized = True
+    return _finalize_winner(run)
+
+
+def _record_attempt(
+    run: Run,
+    attempt: int,
+    *,
+    was_feasible: bool,
+    sim_status: str,
+    reason: str,
+    confidence: str | None,
+    sparse_best_loss: float | None,
+) -> None:
+    assert run.lattice_design is not None
+    run.retry_history.append(
+        RetryAttempt(
+            attempt_index=attempt,
+            lattice=run.lattice_design,
+            sim_status=sim_status,
+            verdict_reason=reason,
+            verdict_confidence=confidence,
+            was_feasible=was_feasible,
+            sparse_best_loss=sparse_best_loss,
+        )
+    )
+
+
+def _update_best_if_better(run: Run, attempt: int, sparse_loss: float | None) -> bool:
+    """Track the best attempt across the loop. Returns True iff this attempt
+    became the new winner.
+
+    Preference order: feasible always beats infeasible (a feasible design that
+    scored badly is more useful downstream than a tightly-converged infeasible
+    one); within the same feasibility class, lower sparse_loss wins.
+    """
+    if run.lattice_design is None:
+        return False
+    new_feasible = run.sparse_verdict is not None and run.sparse_verdict.feasible
+    cur_feasible = (
+        run.best_sparse_verdict is not None and run.best_sparse_verdict.feasible
+    )
+
+    if run.best_lattice is None:
+        should_update = True
+    elif new_feasible and not cur_feasible:
+        should_update = True
+    elif (not new_feasible) and cur_feasible:
+        should_update = False
+    else:
+        if sparse_loss is None:
+            should_update = False
+        elif run.best_sparse_loss is None or sparse_loss < run.best_sparse_loss:
+            should_update = True
+        else:
+            should_update = False
+
+    if should_update:
+        run.best_lattice = run.lattice_design
+        run.best_simulation = run.simulation_result
+        run.best_sparse_result = run.sparse_eval_result
+        run.best_sparse_verdict = run.sparse_verdict
+        run.best_sparse_loss = sparse_loss
+        run.best_attempt_index = attempt
+    return should_update
+
+
+def _finalize_winner(run: Run) -> bool:
+    """Promote the winning lattice/simulation/sparse data to active state and
+    persist the candidate history. Returns True iff the winner is a feasible
+    lattice ready for full optimization."""
+    _persist_retry_history(run)
+    if run.retry_history:
+        run.push(
+            "candidate_history_final",
+            {
+                "candidates": [a.model_dump(mode="json") for a in run.retry_history],
+                "winner_attempt_index": run.best_attempt_index,
+            },
+        )
+    run._history_finalized = True
+    if run.best_lattice is None:
+        _mark_downstream_skipped(run)
+        return False
+    winner_changed = run.lattice_design is not run.best_lattice
+    if winner_changed:
+        run.lattice_design = run.best_lattice
+        run.simulation_result = run.best_simulation
+        run.sparse_eval_result = run.best_sparse_result
+        run.sparse_verdict = run.best_sparse_verdict
+        _save_artifact(run, "lattice.json", run.best_lattice.model_dump(mode="json"))
+        if run.best_simulation is not None:
+            _save_artifact(
+                run,
+                "simulation.json",
+                run.best_simulation.model_dump(mode="json"),
+            )
+        if run.best_sparse_result is not None:
+            _save_artifact(
+                run,
+                "sparse_eval.json",
+                run.best_sparse_result.model_dump(mode="json"),
+            )
+        if run.best_sparse_verdict is not None:
+            _save_artifact(
+                run,
+                "sparse_verdict.json",
+                run.best_sparse_verdict.model_dump(mode="json"),
+            )
+    run.push(
+        "winner_selected",
+        {
+            "attempt_index": run.best_attempt_index,
+            "sparse_best_loss": run.best_sparse_loss,
+        },
+    )
+    # The Beamline Layout shows the chosen design, not the latest attempt, so
+    # we reveal it only once the winner is known.
+    run.push("section", {"id": "sec-lattice"})
+    run.push("lattice", run.best_lattice.model_dump(mode="json"))
+    if winner_changed and run.best_simulation is not None:
+        run.push("simulation", run.best_simulation.model_dump(mode="json"))
+    if (
+        winner_changed
+        and run.best_sparse_result is not None
+        and run.best_sparse_verdict is not None
+    ):
+        run.push(
+            "preeval_done",
+            {
+                "sparse_result": run.best_sparse_result.model_dump(mode="json"),
+                "verdict": run.best_sparse_verdict.model_dump(mode="json"),
+            },
+        )
+    # Rebuild the optimization problem against the winning lattice; otherwise
+    # variable names reference the last-iterated lattice and apply_parameters
+    # writes to non-existent magnets.
+    if run.lattice_design is not None and run.confirmed_requirements is not None:
+        try:
+            problem = build_optimization_problem(
+                run.lattice_design, run.confirmed_requirements
+            )
+            if run.simulation_result is not None:
+                problem = prune_nondispersive_sextupoles(
+                    problem, run.lattice_design, run.simulation_result
+                )
+            run.optimization_problem = problem
+            _save_artifact(
+                run,
+                "optimization_problem.json",
+                run.optimization_problem.model_dump(mode="json"),
+            )
+            run.push(
+                "optimization_problem",
+                run.optimization_problem.model_dump(mode="json"),
+            )
+        except ValueError:
+            run.optimization_problem = None
+    is_feasible_winner = (
+        run.best_sparse_verdict is not None and run.best_sparse_verdict.feasible
+    )
+    if not is_feasible_winner:
+        _mark_downstream_skipped(run)
+    return is_feasible_winner
+
+
+def _persist_retry_history(run: Run) -> None:
+    if not run.retry_history:
+        return
+    _save_artifact(
+        run,
+        "retries.json",
+        [a.model_dump(mode="json") for a in run.retry_history],
+    )
+
+
+def _simulation_step(run: Run) -> None:
+    assert run.confirmed_requirements is not None
+    assert run.lattice_design is not None
+    run.push("step", {"step": "step-sim", "status": "running"})
+    result = simulate_design(
+        run.confirmed_requirements.beam, run.lattice_design, seed=run.seed
+    )
+    run.simulation_result = result
+    _save_artifact(run, "simulation.json", result.model_dump(mode="json"))
+    if result.status == "ok":
+        run.push("step", {"step": "step-sim", "status": "done"})
+    else:
+        run.push("step", {"step": "step-sim", "status": "error"})
+    run.push("section", {"id": "sec-simulation"})
+    run.push("simulation", result.model_dump(mode="json"))
+
+
+def _run_sparse_pass(run: Run) -> bool:
+    """Build the optimization problem and run 5 quick evaluations. Returns
+    True iff downstream got a usable sparse_eval_result."""
+    assert run.confirmed_requirements is not None
+    assert run.lattice_design is not None
+    if run.simulation_result is None or run.simulation_result.status != "ok":
+        run.push("step", {"step": "step-preeval", "status": "skipped"})
+        return False
+    try:
+        problem = build_optimization_problem(
+            run.lattice_design, run.confirmed_requirements
+        )
+    except ValueError as exc:
+        run.push("step", {"step": "step-preeval", "status": "skipped"})
+        run.push("preeval_skipped", {"reason": str(exc)})
+        return False
+    # Drop sextupoles with zero chromatic kick by construction (placed outside
+    # any dispersive region) so Xopt doesn't waste evals on dead variables.
+    if run.simulation_result is not None:
+        problem = prune_nondispersive_sextupoles(
+            problem, run.lattice_design, run.simulation_result
+        )
+        if problem.variables_skipped:
+            run.push(
+                "variables_skipped",
+                {"skipped": problem.variables_skipped},
+            )
+    run.optimization_problem = problem
+    _save_artifact(run, "optimization_problem.json", problem.model_dump(mode="json"))
+
+    run.push("step", {"step": "step-preeval", "status": "running"})
+    run.push("section", {"id": "sec-preeval"})
+    run.push("optimization_problem", problem.model_dump(mode="json"))
+
+    def on_iter(event: dict) -> None:
+        run.push("sparse_eval_iter", event)
+
+    sparse = run_optimization(
+        problem=problem,
+        beam=run.confirmed_requirements.beam,
+        lattice=run.lattice_design,
+        requirements=run.confirmed_requirements,
+        on_iteration=on_iter,
+        random_evaluations=5,
+        bayes_evaluations=0,
+        seed=run.seed,
+        stop_event=run.stop_event,
+    )
+    run.sparse_eval_result = sparse
+    _save_artifact(run, "sparse_eval.json", sparse.model_dump(mode="json"))
+
+    if run.stop_event.is_set():
+        run.push("step", {"step": "step-preeval", "status": "error"})
+        return False
+    return True
+
+
+def _judge_via_llm(run: Run) -> SparseVerdict | None:
+    """Call the LLM judge with the current sparse_eval_result; returns None on
+    judge error."""
+    assert run.confirmed_requirements is not None
+    assert run.lattice_design is not None
+    assert run.sparse_eval_result is not None
+    chrom = _maybe_compute_chromaticity(run)
+    run.chromaticity = chrom
+    if chrom is not None:
+        run.push("chromaticity", chrom.model_dump(mode="json"))
+    run.push("thinking", {"active": True, "step": "step-preeval"})
+    try:
+        config = resolve_report_llm_config()
+        verdict = judge_sparse_eval(
+            requirements=run.confirmed_requirements,
+            lattice=run.lattice_design,
+            sparse_result=run.sparse_eval_result,
+            config=config,
+            chromaticity=chrom,
+        )
+    except Exception as exc:
+        run.push("step", {"step": "step-preeval", "status": "error"})
+        run.push("preeval_error", {"message": str(exc)})
+        return None
+    finally:
+        run.push("thinking", {"active": False, "step": "step-preeval"})
+    return verdict
+
+
+def _maybe_compute_chromaticity(run: Run) -> Chromaticity | None:
+    assert run.confirmed_requirements is not None
+    assert run.lattice_design is not None
+    target = run.confirmed_requirements.target
+    has_target = target is not None and (
+        target.chromaticity_x is not None or target.chromaticity_y is not None
+    )
+    has_sext = any(el.kind == "sextupole" for el in run.lattice_design.elements)
+    if not has_target and not has_sext:
+        return None
+    try:
+        return compute_chromaticity(
+            run.confirmed_requirements, run.lattice_design, seed=run.seed
+        )
+    except Exception:
+        # Advisory context for the verdict LLM; never crash the pipeline.
+        return None
+
+
+def _is_contender(sparse_loss: float | None, best_so_far: float | None) -> bool:
+    """True when this attempt is worth asking the LLM about: no baseline yet,
+    or sparse loss is within 20% of the best-so-far."""
+    if best_so_far is None:
+        return True
+    if sparse_loss is None:
+        return False
+    return sparse_loss <= 1.2 * best_so_far
+
+
+def _record_verdict_and_pushes(run: Run, verdict: SparseVerdict) -> None:
+    assert run.sparse_eval_result is not None
+    run.sparse_verdict = verdict
+    _save_artifact(run, "sparse_verdict.json", verdict.model_dump(mode="json"))
+    run.push(
+        "preeval_done",
+        {
+            "sparse_result": run.sparse_eval_result.model_dump(mode="json"),
+            "verdict": verdict.model_dump(mode="json"),
+        },
+    )
+    if verdict.feasible:
+        run.push("step", {"step": "step-preeval", "status": "done"})
+    else:
+        run.push("step", {"step": "step-preeval", "status": "warning"})
+
+
+def _sparse_eval_step(run: Run) -> bool:
+    """Test-only wrapper: sparse pass + LLM judge. The design loop calls the
+    two halves directly so it can skip the judge on non-contender attempts."""
+    if not _run_sparse_pass(run):
+        return False
+    verdict = _judge_via_llm(run)
+    if verdict is None:
+        return False
+    _record_verdict_and_pushes(run, verdict)
+    return True
+
+
+def _mark_downstream_skipped(run: Run) -> None:
+    for step in ("step-budget", "step-optimizer", "step-best"):
+        run.push("step", {"step": step, "status": "skipped"})
+
+
+def _budget_step(run: Run) -> bool:
+    """Block until the user sets an optimization budget; True to continue."""
+    assert run.confirmed_requirements is not None
+    assert run.lattice_design is not None
+    if run.simulation_result is None or run.simulation_result.status != "ok":
+        run.push("step", {"step": "step-budget", "status": "skipped"})
+        run.push("step", {"step": "step-optimizer", "status": "skipped"})
+        return False
+    problem = run.optimization_problem
+    if problem is None:
+        try:
+            problem = build_optimization_problem(
+                run.lattice_design, run.confirmed_requirements
+            )
+        except ValueError as exc:
+            run.push("step", {"step": "step-budget", "status": "skipped"})
+            run.push("step", {"step": "step-optimizer", "status": "skipped"})
+            run.push("optimization_skipped", {"reason": str(exc)})
+            return False
+        run.optimization_problem = problem
+        _save_artifact(
+            run, "optimization_problem.json", problem.model_dump(mode="json")
+        )
+    parsed = run.confirmed_requirements.optimization_budget
+    suggested = parsed if parsed is not None else suggest_budget(problem)
+    run.push("step", {"step": "step-budget", "status": "running"})
+    run.push("section", {"id": "sec-opt-budget"})
+    run.push(
+        "budget_pending",
+        {
+            "suggested": suggested,
+            "parsed_from_prompt": parsed,
+            "num_variables": len(problem.variables),
+            "objective_description": problem.objective_description,
+        },
+    )
+    while not run.stop_event.is_set():
+        if run.budget_event.wait(timeout=0.5):
+            break
+    if run.stop_event.is_set():
+        run.push("step", {"step": "step-budget", "status": "error"})
+        return False
+    if run.budget_value is None:
+        run.budget_value = suggested
+    run.push("step", {"step": "step-budget", "status": "done"})
+    run.push("budget_set", {"budget": run.budget_value})
+    return True
+
+
+def _optimization_step(run: Run) -> None:
+    assert run.confirmed_requirements is not None
+    assert run.lattice_design is not None
+    assert run.optimization_problem is not None
+    assert run.budget_value is not None
+    problem = run.optimization_problem
+    random_n, bayes_n = split_budget(run.budget_value)
+    run.push("step", {"step": "step-optimizer", "status": "running"})
+    run.push("section", {"id": "sec-optimization"})
+    run.push("optimization_problem", problem.model_dump(mode="json"))
+
+    def on_iteration(event: dict) -> None:
+        run.push("optimization_iter", event)
+
+    result = run_optimization(
+        problem=problem,
+        beam=run.confirmed_requirements.beam,
+        lattice=run.lattice_design,
+        requirements=run.confirmed_requirements,
+        on_iteration=on_iteration,
+        random_evaluations=random_n,
+        bayes_evaluations=bayes_n,
+        seed=run.seed,
+        stop_event=run.stop_event,
+    )
+    run.optimization_result = result
+    _save_artifact(run, "optimization.json", result.model_dump(mode="json"))
+    if result.status == "ok":
+        run.push("step", {"step": "step-optimizer", "status": "done"})
+    else:
+        run.push("step", {"step": "step-optimizer", "status": "error"})
+    run.push("optimization", result.model_dump(mode="json"))
+    if result.status == "ok" and result.best_params:
+        _emit_best_solution(run, result)
+
+
+def _emit_best_solution(run: Run, result: OptimizationResult) -> None:
+    assert run.lattice_design is not None
+    assert run.confirmed_requirements is not None
+    run.push("step", {"step": "step-best", "status": "running"})
+    tuned = apply_parameters(run.lattice_design, result.best_params)
+    tuned = augment_lattice_units(run.confirmed_requirements.beam, tuned)
+    tuned_sim = simulate_design(run.confirmed_requirements.beam, tuned, seed=run.seed)
+    run.tuned_lattice = tuned
+    run.tuned_simulation = tuned_sim
+    best_payload: dict = {
+        "tuned_lattice": tuned.model_dump(mode="json"),
+        "tuned_simulation": tuned_sim.model_dump(mode="json"),
+        "initial_loss": result.initial_loss,
+        "best_loss": result.best_loss,
+        "best_params": result.best_params,
+        "objective_names": list(result.objective_names),
+        "initial_losses": (
+            dict(result.initial_losses) if result.initial_losses else None
+        ),
+        "best_losses": dict(result.best_losses) if result.best_losses else None,
+        "recommended_point_index": result.recommended_point_index,
+        "pareto_front_size": len(result.pareto_front),
+    }
+    tuned_chrom = _maybe_compute_chromaticity_on(run, tuned)
+    if tuned_chrom is not None:
+        run.tuned_chromaticity = tuned_chrom
+        best_payload["chromaticity"] = tuned_chrom.model_dump(mode="json")
+    # Quality is computed here (rather than only in _finalize_run) so the
+    # Best Solution card and Results pill render the honest signal before
+    # the report-generation step finishes.
+    quality_status, quality_reason = _evaluate_run_quality(run, None)
+    best_payload["quality_status"] = quality_status
+    best_payload["quality_reason"] = quality_reason
+    # Hook for V3's autonomous loop: when BO didn't actually improve from the
+    # planner seed, mark the run as a candidate for re-planning so the next
+    # iteration can either try a topologically different design or widen the
+    # search. V2 surfaces the signal; the indefinite-loop wrapper in V3 acts on it.
+    if quality_status == "partial":
+        best_payload["replan_recommended"] = True
+        run.push("bo_replan_recommended", {"reason": quality_reason})
+    _save_artifact(run, "best_solution.json", best_payload)
+    run.push("section", {"id": "sec-best-solution"})
+    run.push("best_solution", best_payload)
+    status = "done" if tuned_sim.status == "ok" else "error"
+    run.push("step", {"step": "step-best", "status": status})
+
+
+def _maybe_compute_chromaticity_on(
+    run: Run, lattice: LatticeDesign
+) -> Chromaticity | None:
+    assert run.confirmed_requirements is not None
+    target = run.confirmed_requirements.target
+    has_target = target is not None and (
+        target.chromaticity_x is not None or target.chromaticity_y is not None
+    )
+    has_sext = any(el.kind == "sextupole" for el in lattice.elements)
+    if not has_target and not has_sext:
+        return None
+    try:
+        return compute_chromaticity(run.confirmed_requirements, lattice, seed=run.seed)
+    except Exception:
+        return None
+
+
+def _report_step(run: Run) -> None:
+    if (
+        run.confirmed_requirements is None
+        or run.lattice_design is None
+        or run.simulation_result is None
+    ):
+        run.push("step", {"step": "step-reporter", "status": "skipped"})
+        return
+    run.push("step", {"step": "step-reporter", "status": "running"})
+    run.push("thinking", {"active": True, "step": "step-reporter"})
+    try:
+        config = resolve_report_llm_config()
+        output = generate_report(
+            requirements=run.confirmed_requirements,
+            lattice=run.lattice_design,
+            simulation=run.simulation_result,
+            optimization=run.optimization_result,
+            tuned_simulation=run.tuned_simulation,
+            config=config,
+            sparse_verdict=run.sparse_verdict,
+            chromaticity=run.tuned_chromaticity or run.chromaticity,
+        )
+    except Exception as exc:
+        run.push("step", {"step": "step-reporter", "status": "error"})
+        run.push("report_error", {"message": str(exc)})
+        return
+    finally:
+        run.push("thinking", {"active": False, "step": "step-reporter"})
+    run.report_name = output.name
+    _save_artifact(run, "report.json", output.model_dump(mode="json"))
+    _save_artifact(run, "report.md", output.report)
+    run.push("step", {"step": "step-reporter", "status": "done"})
+    run.push("section", {"id": "sec-results"})
+    run.push("report", output.model_dump(mode="json"))
+
+
+class _NoCacheStatic(StaticFiles):
+    """Force revalidation so a cached app.js can't silently drop new SSE handlers."""
+
+    async def get_response(self, path: str, scope: Scope):
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
+def _asset_version() -> str:
+    h = hashlib.sha256()
+    for name in ("app.js", "style.css"):
+        h.update((STATIC_DIR / name).read_bytes())
+    return h.hexdigest()[:12]
+
+
+@app.get("/", response_class=HTMLResponse)
+@app.get("/index.html", response_class=HTMLResponse)
+def index():
+    """Serve index.html with hash-versioned ?v= on asset URLs."""
+    html = (STATIC_DIR / "index.html").read_text()
+    v = _asset_version()
+    html = html.replace('"/app.js"', f'"/app.js?v={v}"').replace(
+        '"/style.css"', f'"/style.css?v={v}"'
+    )
+    return HTMLResponse(content=html, headers={"Cache-Control": "no-cache"})
+
+
+app.mount("/", _NoCacheStatic(directory=STATIC_DIR, html=True), name="static")
+
+
+def run_server(
+    host: str = "localhost",
+    port: int = 8080,
+    runs_dir: Path = Path("runs"),
+) -> None:
+    global _runs_dir
+    _runs_dir = runs_dir
+    print(f"Agentic Accelerator Design  →  http://{host}:{port}")
+    print(f"Run artifacts:              {runs_dir.resolve()}")
+    print("Ctrl-C to stop.\n")
+    uvicorn.run(app, host=host, port=port, log_level="warning")
