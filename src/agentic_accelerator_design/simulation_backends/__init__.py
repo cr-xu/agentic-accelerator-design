@@ -50,3 +50,4 @@ __all__ = [
 # call at module bottom). Each backend module is import-safe even when its
 # runtime deps are missing; is_available() surfaces that at call time.
 from . import cheetah as _cheetah  # noqa: E402,F401
+from . import elegant as _elegant  # noqa: E402,F401
