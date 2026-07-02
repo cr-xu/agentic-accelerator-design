@@ -38,7 +38,7 @@ dependencies = [
     { name = "litellm" },
     { name = "pydantic" },
     { name = "pyyaml" },
-    { name = "sdds" },
+    { name = "soliday-sdds" },
     { name = "uvicorn" },
     { name = "xopt" },
 ]
@@ -58,7 +58,7 @@ requires-dist = [
     { name = "litellm", specifier = ">=1.86.0" },
     { name = "pydantic", specifier = ">=2.11" },
     { name = "pyyaml", specifier = ">=6.0" },
-    { name = "sdds", specifier = ">=0.4" },
+    { name = "soliday-sdds", specifier = "==5.7.6" },
     { name = "uvicorn", specifier = ">=0.49.0" },
     { name = "xopt", specifier = ">=3.0.0" },
 ]
@@ -2157,18 +2157,6 @@ wheels = [
 ]
 
 [[package]]
-name = "sdds"
-version = "0.4.3"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "numpy" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/c5/41/fba3994d22c4565816843fd05c779a3fed54221a16e947f358811d19c69e/sdds-0.4.3.tar.gz", hash = "sha256:c5c9b8b82283c7c3fcd7d5416f686a93132a0e3447e527833f829d2b16dc71df", size = 14706, upload-time = "2025-11-13T10:17:43.782Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/db/ba/3fa2e90b6dbe334a741371ae54b904df8359c94e66aa5ea0db002ad21bb3/sdds-0.4.3-py3-none-any.whl", hash = "sha256:5138a19883709ec1b7394756f3d85deaed04bd4a99c4ace3f9c2e258abb9b103", size = 13097, upload-time = "2025-11-13T10:17:42.533Z" },
-]
-
-[[package]]
 name = "setuptools"
 version = "81.0.0"
 source = { registry = "https://pypi.org/simple" }
@@ -2202,6 +2190,17 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/a2/87/a6771e1546d97e7e041b6ae58d80074f81b7d5121207425c964ddf5cfdbd/sniffio-1.3.1.tar.gz", hash = "sha256:f4324edc670a0f49750a81b895f35c3adb843cca46f0530f79fc1babb23789dc", size = 20372, upload-time = "2024-02-25T23:20:04.057Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/e9/44/75a9c9421471a6c4805dbf2356f7c181a29c1879239abab1ea2cc8f38b40/sniffio-1.3.1-py3-none-any.whl", hash = "sha256:2f6da418d1f1e0fddd844478f41680e794e6051915791a034ff65e5f100525a2", size = 10235, upload-time = "2024-02-25T23:20:01.196Z" },
+]
+
+[[package]]
+name = "soliday-sdds"
+version = "5.7.6"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/76/69/ac51f23bf1709d7f5189740d5ab95000408e07a19cc88e9bb34ec885d083/soliday_sdds-5.7.6-py3-none-macosx_11_0_arm64.whl", hash = "sha256:b5207a502f6521bc07599ba80d4bbb950198cb40fe124d6ee827bf55efd52f9f", size = 370009, upload-time = "2026-02-17T21:26:43.368Z" },
+    { url = "https://files.pythonhosted.org/packages/dd/00/303caa75269540b350ceb812d70bc49d5bc0dd0d520be97948248e6f95fb/soliday_sdds-5.7.6-py3-none-macosx_11_0_x86_64.whl", hash = "sha256:b2a9d3ec690b45e7240d02e5754bc95b8ec5897a9bfa83c034bb8c7150ea1552", size = 413460, upload-time = "2026-02-17T21:27:09.308Z" },
+    { url = "https://files.pythonhosted.org/packages/67/03/be66cbffab5b4ab0662ba871fca3fa478e2498b8023bbd6171031684e85c/soliday_sdds-5.7.6-py3-none-manylinux_2_17_x86_64.whl", hash = "sha256:e28f275de2d267cff36399e52da0c0f86c8b7ce8f3f265ce83765d631bcc3eaa", size = 1826806, upload-time = "2026-02-17T21:26:24.757Z" },
+    { url = "https://files.pythonhosted.org/packages/5b/9a/504328115f4c0e7c738af9b62064d26195e348006fc286073aef529d4a81/soliday_sdds-5.7.6-py3-none-win_amd64.whl", hash = "sha256:7ece012b8a140f37f3e0d4d0c15ab56e3c0cb76bcfec454c1a0b451e096792a8", size = 653829, upload-time = "2026-02-17T21:27:41.288Z" },
 ]
 
 [[package]]
