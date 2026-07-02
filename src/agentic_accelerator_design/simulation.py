@@ -1,21 +1,13 @@
-"""Cheetah-backed lattice simulation helpers."""
+"""Physics helpers plus the backend-dispatching simulate_design entry point."""
 
 from __future__ import annotations
 
 import math
-import os
-from typing import Any
-
-# Must run BEFORE any torch/cheetah import; combined with
-# torch.use_deterministic_algorithms below, gives reproducible best_loss
-# within a single host.
-os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 
 from .models import (
     BeamInput,
     LatticeDesign,
     SimulationResult,
-    TwissPoint,
 )
 
 REST_MASS_eV = {
@@ -32,19 +24,11 @@ CHARGE_NUMBER = {
 
 _C_GeV_per_T_m = 0.299792458
 
+DEFAULT_NUM_PARTICLES = 2000
+
 
 class MissingDependencyError(RuntimeError):
     pass
-
-
-def _as_float(value: Any) -> float:
-    if hasattr(value, "detach"):
-        value = value.detach()
-    if hasattr(value, "cpu"):
-        value = value.cpu()
-    if hasattr(value, "item"):
-        value = value.item()
-    return float(value)
 
 
 def total_energy_eV(particle: str, kinetic_eV: float) -> float:
@@ -185,231 +169,19 @@ def augment_lattice_units(beam: BeamInput, lattice: LatticeDesign) -> LatticeDes
     return lattice.model_copy(update={"elements": new_elements})
 
 
-DEFAULT_NUM_PARTICLES = 2000
-
-
 def simulate_design(
     beam: BeamInput,
     lattice: LatticeDesign,
     *,
     seed: int = 0,
     num_particles: int = DEFAULT_NUM_PARTICLES,
+    backend: str = "cheetah",
 ) -> SimulationResult:
-    """Track BeamInput through the LatticeDesign and return Twiss at every element boundary."""
-    try:
-        import cheetah
-        import torch
-    except ImportError as exc:  # pragma: no cover - depends on uv sync.
-        raise MissingDependencyError(
-            "Simulation requires `cheetah-accelerator`; run `uv sync`."
-        ) from exc
+    """Track BeamInput through LatticeDesign using the named simulation backend."""
+    # Lazy import so simulation.py stays importable in environments that
+    # don't have every backend's runtime deps at module-load time.
+    from .simulation_backends import get_backend
 
-    # warn_only=True because botorch uses a few ops without a deterministic kernel.
-    try:
-        torch.use_deterministic_algorithms(True, warn_only=True)
-    except RuntimeError, AttributeError:
-        pass
-    torch.manual_seed(seed)
-
-    total_e = total_energy_eV(beam.particle, beam.energy_eV)
-    rest = REST_MASS_eV[beam.particle]
-    gamma = total_e / rest
-    beta_rel = math.sqrt(max(0.0, 1.0 - 1.0 / (gamma * gamma)))
-    if beta_rel <= 0:
-        raise ValueError(
-            f"Kinetic energy {beam.energy_eV} eV is too low for {beam.particle}"
-        )
-
-    eps_x = beam.emittance_x_normalized_m_rad / (beta_rel * gamma)
-    eps_y = beam.emittance_y_normalized_m_rad / (beta_rel * gamma)
-
-    # Floor sigma_p so the 6x6 covariance stays positive-definite for Cheetah's
-    # Cholesky-based sampler; 1e-12 is numerically negligible downstream.
-    sigma_p_floor = max(float(beam.energy_spread), 1.0e-12)
-    incoming = cheetah.ParticleBeam.from_twiss(
-        num_particles=num_particles,
-        beta_x=torch.tensor(beam.twiss_x.beta_m),
-        alpha_x=torch.tensor(beam.twiss_x.alpha),
-        emittance_x=torch.tensor(eps_x),
-        beta_y=torch.tensor(beam.twiss_y.beta_m),
-        alpha_y=torch.tensor(beam.twiss_y.alpha),
-        emittance_y=torch.tensor(eps_y),
-        dispersion_x=torch.tensor(beam.twiss_x.dispersion_m),
-        dispersion_y=torch.tensor(beam.twiss_y.dispersion_m),
-        dispersion_px=torch.tensor(beam.twiss_x.dispersion_prime),
-        dispersion_py=torch.tensor(beam.twiss_y.dispersion_prime),
-        sigma_p=torch.tensor(sigma_p_floor),
-        energy=torch.tensor(total_e),
-        species=cheetah.Species(beam.particle),
+    return get_backend(backend).simulate(
+        beam, lattice, seed=seed, num_particles=num_particles
     )
-
-    warnings: list[str] = []
-    elements = []
-    for el in lattice.elements:
-        ch_el, warn = _build_cheetah_element(el, cheetah, torch, total_e, beam.particle)
-        elements.append(ch_el)
-        if warn:
-            warnings.append(warn)
-
-    points = [_twiss_point(incoming, 0.0)]
-    current = incoming
-    s = 0.0
-    for ch_el, src in zip(elements, lattice.elements):
-        try:
-            current = ch_el.track(current)
-        except Exception as exc:
-            return SimulationResult(
-                status="failed",
-                incoming=points[0],
-                outgoing=points[-1],
-                per_element=points,
-                total_length_m=s,
-                warnings=warnings,
-                error=f"Tracking failed at element {src.name!r}: {exc}",
-            )
-        s += src.length_m
-        pt = _twiss_point(current, s)
-        points.append(pt)
-        if not (math.isfinite(pt.beta_x_m) and math.isfinite(pt.beta_y_m)):
-            return SimulationResult(
-                status="failed",
-                incoming=points[0],
-                outgoing=pt,
-                per_element=points,
-                total_length_m=s,
-                warnings=warnings,
-                error=(
-                    f"Beam envelope diverged after element {src.name!r} "
-                    f"(beta_x={pt.beta_x_m}, beta_y={pt.beta_y_m})"
-                ),
-            )
-
-    return SimulationResult(
-        status="ok",
-        incoming=points[0],
-        outgoing=points[-1],
-        per_element=points,
-        total_length_m=s,
-        warnings=warnings,
-    )
-
-
-def _build_cheetah_element(
-    el, cheetah, torch, total_energy_eV_: float, particle: str
-) -> tuple[Any, str | None]:
-    L = torch.tensor(el.length_m)
-    name = el.name
-    kind = el.kind
-    if kind == "drift":
-        return cheetah.Drift(length=L, name=name), None
-    if kind == "quadrupole":
-        k1 = (
-            el.k1_1_per_m2
-            if el.k1_1_per_m2 is not None
-            else gradient_to_k1(el.gradient_T_per_m, total_energy_eV_, particle)
-        )
-        return cheetah.Quadrupole(length=L, k1=torch.tensor(k1), name=name), None
-    if kind == "sextupole":
-        k2 = (
-            el.k2_1_per_m3
-            if el.k2_1_per_m3 is not None
-            else sextupole_gradient_to_k2(
-                el.gradient2_T_per_m2, total_energy_eV_, particle
-            )
-        )
-        # At linear order a Sextupole is a drift; rely on Cheetah's default
-        # second-order tracking so k2 actually affects the beam.
-        return (
-            cheetah.Sextupole(length=L, k2=torch.tensor(k2), name=name),
-            None,
-        )
-    if kind == "octupole":
-        return cheetah.Drift(length=L, name=name), None
-    if kind == "dipole":
-        angle = (
-            el.bend_angle_rad
-            if el.bend_angle_rad is not None
-            else field_to_bend_angle(
-                el.field_T, el.length_m, total_energy_eV_, particle
-            )
-        )
-        return (
-            cheetah.Dipole(
-                length=L,
-                angle=torch.tensor(angle),
-                dipole_e1=torch.tensor(el.edge_angle_in_rad),
-                dipole_e2=torch.tensor(el.edge_angle_out_rad),
-                gap=torch.tensor(el.gap_m),
-                fringe_integral=torch.tensor(el.fringe_field_integral),
-                name=name,
-            ),
-            None,
-        )
-    if kind == "solenoid":
-        k = (
-            el.k_1_per_m
-            if el.k_1_per_m is not None
-            else solenoid_field_to_k(el.field_T, total_energy_eV_, particle)
-        )
-        return cheetah.Solenoid(length=L, k=torch.tensor(k), name=name), None
-    if kind == "cavity":
-        return (
-            cheetah.Cavity(
-                length=L,
-                voltage=torch.tensor(el.voltage_V),
-                phase=torch.tensor(el.phase_rad),
-                frequency=torch.tensor(el.frequency_Hz),
-                name=name,
-            ),
-            None,
-        )
-    if kind == "hcor":
-        angle = _corrector_angle(el, total_energy_eV_, particle)
-        return (
-            cheetah.HorizontalCorrector(length=L, angle=torch.tensor(angle), name=name),
-            None,
-        )
-    if kind == "vcor":
-        angle = _corrector_angle(el, total_energy_eV_, particle)
-        return (
-            cheetah.VerticalCorrector(length=L, angle=torch.tensor(angle), name=name),
-            None,
-        )
-    if kind in {"monitor", "marker"}:
-        return cheetah.Drift(length=L, name=name), None
-    raise ValueError(f"Unknown element kind: {kind!r}")
-
-
-def _corrector_angle(el, total_energy_eV_: float, particle: str) -> float:
-    if el.angle_rad is not None:
-        return el.angle_rad
-    if el.field_integral_T_m is not None:
-        return corrector_field_integral_to_angle(
-            el.field_integral_T_m, total_energy_eV_, particle
-        )
-    return 0.0
-
-
-def _twiss_point(beam: Any, s: float) -> TwissPoint:
-    return TwissPoint(
-        s_m=float(s),
-        beta_x_m=_as_float(beam.beta_x),
-        alpha_x=_as_float(beam.alpha_x),
-        beta_y_m=_as_float(beam.beta_y),
-        alpha_y=_as_float(beam.alpha_y),
-        sigma_x_m=_as_float(beam.sigma_x),
-        sigma_y_m=_as_float(beam.sigma_y),
-        energy_eV=_as_float(beam.energy),
-        dispersion_x_m=_safe_dispersion(beam, "dispersion_x"),
-        dispersion_y_m=_safe_dispersion(beam, "dispersion_y"),
-    )
-
-
-def _safe_dispersion(beam: Any, attr: str) -> float:
-    # Collapse nan/inf to 0.0 rather than poisoning downstream chromaticity
-    # metrics; ParticleBeam exposes it as a sample moment and can return junk.
-    value = getattr(beam, attr, None)
-    if value is None:
-        return 0.0
-    v = _as_float(value)
-    return v if math.isfinite(v) else 0.0

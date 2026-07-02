@@ -45,3 +45,8 @@ __all__ = [
     "register_backend",
     "unregister_backend",
 ]
+
+# Auto-register built-in backends for their side effect (register_backend
+# call at module bottom). Each backend module is import-safe even when its
+# runtime deps are missing; is_available() surfaces that at call time.
+from . import cheetah as _cheetah  # noqa: E402,F401

@@ -18,12 +18,14 @@ from pydantic import BaseModel
 from .models import BeamInput, LatticeDesign, ParsedRequirements, TwissPoint
 from .simulation import (
     REST_MASS_eV,
-    _as_float,
-    _build_cheetah_element,
-    _safe_dispersion,
     gradient_to_k1,
     sextupole_gradient_to_k2,
     total_energy_eV,
+)
+from .simulation_backends.cheetah import (
+    _as_float,
+    _build_cheetah_element,
+    _safe_dispersion,
 )
 
 DEFAULT_DELTA = 1.0e-3
