@@ -1,0 +1,209 @@
+"""Tests for the Elegant .lte parser."""
+
+import pytest
+
+from agentic_accelerator_design.ingest import (
+    LteParseError,
+    parse_lte,
+)
+
+
+def test_parse_minimal_drift_quad_drift_lattice():
+    text = """
+    D1: DRIF, L=1.0
+    Q1: QUAD, L=0.2, K1=1.5
+    LATTICE: LINE=(D1, Q1, D1)
+    """
+    parsed = parse_lte(text)
+    assert parsed.warnings == []
+    lat = parsed.lattice
+    assert lat.name == "LATTICE"
+    assert [e.kind for e in lat.elements] == ["drift", "quadrupole", "drift"]
+    assert lat.elements[0].length_m == 1.0
+    assert lat.elements[1].length_m == 0.2
+    assert lat.elements[1].k1_1_per_m2 == 1.5
+
+
+def test_parser_uppercases_element_type_but_preserves_original_name_case():
+    text = """
+    myQuad: kquad, L=0.5, K1=1.0
+    LINE1: LINE=(myQuad)
+    """
+    parsed = parse_lte(text)
+    assert parsed.lattice.elements[0].name == "myQuad"
+    assert parsed.lattice.elements[0].kind == "quadrupole"
+
+
+def test_parser_strips_comments_and_ignores_bang_prefix():
+    text = """
+    ! header comment
+    D1: DRIF, L=2.0  ! inline comment about the drift
+    LINE1: LINE=(D1)
+    ! trailing comment
+    """
+    parsed = parse_lte(text)
+    assert parsed.warnings == []
+    assert parsed.lattice.elements[0].length_m == 2.0
+
+
+def test_parser_dipole_maps_hgap_to_full_gap():
+    text = """
+    B1: CSBEND, L=1.0, ANGLE=0.1, E1=0.05, E2=-0.05, HGAP=0.02, FINT=0.5
+    LINE1: LINE=(B1)
+    """
+    parsed = parse_lte(text)
+    dipole = parsed.lattice.elements[0]
+    assert dipole.kind == "dipole"
+    assert dipole.bend_angle_rad == 0.1
+    assert dipole.edge_angle_in_rad == 0.05
+    assert dipole.edge_angle_out_rad == -0.05
+    # HGAP=0.02 (half) → gap_m=0.04 (full)
+    assert dipole.gap_m == pytest.approx(0.04)
+    assert dipole.fringe_field_integral == 0.5
+
+
+def test_parser_expands_sublines_recursively():
+    text = """
+    D: DRIF, L=1.0
+    Q: QUAD, L=0.2, K1=1.0
+    CELL: LINE=(D, Q, D)
+    RING: LINE=(CELL, CELL, CELL)
+    """
+    parsed = parse_lte(text)
+    assert len(parsed.lattice.elements) == 9
+    assert [e.kind for e in parsed.lattice.elements] == [
+        "drift",
+        "quadrupole",
+        "drift",
+    ] * 3
+
+
+def test_parser_handles_multi_line_line_definition_via_unclosed_paren():
+    text = """
+    D: DRIF, L=1.0
+    Q: QUAD, L=0.2, K1=1.0
+    LONG: LINE=(D,
+                Q,
+                D,
+                Q,
+                D)
+    """
+    parsed = parse_lte(text)
+    assert len(parsed.lattice.elements) == 5
+
+
+def test_parser_handles_multi_line_via_ampersand_continuation():
+    text = """
+    D: DRIF, L=1.0
+    Q: QUAD, L=0.2, K1=1.0
+    LONG: LINE=(D, Q, &
+                D, Q, &
+                D)
+    """
+    parsed = parse_lte(text)
+    assert len(parsed.lattice.elements) == 5
+
+
+def test_parser_respects_use_directive():
+    text = """
+    D: DRIF, L=1.0
+    LINE1: LINE=(D, D)
+    LINE2: LINE=(D, D, D)
+    USE, LINE1
+    """
+    parsed = parse_lte(text)
+    assert parsed.lattice.name == "LINE1"
+    assert len(parsed.lattice.elements) == 2
+
+
+def test_parser_falls_back_to_last_defined_beamline_without_use():
+    text = """
+    D: DRIF, L=1.0
+    FIRST: LINE=(D, D)
+    LAST: LINE=(D, D, D)
+    """
+    parsed = parse_lte(text)
+    assert parsed.lattice.name == "LAST"
+    assert len(parsed.lattice.elements) == 3
+
+
+def test_parser_unknown_element_type_falls_back_to_drift_with_warning():
+    text = """
+    U1: WEIRDMAGNET, L=0.5, MAGIC=42
+    LINE1: LINE=(U1)
+    """
+    parsed = parse_lte(text)
+    assert parsed.lattice.elements[0].kind == "drift"
+    assert parsed.lattice.elements[0].length_m == 0.5
+    assert any("WEIRDMAGNET" in w for w in parsed.warnings)
+
+
+def test_parser_raises_on_unresolved_element_reference():
+    text = """
+    D: DRIF, L=1.0
+    LINE1: LINE=(D, GHOST)
+    """
+    with pytest.raises(LteParseError, match="unresolved"):
+        parse_lte(text)
+
+
+def test_parser_raises_on_no_beamline_defined():
+    text = """
+    D: DRIF, L=1.0
+    Q: QUAD, L=0.2, K1=1.0
+    """
+    with pytest.raises(LteParseError, match="no beamline"):
+        parse_lte(text)
+
+
+def test_parser_raises_on_circular_beamline_reference():
+    text = """
+    D: DRIF, L=1.0
+    A: LINE=(D, B)
+    B: LINE=(D, A)
+    """
+    with pytest.raises(LteParseError, match="circular"):
+        parse_lte(text)
+
+
+def test_parser_reversal_flag_only_warns_for_asymmetric_dipole():
+    text = """
+    D: DRIF, L=1.0
+    BSYM: CSBEND, L=1.0, ANGLE=0.1, E1=0.05, E2=0.05
+    BASYM: CSBEND, L=1.0, ANGLE=0.1, E1=0.05, E2=-0.05
+    LINE1: LINE=(-BSYM, -BASYM, D)
+    """
+    parsed = parse_lte(text)
+    # Only BASYM should trigger the asymmetric-dipole reversal warning.
+    reversal_warnings = [w for w in parsed.warnings if "reversed" in w]
+    assert len(reversal_warnings) == 1
+    assert "BASYM" in reversal_warnings[0]
+
+
+def test_parser_semicolon_line_terminator_is_stripped():
+    text = """
+    D: DRIF, L=1.0;
+    LINE1: LINE=(D, D);
+    """
+    parsed = parse_lte(text)
+    assert len(parsed.lattice.elements) == 2
+
+
+def test_parser_use_directive_accepts_variant_syntaxes():
+    for use_line in ("USE, LINE1", "USE = LINE1", "USE LINE1"):
+        text = f"""
+        D: DRIF, L=1.0
+        LINE1: LINE=(D, D)
+        {use_line}
+        """
+        assert parse_lte(text).lattice.name == "LINE1"
+
+
+def test_parser_use_of_unknown_beamline_raises():
+    text = """
+    D: DRIF, L=1.0
+    LINE1: LINE=(D, D)
+    USE, NONEXISTENT
+    """
+    with pytest.raises(LteParseError, match="NONEXISTENT"):
+        parse_lte(text)
