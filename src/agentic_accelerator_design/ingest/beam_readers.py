@@ -5,14 +5,16 @@ particle representation, which already exposes ``beta_x``, ``alpha_x``,
 ``emittance_x``, etc. as computed properties. Twiss extraction to our
 ``BeamInput`` happens in ``beam_twiss.py``.
 
-Supported file extensions:
-    - ``.h5`` / ``.hdf5``: openPMD-beamphysics HDF5 (via Cheetah's
-      ``from_openpmd_file``, which uses ``pmd_beamphysics`` under the hood)
-    - ``.sdds`` / ``.out`` / ``.bun`` / ``.beam``: Elegant SDDS particle
-      output (via Cheetah's ``from_elegant``, which uses ``soliday.sdds``)
-    - ``.pkl`` / ``.pickle``: Cheetah ``ParticleBeam`` pickle (stdlib
-      ``pickle.load`` — the object round-trips because ParticleBeam is a
-      ``torch.nn.Module`` and its buffers pickle natively)
+Dispatch is by **file contents**, not extension: SDDS in particular can
+ship with arbitrary extensions, and users shouldn't have to rename
+their files. The first 16 bytes tell us which reader to call:
+
+    - openPMD HDF5:   ``\x89HDF\r\n\x1a\n`` (HDF5 standard magic)
+    - Elegant SDDS:   ASCII ``SDDS1`` / ``SDDS2`` on the first line
+    - Cheetah pickle: ``\x80`` (pickle protocol marker) + protocol byte
+
+If the header matches none of those we raise BeamFormatError with a
+message that lists the recognized formats.
 """
 
 from __future__ import annotations
@@ -21,21 +23,29 @@ import pickle
 from pathlib import Path
 from typing import Any
 
-_OPENPMD_SUFFIXES = frozenset({".h5", ".hdf5"})
-_SDDS_SUFFIXES = frozenset({".sdds", ".out", ".bun", ".beam"})
-_PICKLE_SUFFIXES = frozenset({".pkl", ".pickle"})
+# HDF5 files always start with these 8 bytes (spec: "HDF5 Format
+# Specification § File Signature").
+_HDF5_MAGIC = b"\x89HDF\r\n\x1a\n"
+# SDDS uses an ASCII header line: "SDDS1" for v1, "SDDS2" for v2. The
+# rest of the file may be ASCII or binary; the header prefix is always
+# ASCII.
+_SDDS_MAGICS = (b"SDDS1", b"SDDS2")
+# Python pickle protocols 2-5 all start with the PROTO opcode 0x80
+# followed by a single byte in {0x02..0x05}. Protocol 0/1 pickles are
+# essentially unused today, so we don't sniff for them.
+_PICKLE_PROTO = 0x80
 
 
 class BeamFormatError(ValueError):
-    """Raised when a beam file's extension or contents can't be interpreted."""
+    """Raised when a beam file's contents can't be interpreted."""
 
 
 def read_beam_file(path: str | Path) -> Any:
     """Load a beam-distribution file and return a Cheetah ``ParticleBeam``.
 
-    Dispatch is by file extension only; contents aren't sniffed. Fails
-    with a helpful message when the extension isn't in the supported
-    set or when the reader raises.
+    Dispatch is by content sniffing on the first 16 bytes, not by file
+    extension — SDDS is often stored with arbitrary extensions, and we
+    don't want users renaming files just to satisfy us.
     """
     p = Path(path)
     if not p.exists():
@@ -43,22 +53,20 @@ def read_beam_file(path: str | Path) -> Any:
     if not p.is_file():
         raise BeamFormatError(f"beam path is not a file: {p!s}")
 
-    suffix = p.suffix.lower()
-    if suffix in _OPENPMD_SUFFIXES:
+    with p.open("rb") as f:
+        header = f.read(16)
+
+    if header.startswith(_HDF5_MAGIC):
         return _read_openpmd_hdf5(p)
-    if suffix in _SDDS_SUFFIXES:
+    if any(header.startswith(m) for m in _SDDS_MAGICS):
         return _read_sdds_beam(p)
-    if suffix in _PICKLE_SUFFIXES:
+    if len(header) >= 2 and header[0] == _PICKLE_PROTO and 2 <= header[1] <= 5:
         return _read_cheetah_pickle(p)
+
     raise BeamFormatError(
-        f"unsupported beam file extension {suffix!r}; supported: "
-        f"{sorted(_OPENPMD_SUFFIXES | _SDDS_SUFFIXES | _PICKLE_SUFFIXES)}"
+        f"unrecognized beam file {p!s}: first 16 bytes {header!r} match "
+        f"no known format (openPMD HDF5, Elegant SDDS, or Cheetah pickle)."
     )
-
-
-def supported_beam_extensions() -> frozenset[str]:
-    """Return the union of every extension `read_beam_file` handles."""
-    return _OPENPMD_SUFFIXES | _SDDS_SUFFIXES | _PICKLE_SUFFIXES
 
 
 # ---------- format-specific readers ----------
