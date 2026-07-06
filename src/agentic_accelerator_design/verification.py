@@ -1,10 +1,14 @@
 """Cross-backend verification of a tuned lattice.
 
-Runs the verifier backend (Elegant by default) on the same lattice the
-primary backend (Cheetah by default) just optimized, compares outgoing
-Twiss, and returns a VerificationSummary. Never raises — every failure
-mode surfaces through summary.status / summary.error so the caller
-can log and continue.
+Runs the verifier backend on the same lattice the primary backend just
+optimized, compares outgoing Twiss, and returns a VerificationSummary.
+Never raises — every failure mode surfaces through summary.status /
+summary.error so the caller can log and continue.
+
+The verifier and primary backends come from a VerificationPlan (built
+by plan_verification), which is today constructed deterministically
+from RunConfig but is the seam an LLM verdict step can later replace
+to choose backends per stage.
 """
 
 from __future__ import annotations
@@ -16,8 +20,10 @@ from .models import (
     BeamInput,
     LatticeDesign,
     SimulationResult,
+    VerificationPlan,
     VerificationSummary,
 )
+from .run_config import RunConfig, should_verify
 from .simulation import simulate_design
 
 # Thresholds picked to be forgiving of Cheetah's particle-sample noise
@@ -27,15 +33,40 @@ _GOOD_ALPHA_ABS = 0.10
 _POOR_BETA_REL = 0.25
 
 
+def plan_verification(
+    config: RunConfig, *, stage_label: str = "post-optimization"
+) -> VerificationPlan:
+    """Decide what to verify with which backends for this run.
+
+    Deterministic today (Cheetah primary, Elegant verifier, gated on
+    run mode). This is the seam a future LLM verdict step will replace
+    to produce per-stage plans; downstream consumers already accept
+    whatever VerificationPlan lands.
+    """
+    run_it = should_verify(config)
+    if config.verify_override is not None:
+        reason = f"verify_override={config.verify_override} (explicit caller override)"
+    else:
+        reason = f"default policy for mode={config.mode!r}"
+    return VerificationPlan(
+        should_run=run_it,
+        primary_backend="cheetah",
+        verifier_backend="elegant",
+        stage_label=stage_label,
+        reason=reason,
+    )
+
+
 def compute_verification(
     beam: BeamInput,
     lattice: LatticeDesign,
     primary_result: SimulationResult,
-    *,
-    primary_backend: str = "cheetah",
-    verifier_backend: str = "elegant",
+    plan: VerificationPlan,
 ) -> VerificationSummary:
-    """Verify the primary backend's result by re-running with a second backend."""
+    """Verify the primary backend's result by re-running with the plan's verifier."""
+    primary_backend = plan.primary_backend
+    verifier_backend = plan.verifier_backend
+
     try:
         verifier_result = simulate_design(beam, lattice, backend=verifier_backend)
     except Exception as exc:
