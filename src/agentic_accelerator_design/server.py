@@ -6,6 +6,7 @@ import asyncio
 import datetime as _dt
 import hashlib
 import json
+import os
 import re
 import shutil
 import threading
@@ -30,6 +31,7 @@ from .models import (
     RetryAttempt,
     SimulationResult,
     SparseVerdict,
+    VerificationSummary,
 )
 from .optimization import (
     apply_parameters,
@@ -43,6 +45,8 @@ from .parser import parse_requirements
 from .planner import design_lattice_with_constraint_retry
 from .reporter import generate_report, judge_sparse_eval
 from .simulation import augment_lattice_units, simulate_design
+from .simulation_backends import get_backend
+from .verification import compute_verification
 
 _FRIENDLY_LABELS = {
     "summary": "Summary",
@@ -140,6 +144,7 @@ class Run:
         self._history_finalized: bool = False
         self.chromaticity: Chromaticity | None = None
         self.tuned_chromaticity: Chromaticity | None = None
+        self.verification_summary: VerificationSummary | None = None
 
     def push(self, event: str, data: object | None = None) -> None:
         """Safe to call from any thread."""
@@ -1172,6 +1177,57 @@ def _optimization_step(run: Run) -> None:
     run.push("optimization", result.model_dump(mode="json"))
     if result.status == "ok" and result.best_params:
         _emit_best_solution(run, result)
+        _verification_step(run)
+
+
+_ELEGANT_VERIFICATION_TRUTHY = {"1", "true", "yes", "on"}
+
+
+def _elegant_verification_enabled() -> bool:
+    """AAD_ENABLE_ELEGANT_VERIFICATION toggles the post-optimization Elegant pass."""
+    raw = os.environ.get("AAD_ENABLE_ELEGANT_VERIFICATION", "")
+    return raw.strip().lower() in _ELEGANT_VERIFICATION_TRUTHY
+
+
+def _verification_step(run: Run) -> None:
+    """Re-run the tuned lattice through Elegant and emit a verification event.
+
+    Opt-in via AAD_ENABLE_ELEGANT_VERIFICATION. Runs AFTER _emit_best_solution
+    so the user sees Cheetah results immediately; the Elegant follow-up
+    arrives as its own SSE event a few seconds later. Failures never break
+    the run — they surface as summary.status="failed".
+    """
+    if not _elegant_verification_enabled():
+        return
+    assert run.confirmed_requirements is not None
+    if run.tuned_lattice is None or run.tuned_simulation is None:
+        return
+
+    available, reason = get_backend("elegant").is_available()
+    if not available:
+        skipped = VerificationSummary(
+            primary_backend="cheetah",
+            verifier_backend="elegant",
+            status="skipped",
+            agreement="unknown",
+            error=reason,
+        )
+        run.verification_summary = skipped
+        _save_artifact(run, "verification.json", skipped.model_dump(mode="json"))
+        run.push("verification", skipped.model_dump(mode="json"))
+        return
+
+    run.push("step", {"step": "step-verification", "status": "running"})
+    summary = compute_verification(
+        run.confirmed_requirements.beam,
+        run.tuned_lattice,
+        run.tuned_simulation,
+    )
+    run.verification_summary = summary
+    _save_artifact(run, "verification.json", summary.model_dump(mode="json"))
+    run.push("verification", summary.model_dump(mode="json"))
+    step_status = "done" if summary.status == "ok" else summary.status
+    run.push("step", {"step": "step-verification", "status": step_status})
 
 
 def _emit_best_solution(run: Run, result: OptimizationResult) -> None:

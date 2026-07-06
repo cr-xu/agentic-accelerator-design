@@ -29,7 +29,9 @@ from agentic_accelerator_design.server import (
     _finalize_run,
     _save_artifact,
     _sparse_eval_step,
+    _verification_step,
 )
+from agentic_accelerator_design.simulation_backends import get_backend
 
 
 def _twiss(beta: float = 10.0) -> TwissPoint:
@@ -1038,6 +1040,95 @@ def test_emit_best_solution_includes_chromaticity_when_target_set():
 
     assert run.tuned_chromaticity is not None
     assert run.tuned_chromaticity.well_defined is True
+
+
+def test_verification_step_is_noop_when_env_var_unset(monkeypatch):
+    """Default (opt-in-off) behavior: no verification runs, no state changes."""
+    monkeypatch.delenv("AAD_ENABLE_ELEGANT_VERIFICATION", raising=False)
+    run = _make_run()
+    result = OptimizationResult(
+        status="ok",
+        initial_loss=10.0,
+        best_loss=1.0,
+        best_params={"QF.k1_1_per_m2": 1.5, "QD.k1_1_per_m2": -1.5},
+        iterations=[],
+        total_iterations=0,
+    )
+    _emit_best_solution(run, result)
+    assert run.tuned_lattice is not None
+
+    _verification_step(run)
+
+    # The guard returns early before touching state or pushing events.
+    assert run.verification_summary is None
+
+
+@pytest.mark.skipif(
+    not get_backend("elegant").is_available()[0],
+    reason="elegant / soliday.sdds not available in this env",
+)
+def test_verification_step_runs_and_agrees_when_env_var_enabled(monkeypatch, tmp_path):
+    """AAD_ENABLE_ELEGANT_VERIFICATION=1 → verification runs and reports agreement."""
+    monkeypatch.setenv("AAD_ENABLE_ELEGANT_VERIFICATION", "1")
+    monkeypatch.setattr(server_module, "_runs_dir", tmp_path)
+    run = _make_run()
+    result = OptimizationResult(
+        status="ok",
+        initial_loss=10.0,
+        best_loss=1.0,
+        best_params={"QF.k1_1_per_m2": 1.5, "QD.k1_1_per_m2": -1.5},
+        iterations=[],
+        total_iterations=0,
+    )
+    _emit_best_solution(run, result)
+
+    _verification_step(run)
+
+    assert run.verification_summary is not None
+    assert run.verification_summary.status == "ok"
+    assert run.verification_summary.agreement == "good"
+    assert run.verification_summary.verifier_backend == "elegant"
+    # Artifact was written to the runs dir.
+    assert (tmp_path / run.run_id / "verification.json").exists()
+
+
+@pytest.mark.skipif(
+    not get_backend("elegant").is_available()[0],
+    reason="elegant / soliday.sdds not available in this env",
+)
+def test_verification_step_surfaces_backend_failure_without_breaking_run(
+    monkeypatch, tmp_path
+):
+    """Elegant subprocess failure must reach the summary, not raise upward."""
+    from agentic_accelerator_design.models import Dipole
+
+    monkeypatch.setenv("AAD_ENABLE_ELEGANT_VERIFICATION", "1")
+    monkeypatch.setattr(server_module, "_runs_dir", tmp_path)
+    run = _make_run()
+    result = OptimizationResult(
+        status="ok",
+        initial_loss=10.0,
+        best_loss=1.0,
+        best_params={"QF.k1_1_per_m2": 1.5, "QD.k1_1_per_m2": -1.5},
+        iterations=[],
+        total_iterations=0,
+    )
+    _emit_best_solution(run, result)
+    # Overwrite the tuned lattice with a degenerate one Elegant will reject
+    # (zero-length CSBEND with nonzero angle — same trigger used in
+    # test_elegant_backend.py).
+    run.tuned_lattice = LatticeDesign(
+        name="degenerate",
+        elements=[Dipole(name="B", length_m=0.0, bend_angle_rad=0.1)],
+    )
+
+    # Should not raise.
+    _verification_step(run)
+
+    assert run.verification_summary is not None
+    assert run.verification_summary.status == "failed"
+    assert run.verification_summary.error
+    assert (tmp_path / run.run_id / "verification.json").exists()
 
 
 def test_design_loop_continues_when_judge_llm_errors_midway(tmp_path, monkeypatch):
