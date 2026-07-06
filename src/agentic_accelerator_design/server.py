@@ -22,8 +22,17 @@ from starlette.types import Scope
 
 from .chromaticity import Chromaticity, compute_chromaticity
 from .config import resolve_report_llm_config
+from .ingest import (
+    BeamFormatError,
+    BeamStatisticsError,
+    LteParseError,
+    cheetah_beam_to_beam_input,
+    parse_lte,
+    read_beam_file,
+)
 from .models import (
     LatticeDesign,
+    NotesBundle,
     OptimizationProblem,
     OptimizationResult,
     ParsedRequirements,
@@ -148,6 +157,10 @@ class Run:
         # Read fresh per run so tests using monkeypatch.setenv see current
         # values without needing to reload the module.
         self.config: RunConfig = load_run_config_from_env()
+        # Populated when the caller supplied files via StartRequest;
+        # None means the LLM path runs as before.
+        self.lattice_file_path: str | None = None
+        self.beam_file_path: str | None = None
 
     def push(self, event: str, data: object | None = None) -> None:
         """Safe to call from any thread."""
@@ -192,6 +205,14 @@ class Run:
 class StartRequest(BaseModel):
     prompt: str
     requirements: dict | None = None
+    # Server-side path to an Elegant .lte file. When set, the LLM design
+    # loop is skipped and the parsed lattice is used directly.
+    lattice_file_path: str | None = None
+    # Server-side path to a particle-beam distribution file (openPMD HDF5,
+    # Elegant SDDS, or Cheetah pickle — dispatched by content sniffing,
+    # any extension accepted). When set, the LLM parser is bypassed for
+    # beam construction; Twiss + emittance come from the file.
+    beam_file_path: str | None = None
 
 
 class RunIdRequest(BaseModel):
@@ -258,6 +279,13 @@ async def api_start(req: StartRequest):
                 status_code=400, detail=_format_validation_error(exc)
             ) from exc
 
+    if req.lattice_file_path is not None or req.beam_file_path is not None:
+        errors = _validate_ingest_paths(req.lattice_file_path, req.beam_file_path)
+        if errors:
+            raise HTTPException(status_code=400, detail="; ".join(errors))
+        run.lattice_file_path = req.lattice_file_path
+        run.beam_file_path = req.beam_file_path
+
     app.state.runs[run_id] = run
     thread = threading.Thread(
         target=_run_pipeline,
@@ -266,6 +294,37 @@ async def api_start(req: StartRequest):
     )
     thread.start()
     return {"run_id": run_id}
+
+
+def _validate_ingest_paths(
+    lattice_file_path: str | None, beam_file_path: str | None
+) -> list[str]:
+    """Cheap up-front validation for user-supplied file paths.
+
+    Rejects paths that don't exist, aren't files, or (for lattice files)
+    aren't `.lte`. Beam files accept arbitrary extensions — the beam
+    reader dispatches by content sniffing — but we still confirm the
+    path resolves to an actual readable file before starting a run.
+    """
+    errors: list[str] = []
+    if lattice_file_path is not None:
+        p = Path(lattice_file_path)
+        if not p.exists():
+            errors.append(f"lattice_file_path {lattice_file_path!r} does not exist")
+        elif not p.is_file():
+            errors.append(f"lattice_file_path {lattice_file_path!r} is not a file")
+        elif p.suffix.lower() != ".lte":
+            errors.append(
+                f"lattice_file_path {lattice_file_path!r} must end in .lte "
+                f"(got {p.suffix!r})"
+            )
+    if beam_file_path is not None:
+        p = Path(beam_file_path)
+        if not p.exists():
+            errors.append(f"beam_file_path {beam_file_path!r} does not exist")
+        elif not p.is_file():
+            errors.append(f"beam_file_path {beam_file_path!r} is not a file")
+    return errors
 
 
 @app.post("/api/stop")
@@ -367,6 +426,11 @@ def _run_pipeline(run: Run, prefilled: ParsedRequirements | None) -> None:
     try:
         run.push("started", {"run_id": run.run_id, "prompt": run.prompt})
         _save_artifact(run, "prompt.txt", run.prompt)
+        # Beam-file fast path: build ParsedRequirements from the file
+        # instead of the LLM parser. When the caller also passed
+        # `requirements`, that wins (explicit prefill overrides implicit).
+        if prefilled is None and run.beam_file_path is not None:
+            prefilled = _requirements_from_beam_file(run)
         if prefilled is None:
             _parse_step(run)
         else:
@@ -387,6 +451,36 @@ def _run_pipeline(run: Run, prefilled: ParsedRequirements | None) -> None:
     finally:
         _finalize_run(run, error)
         run.close()
+
+
+def _requirements_from_beam_file(run: Run) -> ParsedRequirements | None:
+    """Build ParsedRequirements from run.beam_file_path.
+
+    On success, populates run.parsed_requirements/confirmed_requirements
+    indirectly (the caller assigns them). On failure, pushes an error
+    event and returns None so _run_pipeline can bail cleanly.
+    """
+    assert run.beam_file_path is not None
+    try:
+        beam_obj = read_beam_file(run.beam_file_path)
+        beam = cheetah_beam_to_beam_input(beam_obj)
+    except (BeamFormatError, BeamStatisticsError) as exc:
+        run.push("step", {"step": "step-parser", "status": "error"})
+        run.push(
+            "error_msg",
+            {"message": f"failed to ingest beam file {run.beam_file_path!r}: {exc}"},
+        )
+        return None
+    run.push(
+        "file_ingested",
+        {"kind": "beam", "path": run.beam_file_path, "warnings": []},
+    )
+    return ParsedRequirements(
+        summary=f"beam ingested from {Path(run.beam_file_path).name}",
+        beam=beam,
+        objective=run.prompt or None,
+        notes=NotesBundle(beam=f"from file: {run.beam_file_path}"),
+    )
 
 
 def _save_artifact(run: Run, filename: str, payload) -> None:
@@ -626,10 +720,63 @@ def _design_step(run: Run) -> None:
     run.push("step", {"step": "step-planner", "status": "done"})
 
 
+def _design_from_lattice_file(run: Run) -> bool:
+    """Skip the LLM planner: parse the user's .lte, simulate once, sparse-eval.
+
+    Called from `_design_loop` when `run.lattice_file_path` is set. No retries
+    — a user-supplied lattice is treated as authoritative. Returns True iff
+    the lattice tracks and the sparse-eval pass produced a usable result.
+    """
+    assert run.confirmed_requirements is not None
+    assert run.lattice_file_path is not None
+
+    run.push("step", {"step": "step-planner", "status": "running"})
+    try:
+        text = Path(run.lattice_file_path).read_text()
+        parsed = parse_lte(text)
+    except (OSError, LteParseError) as exc:
+        run.push("step", {"step": "step-planner", "status": "error"})
+        run.push(
+            "error_msg",
+            {"message": f"failed to parse {run.lattice_file_path!r}: {exc}"},
+        )
+        return False
+
+    design = augment_lattice_units(run.confirmed_requirements.beam, parsed.lattice)
+    run.lattice_design = design
+    _save_artifact(run, "lattice.json", design.model_dump(mode="json"))
+    run.push(
+        "file_ingested",
+        {
+            "kind": "lattice",
+            "path": run.lattice_file_path,
+            "warnings": parsed.warnings,
+        },
+    )
+    if parsed.warnings:
+        run.push("constraint_warning", {"violations": parsed.warnings})
+    run.push("step", {"step": "step-planner", "status": "done"})
+
+    _simulation_step(run)
+    sim_ok = run.simulation_result is not None and run.simulation_result.status == "ok"
+    if not sim_ok:
+        # User's own design doesn't track; surface but don't retry.
+        return False
+
+    # Sparse-eval still runs so we get an OptimizationProblem + a baseline
+    # loss the optimizer downstream can pick up from — but skip the LLM
+    # judge, since we're not deciding whether to try a different topology.
+    return _run_sparse_pass(run)
+
+
 def _design_loop(run: Run) -> bool:
     """Run design → simulate → preeval until the verdict LLM declares done or
     the no-improvement / max-retries ceiling is hit. Returns True iff the loop
     ended with a feasible winner."""
+    # Fast path: user supplied a .lte file. Their lattice is authoritative;
+    # skip the LLM planner and its retry loop entirely.
+    if run.lattice_file_path is not None:
+        return _design_from_lattice_file(run)
     max_attempts = run.max_retries + 1
     no_improvement_streak = 0
     try:

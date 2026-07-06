@@ -13,6 +13,7 @@ dependencies = [
     "cheetah-accelerator>=0.8.0",
     "fastapi>=0.136.3",
     "litellm>=1.86.0",
+    "openpmd-beamphysics>=0.15",
     "pydantic>=2.11",
     "pyyaml>=6.0",
     "soliday.sdds==5.7.6",
