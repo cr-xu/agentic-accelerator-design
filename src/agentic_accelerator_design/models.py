@@ -31,22 +31,6 @@ class BeamInput(BaseModel):
     emittance_y_normalized_m_rad: PositiveFloat
 
 
-class TargetTwiss(BaseModel):
-    """Desired beam state at the lattice exit. Any subset may be specified."""
-
-    beta_x_m: PositiveFloat | None = None
-    alpha_x: float | None = None
-    beta_y_m: PositiveFloat | None = None
-    alpha_y: float | None = None
-    dispersion_x_m: float | None = None
-    dispersion_y_m: float | None = None
-    # When set, the loss includes a chromaticity term (chromatic beta-beat
-    # slope) so the optimizer can drive sextupoles to satisfy it. 0.0 means
-    # full correction.
-    chromaticity_x: float | None = None
-    chromaticity_y: float | None = None
-
-
 class NotesBundle(BaseModel):
     beam: str | None = None
     lattice: str | None = None
@@ -114,10 +98,6 @@ class ParsedRequirements(BaseModel):
     (see ``planner.derive_lattice_constraints``). Structuring at parse time
     would prematurely constrain the LLM's reasoning — the transformation
     boundary is a much clearer place to schema-validate.
-
-    Legacy fields (``summary``, ``beam``, ``target``, ``objective``) are
-    retained during the schema migration; they're reconciled to the new
-    shape by ``_migrate_legacy_shape`` and removed in the retirement commit.
     """
 
     goal: str = Field(min_length=1)
@@ -126,33 +106,11 @@ class ParsedRequirements(BaseModel):
     constraints: list[str] = Field(default_factory=list)
     available_elements: list[str] = Field(default_factory=list)
 
-    summary: str | None = None
-    beam: BeamInput | None = None
-    target: TargetTwiss | None = None
-    objective: str | None = None
-
     notes: NotesBundle = Field(default_factory=NotesBundle)
     # No upper bound on the model — the runtime cap comes from
     # RunConfig.mode (see run_config.max_budget). Keeping the Pydantic
     # ceiling here would prevent prod HPC runs from picking large budgets.
     optimization_budget: int | None = Field(default=None, ge=4)
-
-    @model_validator(mode="before")
-    @classmethod
-    def _migrate_legacy_shape(cls, data: Any) -> Any:
-        """Fill new-shape required fields (``goal``, ``incoming``) from the
-        legacy shape (``summary``, ``beam``) so old-style construction and
-        old persisted JSON keep working while consumers are migrated.
-
-        Removed once every producer emits the new shape directly.
-        """
-        if not isinstance(data, dict):
-            return data
-        if data.get("goal") in (None, "") and data.get("summary"):
-            data["goal"] = data["summary"]
-        if data.get("incoming") is None and data.get("beam") is not None:
-            data["incoming"] = {"kind": "described", "beam": data["beam"]}
-        return data
 
 
 def resolved_beam(req: "ParsedRequirements") -> BeamInput:

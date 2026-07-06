@@ -5,6 +5,7 @@ import pytest
 from agentic_accelerator_design.chromaticity import Chromaticity
 from agentic_accelerator_design.config import LLMRuntimeConfig
 from agentic_accelerator_design.models import (
+    BeamDescription,
     BeamInput,
     LatticeDesign,
     NotesBundle,
@@ -13,7 +14,6 @@ from agentic_accelerator_design.models import (
     ParsedRequirements,
     Quadrupole,
     SimulationResult,
-    TargetTwiss,
     TwissPlane,
     TwissPoint,
 )
@@ -25,16 +25,18 @@ from agentic_accelerator_design.reporter import (
 
 def _v2_inputs():
     requirements = ParsedRequirements(
-        summary="match β=3m",
-        beam=BeamInput(
-            particle="electron",
-            energy_eV=1.0e9,
-            twiss_x=TwissPlane(beta_m=10.0),
-            twiss_y=TwissPlane(beta_m=10.0),
-            emittance_x_normalized_m_rad=1.0e-6,
-            emittance_y_normalized_m_rad=1.0e-6,
+        goal="match β=3m",
+        incoming=BeamDescription(
+            beam=BeamInput(
+                particle="electron",
+                energy_eV=1.0e9,
+                twiss_x=TwissPlane(beta_m=10.0),
+                twiss_y=TwissPlane(beta_m=10.0),
+                emittance_x_normalized_m_rad=1.0e-6,
+                emittance_y_normalized_m_rad=1.0e-6,
+            )
         ),
-        target=TargetTwiss(beta_x_m=3.0, beta_y_m=3.0),
+        objectives=["match beta_x = 3.0 m and beta_y = 3.0 m"],
         notes=NotesBundle(),
     )
     lattice = LatticeDesign(

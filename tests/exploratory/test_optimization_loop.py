@@ -11,6 +11,7 @@ import math
 import pytest
 
 from agentic_accelerator_design.models import (
+    BeamDescription,
     BeamInput,
     Dipole,
     Drift,
@@ -21,9 +22,9 @@ from agentic_accelerator_design.models import (
     Quadrupole,
     Sextupole,
     SimulationResult,
-    TargetTwiss,
     TwissPlane,
     TwissPoint,
+    resolved_beam,
 )
 from agentic_accelerator_design.optimization import (
     apply_parameters,
@@ -48,11 +49,11 @@ def _beam(energy_eV: float = 1.0e9) -> BeamInput:
     )
 
 
-def _reqs(target: TargetTwiss | None = None) -> ParsedRequirements:
+def _reqs(objectives: list[str] | None = None) -> ParsedRequirements:
     return ParsedRequirements(
-        summary="exploratory optimization probe",
-        beam=_beam(),
-        target=target,
+        goal="exploratory optimization probe",
+        incoming=BeamDescription(beam=_beam()),
+        objectives=list(objectives) if objectives else [],
         notes=NotesBundle(),
     )
 
@@ -216,11 +217,13 @@ def test_evaluate_objectives_on_initial_point_is_finite_for_sane_lattice():
     from agentic_accelerator_design.simulation import simulate_design
 
     lattice = _two_quad_two_sext_lattice()
-    requirements = _reqs(target=TargetTwiss(beta_x_m=3.0, beta_y_m=3.0))
+    requirements = _reqs(objectives=["match beta_x = 3.0 m and beta_y = 3.0 m"])
     problem = build_optimization_problem(lattice, requirements)
     tuned = apply_parameters(lattice, problem.initial_point)
 
-    sim = simulate_design(requirements.beam, tuned, seed=7, num_particles=2000)
+    sim = simulate_design(
+        resolved_beam(requirements), tuned, seed=7, num_particles=2000
+    )
     losses = evaluate_objectives(sim, problem, requirements, lattice=tuned, seed=7)
 
     assert losses is not None, f"sim.status={sim.status}"

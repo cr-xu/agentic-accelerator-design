@@ -85,10 +85,11 @@ def test_full_fast_path_never_calls_llm_and_produces_tuned_lattice(
 
     # Beam ingested → confirmed_requirements populated from the pickle.
     assert run.confirmed_requirements is not None
-    assert run.confirmed_requirements.beam.particle == "electron"
-    assert run.confirmed_requirements.beam.twiss_x.beta_m == pytest.approx(
-        5.0, rel=0.05
-    )
+    from agentic_accelerator_design.models import resolved_beam
+
+    beam_in = resolved_beam(run.confirmed_requirements)
+    assert beam_in.particle == "electron"
+    assert beam_in.twiss_x.beta_m == pytest.approx(5.0, rel=0.05)
 
     # Lattice ingested → design is the parsed .lte.
     assert run.lattice_design is not None

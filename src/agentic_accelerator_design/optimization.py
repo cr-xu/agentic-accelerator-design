@@ -153,8 +153,8 @@ def _parse_objective_text(text: str) -> list[_BOObjective]:
 
 
 def derive_bo_objectives(requirements: ParsedRequirements) -> list[_BOObjective]:
-    """Transform loose free-text objectives + the legacy ``target`` shim into
-    typed BO objectives the executor can score.
+    """Transform loose free-text objectives into typed BO objectives the
+    executor can score.
 
     This function is the "important validation" boundary the mentor called
     out: the loose input has full freedom; the typed output has explicit
@@ -168,27 +168,6 @@ def derive_bo_objectives(requirements: ParsedRequirements) -> list[_BOObjective]
     still sees the intent even when the executor cannot score it.
     """
     typed: list[_BOObjective] = []
-
-    # Legacy path: pull typed objectives out of ``target`` if any downstream
-    # producer still fills it (removed with the legacy fields in commit 8).
-    t = requirements.target
-    if t is not None:
-        if any(v is not None for v in (t.beta_x_m, t.beta_y_m, t.alpha_x, t.alpha_y)):
-            typed.append(
-                _TwissMatch(
-                    beta_x_m=t.beta_x_m,
-                    beta_y_m=t.beta_y_m,
-                    alpha_x=t.alpha_x,
-                    alpha_y=t.alpha_y,
-                )
-            )
-        if t.chromaticity_x is not None or t.chromaticity_y is not None:
-            typed.append(
-                _ChromaticityMatch(
-                    chromaticity_x=t.chromaticity_x,
-                    chromaticity_y=t.chromaticity_y,
-                )
-            )
 
     for text in requirements.objectives:
         text = text.strip()

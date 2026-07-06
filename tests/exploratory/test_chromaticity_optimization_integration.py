@@ -1,8 +1,8 @@
 """Exploratory: chromaticity metric integrated into the optimization loss.
 
 These tests exercise `evaluate_objectives` directly (no Xopt loop) to verify the
-chromaticity contribution activates exactly when `TargetTwiss.chromaticity_*`
-is set, scales sensibly, and degrades gracefully when tracking diverges.
+chromaticity contribution activates exactly when a `correct chromaticity_*`
+objective is set, scales sensibly, and degrades gracefully when tracking diverges.
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ import math
 import pytest
 
 from agentic_accelerator_design.models import (
+    BeamDescription,
     BeamInput,
     Dipole,
     Drift,
@@ -21,14 +22,14 @@ from agentic_accelerator_design.models import (
     Quadrupole,
     Sextupole,
     SimulationResult,
-    TargetTwiss,
     TwissPlane,
     TwissPoint,
 )
 from agentic_accelerator_design.optimization import (
-    _has_chromaticity_target,
+    _ChromaticityMatch,
     apply_parameters,
     build_optimization_problem,
+    derive_bo_objectives,
     evaluate_objectives,
     scalarize_objectives,
 )
@@ -47,11 +48,11 @@ def _beam(energy_eV: float = 1.0e9) -> BeamInput:
     )
 
 
-def _reqs(target: TargetTwiss | None = None) -> ParsedRequirements:
+def _reqs(objectives: list[str] | None = None) -> ParsedRequirements:
     return ParsedRequirements(
-        summary="chromaticity-integration",
-        beam=_beam(),
-        target=target,
+        goal="chromaticity-integration",
+        incoming=BeamDescription(beam=_beam()),
+        objectives=list(objectives) if objectives else [],
         notes=NotesBundle(),
     )
 
@@ -133,40 +134,54 @@ def _twiss(beta_x: float, beta_y: float) -> TwissPoint:
 
 
 def test_objective_promoted_when_chromaticity_target_set():
-    """If TargetTwiss carries chromaticity_x, the objective must include ξ."""
-    target = TargetTwiss(beta_x_m=5.0, beta_y_m=5.0, chromaticity_x=0.0)
-    problem = build_optimization_problem(_drift_lattice(), _reqs(target=target))
+    """If the objectives list carries a chromaticity_x target, the BO
+    objective must include ξ."""
+    reqs = _reqs(
+        objectives=[
+            "match beta_x = 5.0 m and beta_y = 5.0 m",
+            "correct chromaticity_x = 0.0",
+        ]
+    )
+    problem = build_optimization_problem(_drift_lattice(), reqs)
 
     assert "chrom_x_match" in problem.objectives
     assert "ξ_x" in problem.objective_description
 
 
 def test_objective_plain_twiss_when_no_chromaticity_target():
-    """Without chromaticity_x/y, no chrom_* objective is emitted."""
-    target = TargetTwiss(beta_x_m=5.0, beta_y_m=5.0)
-    problem = build_optimization_problem(_drift_lattice(), _reqs(target=target))
+    """Without a chromaticity target, no chrom_* objective is emitted."""
+    reqs = _reqs(objectives=["match beta_x = 5.0 m and beta_y = 5.0 m"])
+    problem = build_optimization_problem(_drift_lattice(), reqs)
 
     assert "chrom_x_match" not in problem.objectives
     assert "chrom_y_match" not in problem.objectives
     assert "ξ" not in problem.objective_description
 
 
-def test_has_chromaticity_target_helper_truth_table():
-    """`_has_chromaticity_target` returns True iff at least one ξ target is set."""
-    assert _has_chromaticity_target(TargetTwiss(chromaticity_x=0.0)) is True
-    assert _has_chromaticity_target(TargetTwiss(chromaticity_y=-1.5)) is True
-    assert (
-        _has_chromaticity_target(TargetTwiss(chromaticity_x=0.0, chromaticity_y=0.0))
-        is True
+def test_derive_bo_objectives_emits_chromaticity_match_when_targeted():
+    """`derive_bo_objectives` returns a `_ChromaticityMatch` iff at least one
+    ξ target is set (replaces the deleted `_has_chromaticity_target` helper)."""
+    typed = derive_bo_objectives(_reqs(objectives=["correct chromaticity_x = 0.0"]))
+    assert any(isinstance(o, _ChromaticityMatch) for o in typed)
+
+    typed = derive_bo_objectives(_reqs(objectives=["correct chromaticity_y = -1.5"]))
+    assert any(isinstance(o, _ChromaticityMatch) for o in typed)
+
+    typed = derive_bo_objectives(
+        _reqs(objectives=["correct chromaticity_x = 0.0 and chromaticity_y = 0.0"])
     )
-    assert _has_chromaticity_target(TargetTwiss(beta_x_m=5.0)) is False
-    assert _has_chromaticity_target(TargetTwiss()) is False
+    assert any(isinstance(o, _ChromaticityMatch) for o in typed)
+
+    typed = derive_bo_objectives(_reqs(objectives=["match beta_x = 5.0 m"]))
+    assert not any(isinstance(o, _ChromaticityMatch) for o in typed)
+
+    typed = derive_bo_objectives(_reqs())
+    assert not any(isinstance(o, _ChromaticityMatch) for o in typed)
 
 
 def test_evaluate_objectives_returns_none_when_simulation_failed_regardless_of_chromaticity():
     """A failed sim short-circuits to None before the chromaticity branch runs."""
-    target = TargetTwiss(beta_x_m=5.0, chromaticity_x=0.0)
-    reqs = _reqs(target=target)
+    reqs = _reqs(objectives=["match beta_x = 5.0 m", "correct chromaticity_x = 0.0"])
     problem = build_optimization_problem(_dispersive_sextupole_lattice(0.0), reqs)
     failed = SimulationResult(
         status="failed",
@@ -217,13 +232,12 @@ def test_drift_only_lattice_loss_is_near_zero_for_zero_chromaticity_target():
 
     beam = _beam()
     sim = simulate_design(beam, lattice, seed=7)
-    target = TargetTwiss(
-        beta_x_m=sim.outgoing.beta_x_m,
-        beta_y_m=sim.outgoing.beta_y_m,
-        chromaticity_x=0.0,
-        chromaticity_y=0.0,
+    reqs = _reqs(
+        objectives=[
+            f"match beta_x = {sim.outgoing.beta_x_m} m and beta_y = {sim.outgoing.beta_y_m} m",
+            "correct chromaticity_x = 0.0 and chromaticity_y = 0.0",
+        ]
     )
-    reqs = _reqs(target=target)
     problem = build_optimization_problem(lattice, reqs)
 
     loss = scalarize_objectives(
@@ -255,8 +269,7 @@ def test_positive_k2_corrects_negative_natural_chromaticity():
     assert chrom_natural.well_defined
     assert chrom_natural.xi_x < 0  # Lock the natural-chromaticity sign
 
-    target = TargetTwiss(chromaticity_x=0.0)
-    reqs = _reqs(target=target)
+    reqs = _reqs(objectives=["correct chromaticity_x = 0.0"])
     problem = build_optimization_problem(base_lattice, reqs)
     assert "chrom_x_match" in problem.objectives
 
@@ -289,18 +302,18 @@ def test_loss_changes_when_chromaticity_target_changes():
     beam = _beam()
     sim = simulate_design(beam, lattice, seed=7)
 
-    target_a = TargetTwiss(
-        beta_x_m=sim.outgoing.beta_x_m,
-        beta_y_m=sim.outgoing.beta_y_m,
-        chromaticity_x=0.0,
+    reqs_a = _reqs(
+        objectives=[
+            f"match beta_x = {sim.outgoing.beta_x_m} m and beta_y = {sim.outgoing.beta_y_m} m",
+            "correct chromaticity_x = 0.0",
+        ]
     )
-    target_b = TargetTwiss(
-        beta_x_m=sim.outgoing.beta_x_m,
-        beta_y_m=sim.outgoing.beta_y_m,
-        chromaticity_x=-5.0,
+    reqs_b = _reqs(
+        objectives=[
+            f"match beta_x = {sim.outgoing.beta_x_m} m and beta_y = {sim.outgoing.beta_y_m} m",
+            "correct chromaticity_x = -5.0",
+        ]
     )
-    reqs_a = _reqs(target=target_a)
-    reqs_b = _reqs(target=target_b)
     problem_a = build_optimization_problem(lattice, reqs_a)
     problem_b = build_optimization_problem(lattice, reqs_b)
 
@@ -323,13 +336,12 @@ def test_apply_parameters_and_evaluate_objectives_round_trip_with_known_k2():
     base_lattice = _dispersive_sextupole_lattice(0.0)
     beam = _beam()
     sim0 = simulate_design(beam, base_lattice, seed=7)
-    target = TargetTwiss(
-        beta_x_m=sim0.outgoing.beta_x_m,
-        beta_y_m=sim0.outgoing.beta_y_m,
-        chromaticity_x=0.0,
-        chromaticity_y=0.0,
+    reqs = _reqs(
+        objectives=[
+            f"match beta_x = {sim0.outgoing.beta_x_m} m and beta_y = {sim0.outgoing.beta_y_m} m",
+            "correct chromaticity_x = 0.0 and chromaticity_y = 0.0",
+        ]
     )
-    reqs = _reqs(target=target)
     problem = build_optimization_problem(base_lattice, reqs)
 
     tuned = apply_parameters(base_lattice, {"SF.k2_1_per_m3": 200.0})
@@ -390,8 +402,12 @@ def test_evaluate_objectives_chromaticity_is_none_when_lattice_diverges_under_tr
     beam = _beam()
     sim = simulate_design(beam, diverging_lattice, seed=7)
 
-    target = TargetTwiss(beta_x_m=5.0, beta_y_m=5.0, chromaticity_x=0.0)
-    reqs = _reqs(target=target)
+    reqs = _reqs(
+        objectives=[
+            "match beta_x = 5.0 m and beta_y = 5.0 m",
+            "correct chromaticity_x = 0.0",
+        ]
+    )
     problem = build_optimization_problem(diverging_lattice, reqs)
 
     # Precondition: the primary simulation must succeed so the +inf can be

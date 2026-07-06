@@ -212,29 +212,12 @@ def test_parsed_requirements_defaults_lists_to_empty():
     assert req.available_elements == []
 
 
-def test_parsed_requirements_reconciles_legacy_summary_to_goal():
-    """Old-shape input (``summary`` + ``beam``) is migrated into the new
-    required fields transparently so consumers can be updated one at a time."""
-    req = ParsedRequirements(summary="legacy prompt", beam=_minimal_beam())
-    assert req.goal == "legacy prompt"
-    assert isinstance(req.incoming, BeamDescription)
-    assert req.incoming.beam.energy_eV == 1.0e9
-
-
-def test_parsed_requirements_reconciles_from_json_with_only_legacy_fields():
-    req = ParsedRequirements.model_validate(
-        {"summary": "old json", "beam": _minimal_beam().model_dump()}
-    )
-    assert req.goal == "old json"
-    assert isinstance(req.incoming, BeamDescription)
-
-
-def test_parsed_requirements_rejects_when_neither_goal_nor_summary_present():
+def test_parsed_requirements_rejects_when_goal_missing():
     with pytest.raises(ValidationError):
         ParsedRequirements(incoming=BeamDescription(beam=_minimal_beam()))
 
 
-def test_parsed_requirements_rejects_when_neither_incoming_nor_beam_present():
+def test_parsed_requirements_rejects_when_incoming_missing():
     with pytest.raises(ValidationError):
         ParsedRequirements(goal="x")
 

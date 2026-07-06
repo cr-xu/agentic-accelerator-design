@@ -21,6 +21,7 @@ from fastapi.testclient import TestClient
 
 import agentic_accelerator_design.server as server_module
 from agentic_accelerator_design.models import (
+    BeamDescription,
     BeamInput,
     Dipole,
     Drift,
@@ -31,7 +32,6 @@ from agentic_accelerator_design.models import (
     ParsedRequirements,
     Quadrupole,
     Sextupole,
-    TargetTwiss,
     TwissPlane,
 )
 from agentic_accelerator_design.optimization import (
@@ -103,11 +103,11 @@ def _dispersive_lattice() -> LatticeDesign:
     )
 
 
-def _requirements(target: TargetTwiss, prompt: str) -> ParsedRequirements:
+def _requirements(objectives: list[str], prompt: str) -> ParsedRequirements:
     return ParsedRequirements(
-        summary=prompt,
-        beam=_beam(),
-        target=target,
+        goal=prompt,
+        incoming=BeamDescription(beam=_beam()),
+        objectives=list(objectives) if objectives else [],
         notes=NotesBundle(),
     )
 
@@ -121,7 +121,7 @@ def _requirements(target: TargetTwiss, prompt: str) -> ParsedRequirements:
 def _run_full_pipeline(
     run_id: str,
     runs_dir: Path,
-    target: TargetTwiss,
+    objectives: list[str],
     prompt: str,
 ) -> tuple[OptimizationResult, dict, dict]:
     """Drive the full pipeline end-to-end and write artifacts to disk.
@@ -130,7 +130,7 @@ def _run_full_pipeline(
     """
     beam = _beam()
     lattice = _dispersive_lattice()
-    requirements = _requirements(target, prompt)
+    requirements = _requirements(objectives, prompt)
 
     # Build → initial sim → MOBO/EI → re-sim with best params.
     sim = simulate_design(beam, lattice, seed=_SEED)
@@ -316,13 +316,13 @@ def test_full_pipeline_single_objective_writes_consistent_artifacts(mobo_runs_di
     """1-objective: legacy single-objective EI fallback path. The result still
     fills the new schema fields (objective_names, pareto_front of one)."""
     pytest.importorskip("cheetah")
-    target = TargetTwiss(beta_x_m=3.0)
+    objectives = ["match beta_x = 3.0 m"]
     run_id = "e2e-1obj"
 
     result, best_payload, summary = _run_full_pipeline(
         run_id=run_id,
         runs_dir=mobo_runs_dir,
-        target=target,
+        objectives=objectives,
         prompt="1-obj pipeline e2e: match beta_x = 3 m",
     )
 
@@ -341,13 +341,13 @@ def test_full_pipeline_single_objective_writes_consistent_artifacts(mobo_runs_di
 def test_full_pipeline_two_objective_writes_consistent_artifacts(mobo_runs_dir):
     """2-objective: 2D-scatter Pareto UI shape. Must take the MOBO branch."""
     pytest.importorskip("cheetah")
-    target = TargetTwiss(beta_x_m=3.0, beta_y_m=3.0)
+    objectives = ["match beta_x = 3.0 m and beta_y = 3.0 m"]
     run_id = "e2e-2obj"
 
     result, best_payload, summary = _run_full_pipeline(
         run_id=run_id,
         runs_dir=mobo_runs_dir,
-        target=target,
+        objectives=objectives,
         prompt="2-obj pipeline e2e: match beta_x and beta_y",
     )
 
@@ -367,13 +367,13 @@ def test_full_pipeline_three_objective_writes_consistent_artifacts(mobo_runs_dir
     """3-objective: parallel-coordinates UI shape. Drives the MOBO branch
     with the wider per-objective vectors and asserts they all round-trip."""
     pytest.importorskip("cheetah")
-    target = TargetTwiss(beta_x_m=3.0, beta_y_m=3.0, alpha_x=0.0)
+    objectives = ["match beta_x = 3.0 m, beta_y = 3.0 m, alpha_x = 0.0"]
     run_id = "e2e-3obj"
 
     result, best_payload, summary = _run_full_pipeline(
         run_id=run_id,
         runs_dir=mobo_runs_dir,
-        target=target,
+        objectives=objectives,
         prompt="3-obj pipeline e2e: match beta_x, beta_y, alpha_x",
     )
 
@@ -403,13 +403,13 @@ def test_api_runs_index_lists_seeded_run_with_multi_objective_fields(mobo_runs_d
     """Verify result.json shape works with the /api/runs index — the run must
     appear with its multi-objective fields populated."""
     pytest.importorskip("cheetah")
-    target = TargetTwiss(beta_x_m=3.0, beta_y_m=3.0)
+    objectives = ["match beta_x = 3.0 m and beta_y = 3.0 m"]
     run_id = "e2e-api-runs"
 
     result, _, _ = _run_full_pipeline(
         run_id=run_id,
         runs_dir=mobo_runs_dir,
-        target=target,
+        objectives=objectives,
         prompt="api runs index test",
     )
 
@@ -438,13 +438,13 @@ def test_api_run_endpoint_round_trips_optimization_result(mobo_runs_dir):
     """Round-trip: write artifacts → GET /api/run/{id} → reconstruct
     OptimizationResult from the response → assert it equals the original."""
     pytest.importorskip("cheetah")
-    target = TargetTwiss(beta_x_m=3.0, beta_y_m=3.0, alpha_x=0.0)
+    objectives = ["match beta_x = 3.0 m, beta_y = 3.0 m, alpha_x = 0.0"]
     run_id = "e2e-roundtrip"
 
     original, _, _ = _run_full_pipeline(
         run_id=run_id,
         runs_dir=mobo_runs_dir,
-        target=target,
+        objectives=objectives,
         prompt="round-trip test",
     )
 

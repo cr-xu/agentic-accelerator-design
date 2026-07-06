@@ -12,6 +12,7 @@ from agentic_accelerator_design.chromaticity import (
     compute_chromaticity,
 )
 from agentic_accelerator_design.models import (
+    BeamDescription,
     BeamInput,
     Dipole,
     Drift,
@@ -38,8 +39,8 @@ def _beam(energy_eV: float = 1.0e9) -> BeamInput:
 
 def _reqs(beam: BeamInput | None = None) -> ParsedRequirements:
     return ParsedRequirements(
-        summary="x",
-        beam=beam or _beam(),
+        goal="x",
+        incoming=BeamDescription(beam=beam or _beam()),
         notes=NotesBundle(),
     )
 

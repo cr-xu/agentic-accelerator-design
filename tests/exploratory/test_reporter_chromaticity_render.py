@@ -13,6 +13,7 @@ import json
 from agentic_accelerator_design.chromaticity import Chromaticity
 from agentic_accelerator_design.config import LLMRuntimeConfig
 from agentic_accelerator_design.models import (
+    BeamDescription,
     BeamInput,
     LatticeDesign,
     NotesBundle,
@@ -20,7 +21,6 @@ from agentic_accelerator_design.models import (
     ParsedRequirements,
     Quadrupole,
     SimulationResult,
-    TargetTwiss,
     TwissPlane,
     TwissPoint,
 )
@@ -41,25 +41,22 @@ def _twiss_point(beta: float = 10.0) -> TwissPoint:
 
 
 def _requirements(*, chrom_target: bool = False) -> ParsedRequirements:
-    target = TargetTwiss(beta_x_m=3.0, beta_y_m=3.0)
+    objectives = ["match beta_x = 3.0 m and beta_y = 3.0 m"]
     if chrom_target:
-        target = TargetTwiss(
-            beta_x_m=3.0,
-            beta_y_m=3.0,
-            chromaticity_x=0.0,
-            chromaticity_y=0.0,
-        )
+        objectives.append("correct chromaticity_x = 0.0 and chromaticity_y = 0.0")
     return ParsedRequirements(
-        summary="match beta with chromaticity correction",
-        beam=BeamInput(
-            particle="electron",
-            energy_eV=1.0e9,
-            twiss_x=TwissPlane(beta_m=10.0),
-            twiss_y=TwissPlane(beta_m=10.0),
-            emittance_x_normalized_m_rad=1.0e-6,
-            emittance_y_normalized_m_rad=1.0e-6,
+        goal="match beta with chromaticity correction",
+        incoming=BeamDescription(
+            beam=BeamInput(
+                particle="electron",
+                energy_eV=1.0e9,
+                twiss_x=TwissPlane(beta_m=10.0),
+                twiss_y=TwissPlane(beta_m=10.0),
+                emittance_x_normalized_m_rad=1.0e-6,
+                emittance_y_normalized_m_rad=1.0e-6,
+            )
         ),
-        target=target,
+        objectives=objectives,
         notes=NotesBundle(),
     )
 
@@ -120,7 +117,7 @@ def test_chromaticity_present_mentions_xi_or_chromaticity_in_prompt():
     # Pin the function-controlled contribution: render with and without a
     # Chromaticity object and assert the difference comes from the reporter's
     # chromaticity-rendering branch (not from the Requirements JSON dump,
-    # which contains the field names "chromaticity_x"/"chromaticity_y" either
+    # which contains the word "chromaticity" from the objectives text either
     # way).
     reqs = _requirements(chrom_target=True)
     s1 = _build_v2_prompt(reqs, _lattice(), _sim(), _opt(), _sim(), None, None)
@@ -140,14 +137,12 @@ def test_chromaticity_present_mentions_xi_or_chromaticity_in_prompt():
 
 
 def test_no_chromaticity_argument_keeps_chromaticity_out_of_prompt_body():
-    # Requirements have no chromaticity target and no Chromaticity object is
+    # Requirements have no chromaticity objective and no Chromaticity object is
     # passed in: the reporter body should not invent the word.
     reqs = _requirements(chrom_target=False)
     prompt = _build_v2_prompt(reqs, _lattice(), _sim(), _opt(), _sim(), None, None)
-    # The Requirements JSON dump includes the chromaticity_x / chromaticity_y
-    # field NAMES (they're declared on TargetTwiss as None). The reporter's
-    # own narrative body — appended after the structured dumps — is what we
-    # check here. Split on the structured dump boundary.
+    # The reporter's own narrative body — appended after the structured dumps
+    # — is what we check here. Split on the structured dump boundary.
     after_dumps = prompt.split("Initial simulation status", 1)[1]
     lower = after_dumps.lower()
     assert "chromaticity" not in lower, (

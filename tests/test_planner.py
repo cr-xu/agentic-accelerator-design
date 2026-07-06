@@ -12,7 +12,6 @@ from agentic_accelerator_design.models import (
     ParsedRequirements,
     Quadrupole,
     RetryAttempt,
-    TargetTwiss,
     TwissPlane,
 )
 from agentic_accelerator_design.planner import (
@@ -34,18 +33,20 @@ CONFIG = LLMRuntimeConfig(
 
 def _requirements() -> ParsedRequirements:
     return ParsedRequirements(
-        summary="Match a 100 MeV proton beam to beta=3m in both planes.",
-        beam=BeamInput(
-            particle="proton",
-            energy_eV=1.0e8,
-            twiss_x=TwissPlane(beta_m=2.0),
-            twiss_y=TwissPlane(beta_m=2.0),
-            emittance_x_normalized_m_rad=1.0e-6,
-            emittance_y_normalized_m_rad=1.0e-6,
+        goal="Match a 100 MeV proton beam to beta=3m in both planes.",
+        incoming=BeamDescription(
+            beam=BeamInput(
+                particle="proton",
+                energy_eV=1.0e8,
+                twiss_x=TwissPlane(beta_m=2.0),
+                twiss_y=TwissPlane(beta_m=2.0),
+                emittance_x_normalized_m_rad=1.0e-6,
+                emittance_y_normalized_m_rad=1.0e-6,
+            )
         ),
-        target=TargetTwiss(beta_x_m=3.0, beta_y_m=3.0),
-        objective="match_target_twiss",
-        notes=NotesBundle(lattice="fodo cell, total ~4 m"),
+        objectives=["match beta_x = 3.0 m and beta_y = 3.0 m"],
+        constraints=["fodo cell"],
+        notes=NotesBundle(),
     )
 
 
@@ -363,17 +364,19 @@ def test_check_lattice_against_constraints_catches_forbidden_kind():
 
 def test_design_lattice_with_constraint_retry_returns_first_design_when_compliant():
     requirements = ParsedRequirements(
-        summary="x",
-        beam=BeamInput(
-            particle="electron",
-            energy_eV=1.0e9,
-            twiss_x=TwissPlane(beta_m=2.0),
-            twiss_y=TwissPlane(beta_m=2.0),
-            emittance_x_normalized_m_rad=1.0e-6,
-            emittance_y_normalized_m_rad=1.0e-6,
+        goal="x",
+        incoming=BeamDescription(
+            beam=BeamInput(
+                particle="electron",
+                energy_eV=1.0e9,
+                twiss_x=TwissPlane(beta_m=2.0),
+                twiss_y=TwissPlane(beta_m=2.0),
+                emittance_x_normalized_m_rad=1.0e-6,
+                emittance_y_normalized_m_rad=1.0e-6,
+            )
         ),
-        target=TargetTwiss(beta_x_m=3.0, beta_y_m=3.0),
-        notes=NotesBundle(lattice="use exactly two quadrupoles"),
+        objectives=["match beta_x = 3.0 m and beta_y = 3.0 m"],
+        constraints=["use exactly two quadrupoles"],
     )
     compliant_design = {
         "name": "doublet",
@@ -399,17 +402,19 @@ def test_design_lattice_with_constraint_retry_returns_first_design_when_complian
 
 def test_design_lattice_with_constraint_retry_re_calls_when_first_design_violates():
     requirements = ParsedRequirements(
-        summary="x",
-        beam=BeamInput(
-            particle="electron",
-            energy_eV=1.0e9,
-            twiss_x=TwissPlane(beta_m=2.0),
-            twiss_y=TwissPlane(beta_m=2.0),
-            emittance_x_normalized_m_rad=1.0e-6,
-            emittance_y_normalized_m_rad=1.0e-6,
+        goal="x",
+        incoming=BeamDescription(
+            beam=BeamInput(
+                particle="electron",
+                energy_eV=1.0e9,
+                twiss_x=TwissPlane(beta_m=2.0),
+                twiss_y=TwissPlane(beta_m=2.0),
+                emittance_x_normalized_m_rad=1.0e-6,
+                emittance_y_normalized_m_rad=1.0e-6,
+            )
         ),
-        target=TargetTwiss(beta_x_m=3.0, beta_y_m=3.0),
-        notes=NotesBundle(lattice="use exactly two quadrupoles"),
+        objectives=["match beta_x = 3.0 m and beta_y = 3.0 m"],
+        constraints=["use exactly two quadrupoles"],
     )
     bad_design = {
         "name": "too_many",
@@ -443,17 +448,19 @@ def test_design_lattice_with_constraint_retry_re_calls_when_first_design_violate
 
 def test_design_lattice_with_constraint_retry_surfaces_unresolved_violations():
     requirements = ParsedRequirements(
-        summary="x",
-        beam=BeamInput(
-            particle="electron",
-            energy_eV=1.0e9,
-            twiss_x=TwissPlane(beta_m=2.0),
-            twiss_y=TwissPlane(beta_m=2.0),
-            emittance_x_normalized_m_rad=1.0e-6,
-            emittance_y_normalized_m_rad=1.0e-6,
+        goal="x",
+        incoming=BeamDescription(
+            beam=BeamInput(
+                particle="electron",
+                energy_eV=1.0e9,
+                twiss_x=TwissPlane(beta_m=2.0),
+                twiss_y=TwissPlane(beta_m=2.0),
+                emittance_x_normalized_m_rad=1.0e-6,
+                emittance_y_normalized_m_rad=1.0e-6,
+            )
         ),
-        target=TargetTwiss(beta_x_m=3.0, beta_y_m=3.0),
-        notes=NotesBundle(lattice="use exactly two quadrupoles"),
+        objectives=["match beta_x = 3.0 m and beta_y = 3.0 m"],
+        constraints=["use exactly two quadrupoles"],
     )
     bad_design = {
         "name": "too_many",

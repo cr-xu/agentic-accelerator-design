@@ -13,6 +13,7 @@ import asyncio
 import threading
 
 from agentic_accelerator_design.models import (
+    BeamDescription,
     BeamInput,
     Drift,
     LatticeDesign,
@@ -23,7 +24,6 @@ from agentic_accelerator_design.models import (
     ParsedRequirements,
     Quadrupole,
     SimulationResult,
-    TargetTwiss,
     TwissPlane,
     TwissPoint,
 )
@@ -97,11 +97,11 @@ def _diverging_lattice() -> LatticeDesign:
     )
 
 
-def _requirements(target: TargetTwiss | None = None) -> ParsedRequirements:
+def _requirements(objectives: list[str] | None = None) -> ParsedRequirements:
     return ParsedRequirements(
-        summary="edge",
-        beam=_beam(),
-        target=target,
+        goal="edge",
+        incoming=BeamDescription(beam=_beam()),
+        objectives=list(objectives) if objectives else [],
         notes=NotesBundle(),
     )
 
@@ -156,12 +156,12 @@ def test_run_optimization_all_infeasible_returns_failed_result():
     pytest.importorskip("cheetah")
 
     lattice = _diverging_lattice()
-    requirements = _requirements(target=TargetTwiss(beta_x_m=5.0, beta_y_m=5.0))
+    requirements = _requirements(objectives=["match beta_x = 5.0 m and beta_y = 5.0 m"])
     problem = build_optimization_problem(lattice, requirements)
 
     result = run_optimization(
         problem=problem,
-        beam=requirements.beam,
+        beam=_beam(),
         lattice=lattice,
         requirements=requirements,
         random_evaluations=2,
@@ -234,7 +234,7 @@ def test_run_optimization_mobo_stops_when_stop_event_fires():
     requested_total = 1 + 2 + 10  # initial + random + bayes
     result = run_optimization(
         problem=problem,
-        beam=requirements.beam,
+        beam=_beam(),
         lattice=lattice,
         requirements=requirements,
         on_iteration=callback,
@@ -269,7 +269,7 @@ def test_mobo_handles_seed_residuals_above_default_reference_point():
     lattice = _two_quad_lattice()
     # Targeting β=0.5 m against a seed that produces β~5-10 m → seed residual
     # ((beta-0.5)/0.5)^2 lands well above the default reference value of 1.0.
-    requirements = _requirements(target=TargetTwiss(beta_x_m=0.5, beta_y_m=0.5))
+    requirements = _requirements(objectives=["match beta_x = 0.5 m and beta_y = 0.5 m"])
     problem = build_optimization_problem(lattice, requirements)
     # Sanity: this is the MOBO branch and the declared reference point is the
     # default 1.0 per objective.
@@ -278,7 +278,7 @@ def test_mobo_handles_seed_residuals_above_default_reference_point():
 
     result = run_optimization(
         problem=problem,
-        beam=requirements.beam,
+        beam=_beam(),
         lattice=lattice,
         requirements=requirements,
         random_evaluations=1,
@@ -380,8 +380,9 @@ def test_evaluate_run_quality_fires_regression_on_real_mobo_data():
     # β_y_m=0.001 is unreachable in this length; β_x_m and α_x are reasonable.
     # MOBO will pick a front point that improves overall scalar at the cost
     # of one objective regressing.
-    target = TargetTwiss(beta_x_m=3.0, beta_y_m=0.001, alpha_x=0.0)
-    requirements = _requirements(target=target)
+    requirements = _requirements(
+        objectives=["match beta_x = 3.0 m, beta_y = 0.001 m, alpha_x = 0.0"]
+    )
     problem = build_optimization_problem(lattice, requirements)
     assert set(problem.objectives) == {
         "beta_x_match",
@@ -391,7 +392,7 @@ def test_evaluate_run_quality_fires_regression_on_real_mobo_data():
 
     opt_result = run_optimization(
         problem=problem,
-        beam=requirements.beam,
+        beam=_beam(),
         lattice=lattice,
         requirements=requirements,
         random_evaluations=1,
@@ -513,13 +514,13 @@ def test_run_optimization_single_objective_fallback_emits_one_entry_front():
 
     lattice = _two_quad_lattice()
     # One target field → single-objective fallback (legacy EI path).
-    requirements = _requirements(target=TargetTwiss(beta_x_m=5.0))
+    requirements = _requirements(objectives=["match beta_x = 5.0 m"])
     problem = build_optimization_problem(lattice, requirements)
     assert problem.single_objective_fallback is True
 
     result = run_optimization(
         problem=problem,
-        beam=requirements.beam,
+        beam=_beam(),
         lattice=lattice,
         requirements=requirements,
         random_evaluations=2,

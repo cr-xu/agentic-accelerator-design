@@ -22,18 +22,20 @@ CONFIG = LLMRuntimeConfig(
 
 def _valid_payload() -> dict:
     return {
-        "summary": "Match a 100 MeV proton beam to beta=3m in both planes.",
-        "beam": {
-            "particle": "proton",
-            "energy_eV": 1.0e8,
-            "twiss_x": {"beta_m": 2.0, "alpha": 0.0},
-            "twiss_y": {"beta_m": 2.0, "alpha": 0.0},
-            "emittance_x_normalized_m_rad": 1.0e-6,
-            "emittance_y_normalized_m_rad": 1.0e-6,
+        "goal": "Match a 100 MeV proton beam to beta=3m in both planes.",
+        "incoming": {
+            "kind": "described",
+            "beam": {
+                "particle": "proton",
+                "energy_eV": 1.0e8,
+                "twiss_x": {"beta_m": 2.0, "alpha": 0.0},
+                "twiss_y": {"beta_m": 2.0, "alpha": 0.0},
+                "emittance_x_normalized_m_rad": 1.0e-6,
+                "emittance_y_normalized_m_rad": 1.0e-6,
+            },
         },
-        "target": {"beta_x_m": 3.0, "beta_y_m": 3.0},
-        "objective": "match_target_twiss",
-        "notes": {"lattice": "fodo cell"},
+        "objectives": ["match beta_x = 3.0 m and beta_y = 3.0 m"],
+        "constraints": ["fodo cell"],
     }
 
 
@@ -46,9 +48,9 @@ def test_parse_requirements_returns_validated_model():
     reqs = parse_requirements("100 MeV proton, beta=3m", CONFIG, fake_completion)
 
     assert isinstance(reqs, ParsedRequirements)
-    assert reqs.beam.energy_eV == 1.0e8
-    assert reqs.target.beta_x_m == 3.0
-    assert reqs.notes.lattice == "fodo cell"
+    assert reqs.incoming.beam.energy_eV == 1.0e8
+    assert "beta_x = 3.0" in reqs.objectives[0]
+    assert reqs.constraints == ["fodo cell"]
 
 
 def test_parse_requirements_threads_optimization_budget():
@@ -74,10 +76,11 @@ def test_parse_requirements_budget_defaults_to_none():
     assert reqs.optimization_budget is None
 
 
-def test_parse_requirements_target_is_optional():
+def test_parse_requirements_objectives_can_be_empty():
+    """Empty objectives is a valid loose parse — the downstream
+    derive_bo_objectives falls back to MinimizeFinalBeta."""
     payload = _valid_payload()
-    payload.pop("target")
-    payload["objective"] = "minimize horizontal emittance growth"
+    payload["objectives"] = []
     payload["notes"] = {"goal": "keep ε_x as small as possible at the exit"}
 
     def fake_completion(**kwargs):
@@ -85,8 +88,7 @@ def test_parse_requirements_target_is_optional():
 
     reqs = parse_requirements("minimize ε_x", CONFIG, fake_completion)
 
-    assert reqs.target is None
-    assert reqs.objective == "minimize horizontal emittance growth"
+    assert reqs.objectives == []
     assert reqs.notes.goal == "keep ε_x as small as possible at the exit"
 
 
@@ -98,7 +100,7 @@ def test_parse_requirements_strips_markdown_fences():
 
     reqs = parse_requirements("anything", CONFIG, fake_completion)
 
-    assert reqs.beam.particle == "proton"
+    assert reqs.incoming.beam.particle == "proton"
 
 
 def test_parse_requirements_raises_on_invalid_payload():
@@ -123,14 +125,17 @@ def test_extract_json_bare_fences():
 
 def test_format_validation_error_uses_friendly_labels_and_phrases():
     bad = {
-        "summary": "x",
-        "beam": {
-            "particle": "neutron",
-            "energy_eV": -1,
-            "twiss_x": {"beta_m": 2.0},
-            "twiss_y": {"beta_m": 2.0},
-            "emittance_x_normalized_m_rad": 1e-6,
-            "emittance_y_normalized_m_rad": 1e-6,
+        "goal": "x",
+        "incoming": {
+            "kind": "described",
+            "beam": {
+                "particle": "neutron",
+                "energy_eV": -1,
+                "twiss_x": {"beta_m": 2.0},
+                "twiss_y": {"beta_m": 2.0},
+                "emittance_x_normalized_m_rad": 1e-6,
+                "emittance_y_normalized_m_rad": 1e-6,
+            },
         },
     }
     with pytest.raises(ValidationError) as exc_info:
@@ -147,7 +152,7 @@ def test_format_validation_error_uses_friendly_labels_and_phrases():
 
 def test_format_validation_error_required_fields():
     with pytest.raises(ValidationError) as exc_info:
-        ParsedRequirements.model_validate({"summary": "x"})
+        ParsedRequirements.model_validate({"goal": "x"})
 
     msg = _format_validation_error(exc_info.value)
 
@@ -168,22 +173,21 @@ def test_parse_requirements_ignores_legacy_lattice_topology_field():
     assert not hasattr(reqs, "lattice_topology")
 
 
-def test_parse_requirements_picks_up_chromaticity_target():
+def test_parse_requirements_picks_up_chromaticity_in_objective_text():
+    """Chromaticity requests come through as free-text objective strings —
+    derive_bo_objectives regex-parses them into typed BO objectives."""
     payload = _valid_payload()
-    payload["target"] = {
-        "beta_x_m": 3.0,
-        "beta_y_m": 3.0,
-        "chromaticity_x": 0.0,
-        "chromaticity_y": 0.0,
-    }
+    payload["objectives"] = [
+        "match beta_x = 3.0 m and beta_y = 3.0 m",
+        "correct chromaticity_x = 0.0 and chromaticity_y = 0.0",
+    ]
 
     def fake_completion(**kwargs):
         return {"choices": [{"message": {"content": json.dumps(payload)}}]}
 
     reqs = parse_requirements("correct chromaticity to zero", CONFIG, fake_completion)
 
-    assert reqs.target.chromaticity_x == 0.0
-    assert reqs.target.chromaticity_y == 0.0
+    assert any("chromaticity" in obj for obj in reqs.objectives)
 
 
 def test_parse_requirements_accepts_loose_new_shape_payload():

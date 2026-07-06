@@ -18,7 +18,6 @@ from agentic_accelerator_design.models import (
     Quadrupole,
     SimulationResult,
     SparseVerdict,
-    TargetTwiss,
     TwissPlane,
     TwissPoint,
 )
@@ -58,16 +57,18 @@ def _make_run(
     threading.Thread(target=loop.run_forever, daemon=True).start()
     run = Run(run_id="r", loop=loop, prompt="x")
     run.confirmed_requirements = ParsedRequirements(
-        summary="x",
-        beam=BeamInput(
-            particle="electron",
-            energy_eV=1.0e9,
-            twiss_x=TwissPlane(beta_m=10.0),
-            twiss_y=TwissPlane(beta_m=10.0),
-            emittance_x_normalized_m_rad=1.0e-6,
-            emittance_y_normalized_m_rad=1.0e-6,
+        goal="x",
+        incoming=BeamDescription(
+            beam=BeamInput(
+                particle="electron",
+                energy_eV=1.0e9,
+                twiss_x=TwissPlane(beta_m=10.0),
+                twiss_y=TwissPlane(beta_m=10.0),
+                emittance_x_normalized_m_rad=1.0e-6,
+                emittance_y_normalized_m_rad=1.0e-6,
+            )
         ),
-        target=TargetTwiss(beta_x_m=3.0, beta_y_m=3.0),
+        objectives=["match beta_x = 3.0 m and beta_y = 3.0 m"],
         notes=NotesBundle(),
         optimization_budget=parsed_budget,
     )
@@ -1094,9 +1095,10 @@ def test_emit_best_solution_includes_chromaticity_when_target_set():
     run = _make_run()
     run.confirmed_requirements = run.confirmed_requirements.model_copy(
         update={
-            "target": TargetTwiss(
-                beta_x_m=3.0, beta_y_m=3.0, chromaticity_x=0.0, chromaticity_y=0.0
-            )
+            "objectives": [
+                "match beta_x = 3.0 m and beta_y = 3.0 m",
+                "correct chromaticity_x = 0.0 and chromaticity_y = 0.0",
+            ]
         }
     )
     result = OptimizationResult(
