@@ -24,6 +24,7 @@ from .chromaticity import Chromaticity, compute_chromaticity
 from .config import resolve_report_llm_config
 from .models import (
     LatticeDesign,
+    NotesBundle,
     OptimizationProblem,
     OptimizationResult,
     ParsedRequirements,
@@ -41,7 +42,14 @@ from .optimization import (
     suggest_budget,
 )
 from .parser import parse_requirements
-from .ingest import LteParseError, parse_lte
+from .ingest import (
+    BeamFormatError,
+    BeamStatisticsError,
+    LteParseError,
+    cheetah_beam_to_beam_input,
+    parse_lte,
+    read_beam_file,
+)
 from .planner import design_lattice_with_constraint_retry
 from .reporter import generate_report, judge_sparse_eval
 from .run_config import RunConfig, load_run_config_from_env
@@ -418,6 +426,11 @@ def _run_pipeline(run: Run, prefilled: ParsedRequirements | None) -> None:
     try:
         run.push("started", {"run_id": run.run_id, "prompt": run.prompt})
         _save_artifact(run, "prompt.txt", run.prompt)
+        # Beam-file fast path: build ParsedRequirements from the file
+        # instead of the LLM parser. When the caller also passed
+        # `requirements`, that wins (explicit prefill overrides implicit).
+        if prefilled is None and run.beam_file_path is not None:
+            prefilled = _requirements_from_beam_file(run)
         if prefilled is None:
             _parse_step(run)
         else:
@@ -438,6 +451,36 @@ def _run_pipeline(run: Run, prefilled: ParsedRequirements | None) -> None:
     finally:
         _finalize_run(run, error)
         run.close()
+
+
+def _requirements_from_beam_file(run: Run) -> ParsedRequirements | None:
+    """Build ParsedRequirements from run.beam_file_path.
+
+    On success, populates run.parsed_requirements/confirmed_requirements
+    indirectly (the caller assigns them). On failure, pushes an error
+    event and returns None so _run_pipeline can bail cleanly.
+    """
+    assert run.beam_file_path is not None
+    try:
+        beam_obj = read_beam_file(run.beam_file_path)
+        beam = cheetah_beam_to_beam_input(beam_obj)
+    except (BeamFormatError, BeamStatisticsError) as exc:
+        run.push("step", {"step": "step-parser", "status": "error"})
+        run.push(
+            "error_msg",
+            {"message": f"failed to ingest beam file {run.beam_file_path!r}: {exc}"},
+        )
+        return None
+    run.push(
+        "file_ingested",
+        {"kind": "beam", "path": run.beam_file_path, "warnings": []},
+    )
+    return ParsedRequirements(
+        summary=f"beam ingested from {Path(run.beam_file_path).name}",
+        beam=beam,
+        objective=run.prompt or None,
+        notes=NotesBundle(beam=f"from file: {run.beam_file_path}"),
+    )
 
 
 def _save_artifact(run: Run, filename: str, payload) -> None:
