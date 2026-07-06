@@ -6,6 +6,7 @@ from pydantic import ValidationError
 from agentic_accelerator_design.config import LLMRuntimeConfig
 from agentic_accelerator_design.models import ParsedRequirements
 from agentic_accelerator_design.parser import (
+    _SYSTEM_PROMPT,
     _extract_json,
     parse_requirements,
 )
@@ -183,3 +184,56 @@ def test_parse_requirements_picks_up_chromaticity_target():
 
     assert reqs.target.chromaticity_x == 0.0
     assert reqs.target.chromaticity_y == 0.0
+
+
+def test_parse_requirements_accepts_loose_new_shape_payload():
+    """The new schema — free-text goal + loose objectives/constraints lists +
+    a described BeamSource — round-trips through the parser without any of
+    the legacy fields."""
+    new_shape_payload = {
+        "goal": "design a FODO cell matching beta=3m at the exit",
+        "incoming": {
+            "kind": "described",
+            "beam": {
+                "particle": "electron",
+                "energy_eV": 1.0e9,
+                "twiss_x": {"beta_m": 5.0, "alpha": 0.0},
+                "twiss_y": {"beta_m": 5.0, "alpha": 0.0},
+                "emittance_x_normalized_m_rad": 1.0e-6,
+                "emittance_y_normalized_m_rad": 1.0e-6,
+            },
+        },
+        "objectives": [
+            "match beta_x = 3.0 m at exit",
+            "correct chromaticity_x = 0.0",
+        ],
+        "constraints": ["exactly 2 quadrupoles", "no dipoles"],
+        "available_elements": ["quadrupole", "drift"],
+    }
+
+    def fake_completion(**kwargs):
+        return {"choices": [{"message": {"content": json.dumps(new_shape_payload)}}]}
+
+    reqs = parse_requirements("design a FODO cell", CONFIG, fake_completion)
+
+    assert reqs.goal.startswith("design a FODO")
+    assert reqs.incoming.beam.energy_eV == 1.0e9
+    assert reqs.objectives == [
+        "match beta_x = 3.0 m at exit",
+        "correct chromaticity_x = 0.0",
+    ]
+    assert reqs.constraints == ["exactly 2 quadrupoles", "no dipoles"]
+    assert reqs.available_elements == ["quadrupole", "drift"]
+
+
+def test_system_prompt_describes_new_loose_fields():
+    """The system prompt is what teaches the LLM to emit the new shape;
+    a regression here (e.g. someone reverts to describing target/objective)
+    silently produces old-shape output the pipeline can still handle via
+    the shim but shouldn't be encouraged. Keep the prompt honest."""
+    for key in ("goal", "incoming", "objectives", "constraints", "available_elements"):
+        assert key in _SYSTEM_PROMPT, f"parser prompt should mention '{key}'"
+    for kind in ("described", "file", "periodic"):
+        assert (
+            f'"{kind}"' in _SYSTEM_PROMPT
+        ), f"parser prompt should teach the incoming kind '{kind}'"
