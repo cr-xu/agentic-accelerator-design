@@ -53,6 +53,32 @@ class NotesBundle(BaseModel):
     goal: str | None = None
 
 
+class BeamDescription(BaseModel):
+    """Incoming beam supplied as a structured BeamInput (from natural language)."""
+
+    kind: Literal["described"] = "described"
+    beam: BeamInput
+
+
+class BeamFileReference(BaseModel):
+    """Incoming beam that lives in a server-side file (resolved by the ingestion layer)."""
+
+    kind: Literal["file"] = "file"
+    path: str
+
+
+class PeriodicSolution(BaseModel):
+    """Request for a matched periodic solution rather than a specific incoming beam."""
+
+    kind: Literal["periodic"] = "periodic"
+
+
+BeamSource = Annotated[
+    Union[BeamDescription, BeamFileReference, PeriodicSolution],
+    Field(discriminator="kind"),
+]
+
+
 class TwissPoint(BaseModel):
     s_m: float
     beta_x_m: float
@@ -79,12 +105,78 @@ class SimulationResult(BaseModel):
 
 
 class ParsedRequirements(BaseModel):
-    summary: str
-    beam: BeamInput
+    """Parsed design request.
+
+    Deliberately loose: ``goal``, ``objectives``, ``constraints``, and
+    ``available_elements`` are free-text. The important validation happens
+    when this loose input is transformed into typed BO objectives (see
+    ``optimization.derive_bo_objectives``) and typed lattice constraints
+    (see ``planner.derive_lattice_constraints``). Structuring at parse time
+    would prematurely constrain the LLM's reasoning — the transformation
+    boundary is a much clearer place to schema-validate.
+
+    Legacy fields (``summary``, ``beam``, ``target``, ``objective``) are
+    retained during the schema migration; they're reconciled to the new
+    shape by ``_migrate_legacy_shape`` and removed in the retirement commit.
+    """
+
+    goal: str = Field(min_length=1)
+    incoming: BeamSource
+    objectives: list[str] = Field(default_factory=list)
+    constraints: list[str] = Field(default_factory=list)
+    available_elements: list[str] = Field(default_factory=list)
+
+    summary: str | None = None
+    beam: BeamInput | None = None
     target: TargetTwiss | None = None
     objective: str | None = None
+
     notes: NotesBundle = Field(default_factory=NotesBundle)
     optimization_budget: int | None = Field(default=None, ge=4, le=500)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_legacy_shape(cls, data: Any) -> Any:
+        """Fill new-shape required fields (``goal``, ``incoming``) from the
+        legacy shape (``summary``, ``beam``) so old-style construction and
+        old persisted JSON keep working while consumers are migrated.
+
+        Removed once every producer emits the new shape directly.
+        """
+        if not isinstance(data, dict):
+            return data
+        if data.get("goal") in (None, "") and data.get("summary"):
+            data["goal"] = data["summary"]
+        if data.get("incoming") is None and data.get("beam") is not None:
+            data["incoming"] = {"kind": "described", "beam": data["beam"]}
+        return data
+
+
+def resolved_beam(req: "ParsedRequirements") -> BeamInput:
+    """Return the described-form ``BeamInput`` for downstream simulation.
+
+    Raises ``ValueError`` when the request is for a periodic solution (there
+    is no incoming beam to resolve — the pipeline must handle periodic at
+    the ingestion layer). Raises ``RuntimeError`` when ``incoming`` is
+    still a file reference: that indicates the ingestion layer failed to
+    resolve the file to a described beam before dispatching, which is a
+    pipeline bug rather than a caller error.
+    """
+    source = req.incoming
+    if isinstance(source, BeamDescription):
+        return source.beam
+    if isinstance(source, BeamFileReference):
+        raise RuntimeError(
+            f"BeamFileReference({source.path!r}) reached resolved_beam; the "
+            "ingestion layer must resolve file references to BeamDescription "
+            "before dispatching to downstream steps."
+        )
+    if isinstance(source, PeriodicSolution):
+        raise ValueError(
+            "This request asks for a periodic solution; there is no incoming "
+            "beam to resolve. Handle the periodic case at the pipeline level."
+        )
+    raise ValueError(f"Unknown BeamSource kind: {getattr(source, 'kind', source)!r}")
 
 
 def _check_bounds_consistency(
