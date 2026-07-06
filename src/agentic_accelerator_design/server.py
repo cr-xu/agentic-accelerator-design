@@ -36,10 +36,12 @@ from .models import (
     OptimizationProblem,
     OptimizationResult,
     ParsedRequirements,
+    PeriodicSolution,
     RetryAttempt,
     SimulationResult,
     SparseVerdict,
     VerificationSummary,
+    resolved_beam,
 )
 from .optimization import (
     apply_parameters,
@@ -440,6 +442,8 @@ def _run_pipeline(run: Run, prefilled: ParsedRequirements | None) -> None:
             run.push("step", {"step": "step-parser", "status": "done"})
             run.push("section", {"id": "sec-requirements"})
             run.push("requirements", prefilled.model_dump(mode="json"))
+            if not _guard_incoming_beam(run):
+                return
             if _design_loop(run):
                 if _budget_step(run):
                     _optimization_step(run)
@@ -451,6 +455,33 @@ def _run_pipeline(run: Run, prefilled: ParsedRequirements | None) -> None:
     finally:
         _finalize_run(run, error)
         run.close()
+
+
+def _guard_incoming_beam(run: Run) -> bool:
+    """Reject the run early when it needs a beam the executor can't yet
+    resolve.
+
+    Today the only such case is ``PeriodicSolution`` — the schema seat is
+    reserved for the periodic-matching solver but the solver itself isn't
+    implemented, so we surface a clean error rather than crash deeper in
+    the pipeline when ``resolved_beam`` raises. Returns True when the run
+    is OK to proceed, False when it was rejected (caller should return).
+    """
+    assert run.confirmed_requirements is not None
+    incoming = run.confirmed_requirements.incoming
+    if isinstance(incoming, PeriodicSolution):
+        run.push("step", {"step": "step-parser", "status": "error"})
+        run.push(
+            "error_msg",
+            {
+                "message": (
+                    "periodic-solution solver is not yet implemented; "
+                    "provide a beam via natural language or a beam file."
+                )
+            },
+        )
+        return False
+    return True
 
 
 def _requirements_from_beam_file(run: Run) -> ParsedRequirements | None:
@@ -709,7 +740,7 @@ def _design_step(run: Run) -> None:
         )
     finally:
         run.push("thinking", {"active": False, "step": "step-planner"})
-    design = augment_lattice_units(run.confirmed_requirements.beam, design)
+    design = augment_lattice_units(resolved_beam(run.confirmed_requirements), design)
     run.lattice_design = design
     _save_artifact(run, "lattice.json", design.model_dump(mode="json"))
     if remaining_violations:
@@ -742,7 +773,9 @@ def _design_from_lattice_file(run: Run) -> bool:
         )
         return False
 
-    design = augment_lattice_units(run.confirmed_requirements.beam, parsed.lattice)
+    design = augment_lattice_units(
+        resolved_beam(run.confirmed_requirements), parsed.lattice
+    )
     run.lattice_design = design
     _save_artifact(run, "lattice.json", design.model_dump(mode="json"))
     run.push(
@@ -1083,7 +1116,9 @@ def _simulation_step(run: Run) -> None:
     assert run.lattice_design is not None
     run.push("step", {"step": "step-sim", "status": "running"})
     result = simulate_design(
-        run.confirmed_requirements.beam, run.lattice_design, seed=run.seed
+        resolved_beam(run.confirmed_requirements),
+        run.lattice_design,
+        seed=run.seed,
     )
     run.simulation_result = result
     _save_artifact(run, "simulation.json", result.model_dump(mode="json"))
@@ -1134,7 +1169,7 @@ def _run_sparse_pass(run: Run) -> bool:
 
     sparse = run_optimization(
         problem=problem,
-        beam=run.confirmed_requirements.beam,
+        beam=resolved_beam(run.confirmed_requirements),
         lattice=run.lattice_design,
         requirements=run.confirmed_requirements,
         on_iteration=on_iter,
@@ -1309,7 +1344,7 @@ def _optimization_step(run: Run) -> None:
 
     result = run_optimization(
         problem=problem,
-        beam=run.confirmed_requirements.beam,
+        beam=resolved_beam(run.confirmed_requirements),
         lattice=run.lattice_design,
         requirements=run.confirmed_requirements,
         on_iteration=on_iteration,
@@ -1366,7 +1401,7 @@ def _verification_step(run: Run) -> None:
 
     run.push("step", {"step": "step-verification", "status": "running"})
     summary = compute_verification(
-        run.confirmed_requirements.beam,
+        resolved_beam(run.confirmed_requirements),
         run.tuned_lattice,
         run.tuned_simulation,
         plan,
@@ -1386,8 +1421,9 @@ def _emit_best_solution(run: Run, result: OptimizationResult) -> None:
     assert run.confirmed_requirements is not None
     run.push("step", {"step": "step-best", "status": "running"})
     tuned = apply_parameters(run.lattice_design, result.best_params)
-    tuned = augment_lattice_units(run.confirmed_requirements.beam, tuned)
-    tuned_sim = simulate_design(run.confirmed_requirements.beam, tuned, seed=run.seed)
+    beam = resolved_beam(run.confirmed_requirements)
+    tuned = augment_lattice_units(beam, tuned)
+    tuned_sim = simulate_design(beam, tuned, seed=run.seed)
     run.tuned_lattice = tuned
     run.tuned_simulation = tuned_sim
     best_payload: dict = {

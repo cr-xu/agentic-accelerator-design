@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 
 import agentic_accelerator_design.server as server_module
 from agentic_accelerator_design.models import (
+    BeamDescription,
     BeamInput,
     Drift,
     LatticeDesign,
@@ -13,6 +14,7 @@ from agentic_accelerator_design.models import (
     OptimizationIteration,
     OptimizationResult,
     ParsedRequirements,
+    PeriodicSolution,
     Quadrupole,
     SimulationResult,
     SparseVerdict,
@@ -27,6 +29,7 @@ from agentic_accelerator_design.server import (
     _emit_best_solution,
     _evaluate_run_quality,
     _finalize_run,
+    _guard_incoming_beam,
     _save_artifact,
     _sparse_eval_step,
     _verification_step,
@@ -95,6 +98,36 @@ def _make_run(
         total_length_m=0.4,
     )
     return run
+
+
+def test_guard_incoming_beam_accepts_described_beam():
+    run = _make_run()
+    assert _guard_incoming_beam(run) is True
+
+
+def test_guard_incoming_beam_rejects_periodic_with_clean_error():
+    """Periodic-solution requests can't be simulated (solver not implemented);
+    the guard must fail the run cleanly rather than crashing later in
+    resolved_beam."""
+    loop = asyncio.new_event_loop()
+    threading.Thread(target=loop.run_forever, daemon=True).start()
+    run = Run(run_id="r-periodic", loop=loop, prompt="find a periodic cell")
+    run.confirmed_requirements = ParsedRequirements(
+        goal="find a matched periodic solution",
+        incoming=PeriodicSolution(),
+    )
+    errors: list[dict] = []
+    original_push = run.push
+    run.push = lambda event, payload: (
+        errors.append({"event": event, "payload": payload}),
+        original_push(event, payload),
+    )[1]
+
+    assert _guard_incoming_beam(run) is False
+    assert any(
+        e["event"] == "error_msg" and "periodic" in e["payload"]["message"]
+        for e in errors
+    )
 
 
 def test_budget_step_waits_then_resumes_with_user_value():
