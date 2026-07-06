@@ -148,6 +148,10 @@ class Run:
         # Read fresh per run so tests using monkeypatch.setenv see current
         # values without needing to reload the module.
         self.config: RunConfig = load_run_config_from_env()
+        # Populated when the caller supplied files via StartRequest;
+        # None means the LLM path runs as before.
+        self.lattice_file_path: str | None = None
+        self.beam_file_path: str | None = None
 
     def push(self, event: str, data: object | None = None) -> None:
         """Safe to call from any thread."""
@@ -192,6 +196,14 @@ class Run:
 class StartRequest(BaseModel):
     prompt: str
     requirements: dict | None = None
+    # Server-side path to an Elegant .lte file. When set, the LLM design
+    # loop is skipped and the parsed lattice is used directly.
+    lattice_file_path: str | None = None
+    # Server-side path to a particle-beam distribution file (openPMD HDF5,
+    # Elegant SDDS, or Cheetah pickle — dispatched by content sniffing,
+    # any extension accepted). When set, the LLM parser is bypassed for
+    # beam construction; Twiss + emittance come from the file.
+    beam_file_path: str | None = None
 
 
 class RunIdRequest(BaseModel):
@@ -258,6 +270,13 @@ async def api_start(req: StartRequest):
                 status_code=400, detail=_format_validation_error(exc)
             ) from exc
 
+    if req.lattice_file_path is not None or req.beam_file_path is not None:
+        errors = _validate_ingest_paths(req.lattice_file_path, req.beam_file_path)
+        if errors:
+            raise HTTPException(status_code=400, detail="; ".join(errors))
+        run.lattice_file_path = req.lattice_file_path
+        run.beam_file_path = req.beam_file_path
+
     app.state.runs[run_id] = run
     thread = threading.Thread(
         target=_run_pipeline,
@@ -266,6 +285,37 @@ async def api_start(req: StartRequest):
     )
     thread.start()
     return {"run_id": run_id}
+
+
+def _validate_ingest_paths(
+    lattice_file_path: str | None, beam_file_path: str | None
+) -> list[str]:
+    """Cheap up-front validation for user-supplied file paths.
+
+    Rejects paths that don't exist, aren't files, or (for lattice files)
+    aren't `.lte`. Beam files accept arbitrary extensions — the beam
+    reader dispatches by content sniffing — but we still confirm the
+    path resolves to an actual readable file before starting a run.
+    """
+    errors: list[str] = []
+    if lattice_file_path is not None:
+        p = Path(lattice_file_path)
+        if not p.exists():
+            errors.append(f"lattice_file_path {lattice_file_path!r} does not exist")
+        elif not p.is_file():
+            errors.append(f"lattice_file_path {lattice_file_path!r} is not a file")
+        elif p.suffix.lower() != ".lte":
+            errors.append(
+                f"lattice_file_path {lattice_file_path!r} must end in .lte "
+                f"(got {p.suffix!r})"
+            )
+    if beam_file_path is not None:
+        p = Path(beam_file_path)
+        if not p.exists():
+            errors.append(f"beam_file_path {beam_file_path!r} does not exist")
+        elif not p.is_file():
+            errors.append(f"beam_file_path {beam_file_path!r} is not a file")
+    return errors
 
 
 @app.post("/api/stop")
