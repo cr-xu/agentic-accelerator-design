@@ -1042,9 +1042,9 @@ def test_emit_best_solution_includes_chromaticity_when_target_set():
     assert run.tuned_chromaticity.well_defined is True
 
 
-def test_verification_step_is_noop_when_env_var_unset(monkeypatch):
-    """Default (opt-in-off) behavior: no verification runs, no state changes."""
-    monkeypatch.delenv("AAD_ENABLE_ELEGANT_VERIFICATION", raising=False)
+def test_verification_step_is_noop_in_test_mode(monkeypatch):
+    """AAD_RUN_MODE=test → verification is skipped, no state changes."""
+    monkeypatch.setenv("AAD_RUN_MODE", "test")
     run = _make_run()
     result = OptimizationResult(
         status="ok",
@@ -1059,7 +1059,7 @@ def test_verification_step_is_noop_when_env_var_unset(monkeypatch):
 
     _verification_step(run)
 
-    # The guard returns early before touching state or pushing events.
+    # Plan.should_run is False → return before writing state.
     assert run.verification_summary is None
 
 
@@ -1067,11 +1067,12 @@ def test_verification_step_is_noop_when_env_var_unset(monkeypatch):
     not get_backend("elegant").is_available()[0],
     reason="elegant / soliday.sdds not available in this env",
 )
-def test_verification_step_runs_and_agrees_when_env_var_enabled(monkeypatch, tmp_path):
-    """AAD_ENABLE_ELEGANT_VERIFICATION=1 → verification runs and reports agreement."""
-    monkeypatch.setenv("AAD_ENABLE_ELEGANT_VERIFICATION", "1")
+def test_verification_step_runs_by_default_in_dev_mode(monkeypatch, tmp_path):
+    """dev is the default mode → verification runs without any env var set."""
+    monkeypatch.delenv("AAD_RUN_MODE", raising=False)
     monkeypatch.setattr(server_module, "_runs_dir", tmp_path)
     run = _make_run()
+    assert run.config.mode == "dev"
     result = OptimizationResult(
         status="ok",
         initial_loss=10.0,
@@ -1088,8 +1089,33 @@ def test_verification_step_runs_and_agrees_when_env_var_enabled(monkeypatch, tmp
     assert run.verification_summary.status == "ok"
     assert run.verification_summary.agreement == "good"
     assert run.verification_summary.verifier_backend == "elegant"
-    # Artifact was written to the runs dir.
     assert (tmp_path / run.run_id / "verification.json").exists()
+
+
+@pytest.mark.skipif(
+    not get_backend("elegant").is_available()[0],
+    reason="elegant / soliday.sdds not available in this env",
+)
+def test_verification_step_runs_in_prod_mode(monkeypatch, tmp_path):
+    """prod mode also defaults to verification on."""
+    monkeypatch.setenv("AAD_RUN_MODE", "prod")
+    monkeypatch.setattr(server_module, "_runs_dir", tmp_path)
+    run = _make_run()
+    assert run.config.mode == "prod"
+    result = OptimizationResult(
+        status="ok",
+        initial_loss=10.0,
+        best_loss=1.0,
+        best_params={"QF.k1_1_per_m2": 1.5, "QD.k1_1_per_m2": -1.5},
+        iterations=[],
+        total_iterations=0,
+    )
+    _emit_best_solution(run, result)
+
+    _verification_step(run)
+
+    assert run.verification_summary is not None
+    assert run.verification_summary.status == "ok"
 
 
 @pytest.mark.skipif(
@@ -1102,7 +1128,7 @@ def test_verification_step_surfaces_backend_failure_without_breaking_run(
     """Elegant subprocess failure must reach the summary, not raise upward."""
     from agentic_accelerator_design.models import Dipole
 
-    monkeypatch.setenv("AAD_ENABLE_ELEGANT_VERIFICATION", "1")
+    monkeypatch.delenv("AAD_RUN_MODE", raising=False)  # dev default → verify on
     monkeypatch.setattr(server_module, "_runs_dir", tmp_path)
     run = _make_run()
     result = OptimizationResult(
@@ -1114,7 +1140,7 @@ def test_verification_step_surfaces_backend_failure_without_breaking_run(
         total_iterations=0,
     )
     _emit_best_solution(run, result)
-    # Overwrite the tuned lattice with a degenerate one Elegant will reject
+    # Overwrite tuned_lattice with a degenerate one Elegant rejects
     # (zero-length CSBEND with nonzero angle — same trigger used in
     # test_elegant_backend.py).
     run.tuned_lattice = LatticeDesign(
@@ -1122,8 +1148,7 @@ def test_verification_step_surfaces_backend_failure_without_breaking_run(
         elements=[Dipole(name="B", length_m=0.0, bend_angle_rad=0.1)],
     )
 
-    # Should not raise.
-    _verification_step(run)
+    _verification_step(run)  # must not raise
 
     assert run.verification_summary is not None
     assert run.verification_summary.status == "failed"
