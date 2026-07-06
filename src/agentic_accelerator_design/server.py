@@ -22,6 +22,14 @@ from starlette.types import Scope
 
 from .chromaticity import Chromaticity, compute_chromaticity
 from .config import resolve_report_llm_config
+from .ingest import (
+    BeamFormatError,
+    BeamStatisticsError,
+    LteParseError,
+    cheetah_beam_to_beam_input,
+    parse_lte,
+    read_beam_file,
+)
 from .models import (
     LatticeDesign,
     NotesBundle,
@@ -42,14 +50,6 @@ from .optimization import (
     suggest_budget,
 )
 from .parser import parse_requirements
-from .ingest import (
-    BeamFormatError,
-    BeamStatisticsError,
-    LteParseError,
-    cheetah_beam_to_beam_input,
-    parse_lte,
-    read_beam_file,
-)
 from .planner import design_lattice_with_constraint_retry
 from .reporter import generate_report, judge_sparse_eval
 from .run_config import RunConfig, load_run_config_from_env
