@@ -5,6 +5,7 @@ from pydantic import ValidationError
 
 from agentic_accelerator_design.config import LLMRuntimeConfig
 from agentic_accelerator_design.models import (
+    BeamDescription,
     BeamInput,
     LatticeDesign,
     NotesBundle,
@@ -17,6 +18,7 @@ from agentic_accelerator_design.models import (
 from agentic_accelerator_design.planner import (
     _extract_json,
     check_lattice_against_constraints,
+    derive_lattice_constraints,
     design_lattice,
     design_lattice_with_constraint_retry,
     extract_lattice_constraints,
@@ -195,6 +197,122 @@ def test_extract_lattice_constraints_returns_empty_for_unconstrained_notes():
     assert extract_lattice_constraints("") == {}
     assert extract_lattice_constraints(None) == {}
     assert extract_lattice_constraints("1 GeV beam, round optics, 5 m of space.") == {}
+
+
+# ---------------------------------------------------------------------------
+# derive_lattice_constraints: the transformation from loose constraint strings
+# + available_elements into the typed dict check_lattice_against_constraints
+# consumes.
+# ---------------------------------------------------------------------------
+
+
+def _basic_reqs(**overrides) -> ParsedRequirements:
+    """Minimum-viable new-shape ParsedRequirements for constraint-derivation
+    tests. Overrides go straight into the ParsedRequirements constructor."""
+    base = dict(
+        goal="x",
+        incoming=BeamDescription(
+            beam=BeamInput(
+                energy_eV=1.0e9,
+                twiss_x=TwissPlane(beta_m=5.0),
+                twiss_y=TwissPlane(beta_m=5.0),
+                emittance_x_normalized_m_rad=1.0e-6,
+                emittance_y_normalized_m_rad=1.0e-6,
+            )
+        ),
+    )
+    base.update(overrides)
+    return ParsedRequirements(**base)
+
+
+def test_derive_lattice_constraints_extracts_from_each_constraint_string():
+    """Each constraints[i] is regex-parsed independently and merged."""
+    reqs = _basic_reqs(
+        constraints=[
+            "exactly 2 quadrupoles in the matching section",
+            "no dipoles",
+        ]
+    )
+    out = derive_lattice_constraints(reqs)
+    assert out.get("exact_counts") == {"quadrupole": 2}
+    assert out.get("forbidden_kinds") == ["dipole"]
+
+
+def test_derive_lattice_constraints_merges_constraints_and_legacy_notes():
+    """Legacy notes.lattice free text still contributes constraints during
+    the migration window (removed with the legacy fields in commit 8)."""
+    reqs = _basic_reqs(
+        constraints=["no sextupoles"],
+        notes=NotesBundle(lattice="use exactly two quadrupoles"),
+    )
+    out = derive_lattice_constraints(reqs)
+    assert out["exact_counts"] == {"quadrupole": 2}
+    assert out["forbidden_kinds"] == ["sextupole"]
+
+
+def test_derive_lattice_constraints_normalizes_available_elements_to_kinds():
+    """available_elements accepts loose kind names ('quads', 'bend') and
+    canonicalizes them to the ``Element.kind`` discriminator values used by
+    the checker."""
+    reqs = _basic_reqs(available_elements=["quadrupole", "drift", "bend"])
+    out = derive_lattice_constraints(reqs)
+    assert out.get("allowed_kinds") == ["quadrupole", "drift", "dipole"]
+
+
+def test_derive_lattice_constraints_skips_unrecognized_available_elements():
+    """A junk entry in available_elements must not be treated as an allowed
+    kind — otherwise the checker's set-difference logic would think every
+    kind is allowed just because the list has one junk item."""
+    reqs = _basic_reqs(available_elements=["quadrupole", "nonsense"])
+    out = derive_lattice_constraints(reqs)
+    assert out.get("allowed_kinds") == ["quadrupole"]
+
+
+def test_derive_lattice_constraints_returns_empty_for_bare_request():
+    """A request with no constraints and no available_elements yields no
+    typed constraint dict — the planner is unrestricted."""
+    reqs = _basic_reqs()
+    assert derive_lattice_constraints(reqs) == {}
+
+
+def test_check_lattice_against_constraints_rejects_kind_outside_allowed_set():
+    """A lattice using a Dipole when only ``quadrupole`` is allowed must
+    surface as a violation."""
+    from agentic_accelerator_design.models import Dipole
+
+    lattice = LatticeDesign(
+        name="mixed",
+        elements=[
+            Quadrupole(name="Q1", length_m=0.2, k1_1_per_m2=1.0),
+            Dipole(name="B1", length_m=1.0, bend_angle_rad=0.05),
+        ],
+    )
+    violations = check_lattice_against_constraints(
+        lattice, {"allowed_kinds": ["quadrupole"]}
+    )
+    assert len(violations) == 1
+    assert "dipole" in violations[0]
+
+
+def test_check_lattice_against_constraints_implicit_allows_drift_and_marker():
+    """Drifts and markers are structural — sequencing quadrupoles requires
+    drifts, so restricting available_elements to ``quadrupole`` alone must
+    not forbid the drifts you need to space them."""
+    from agentic_accelerator_design.models import Drift, Marker
+
+    lattice = LatticeDesign(
+        name="quads-with-drifts",
+        elements=[
+            Quadrupole(name="Q1", length_m=0.2, k1_1_per_m2=1.0),
+            Drift(name="D1", length_m=0.5),
+            Marker(name="M1"),
+            Quadrupole(name="Q2", length_m=0.2, k1_1_per_m2=-1.0),
+        ],
+    )
+    assert (
+        check_lattice_against_constraints(lattice, {"allowed_kinds": ["quadrupole"]})
+        == []
+    )
 
 
 def test_check_lattice_against_constraints_returns_empty_when_compliant():

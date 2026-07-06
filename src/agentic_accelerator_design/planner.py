@@ -16,15 +16,15 @@ from .simulation import MissingDependencyError
 CompletionClient = Callable[..., Any]
 
 _SYSTEM_PROMPT = (
-    "You design particle accelerator lattices. Given parsed design "
-    "requirements, produce a LatticeDesign JSON object conforming to the "
-    "provided JSON Schema. The 'target' block may be absent — in that case "
-    "treat 'notes.goal' and 'objective' as the success criterion (e.g. "
-    "minimize emittance growth) and choose a topology that lets a downstream "
-    "optimizer pursue it. Read 'notes.lattice' for type hints, available "
-    "space, magnet inventory, and mechanical constraints. Each element is "
-    "tagged with a 'kind' discriminator (drift, quadrupole, sextupole, "
-    "octupole, dipole, solenoid, cavity, hcor, vcor, monitor, marker). "
+    "You design particle accelerator lattices. Given a parsed design "
+    "request, produce a LatticeDesign JSON object conforming to the "
+    "provided JSON Schema. Read 'goal' for the user's overall intent and "
+    "'objectives' (a free-text list) for what the downstream optimizer will "
+    "be scored on — pick a topology that lets those objectives be reached. "
+    "The legacy 'notes.lattice' free text and 'notes.goal' may add context "
+    "when present. Each element is tagged with a 'kind' discriminator "
+    "(drift, quadrupole, sextupole, octupole, dipole, solenoid, cavity, "
+    "hcor, vcor, monitor, marker). "
     "Magnet strengths may be expressed in either normalized or physical "
     "units — populate exactly one of each pair: "
     "Quadrupole.k1_1_per_m2 OR Quadrupole.gradient_T_per_m; "
@@ -42,8 +42,8 @@ _SYSTEM_PROMPT = (
     "'<field>_min' / '<field>_max' only when physics or hardware motivates a "
     "tighter or asymmetric range — polarity preservation (e.g. both min and max "
     "positive to keep a focusing quad focusing), a known saturation limit, a "
-    "mechanical or power-supply constraint mentioned in notes.lattice, or an "
-    "explicit user instruction. Dipoles (bend_angle_rad) and Cavities "
+    "mechanical or power-supply constraint mentioned in the constraints list, "
+    "or an explicit user instruction. Dipoles (bend_angle_rad) and Cavities "
     "(voltage_V, phase_rad) have NO physics default — they are tuned only if "
     "you emit both min and max for that field; otherwise they stay fixed. "
     "Bound fields per kind: Quadrupole.k1_1_per_m2 (k1_1_per_m2_min, _max); "
@@ -58,19 +58,18 @@ _SYSTEM_PROMPT = (
     "A Sextupole sitting in a drift-only region or before any bend has no "
     "effect on chromaticity and the optimizer will drop its k2 from the "
     "BO variable set with a visible warning. "
-    "USER-SPECIFIED CONSTRAINTS — if the user's notes.lattice text names an "
-    "EXACT element count (e.g. 'exactly two quadrupoles', 'use 3 dipoles'), a "
-    "FORBIDDEN kind (e.g. 'no dipoles', 'without sextupoles'), an EXCLUSIVE "
-    "kind list (e.g. 'use only quadrupoles and drifts'), or a NAMED topology "
-    "with a known signature (triplet = 3 quadrupoles, doublet = 2 quadrupoles, "
-    "FODO = one focusing + one defocusing quadrupole pair), the lattice you "
-    "emit MUST satisfy that constraint exactly. Do not silently add or remove "
-    "elements of a constrained kind; do not introduce a forbidden kind even if "
-    "you think it would help. A downstream validator will reject lattices that "
-    "violate these counts and force a re-plan, so non-compliance only wastes "
-    "your own retries. If a constraint makes the physics targets unreachable, "
-    "still respect it — the planner's job is to comply, the verdict LLM will "
-    "judge feasibility afterward. "
+    "USER-SPECIFIED CONSTRAINTS — read the 'constraints' list (free-text "
+    "entries such as 'exactly two quadrupoles', 'no dipoles', 'FODO topology', "
+    "'total length < 5 m') and the 'available_elements' list (element-kind "
+    "names such as 'quadrupole', 'drift') and satisfy them exactly. If "
+    "available_elements is non-empty, do not introduce any kind outside that "
+    "list (drift and marker are always implicitly allowed as sequencing/"
+    "labeling elements). A downstream validator will reject lattices that "
+    "violate these counts / forbidden kinds / allowed-kinds and force a "
+    "re-plan, so non-compliance only wastes your own retries. If a "
+    "constraint makes the physics objectives unreachable, still respect it — "
+    "the planner's job is to comply, the verdict LLM will judge feasibility "
+    "afterward. "
     "Return ONLY a JSON object — no markdown fences, no commentary."
 )
 
@@ -180,11 +179,20 @@ _TOPOLOGY_SIGNATURES = {
 }
 
 
-def extract_lattice_constraints(notes_lattice: str | None) -> dict:
-    """Parse free-form notes.lattice into exact_counts / forbidden_kinds / min_counts."""
-    if not notes_lattice:
+def extract_lattice_constraints(text: str | None) -> dict:
+    """Regex-parse ONE free-text blob into exact_counts / forbidden_kinds / min_counts.
+
+    The unit of input is a single string; ``derive_lattice_constraints``
+    calls this once per entry in ``requirements.constraints`` and once for
+    the legacy ``requirements.notes.lattice`` blob, then merges the results.
+    Structured constraints move out of the caller into typed lists via the
+    schema-relaxation pivot; the regex stays because each list entry is
+    still free text (until an LLM transform replaces it, mirroring
+    ``optimization.derive_bo_objectives``).
+    """
+    if not text:
         return {}
-    text = notes_lattice.lower()
+    text = text.lower()
     exact_counts: dict[str, int] = {}
     forbidden: list[str] = []
     min_counts: dict[str, int] = {}
@@ -225,6 +233,65 @@ def extract_lattice_constraints(notes_lattice: str | None) -> dict:
     return constraints
 
 
+def _normalize_available_element(text: str) -> str | None:
+    """Loose element-kind name (e.g. 'quads', 'bend', 'dipole') → canonical
+    kind that matches ``Element.kind``. Returns None when unrecognized so
+    junk entries don't accidentally allow every kind through the checker."""
+    if not text:
+        return None
+    token = text.strip().lower().rstrip("s")
+    kind = _KIND_ALIASES.get(token)
+    if kind is None or kind.startswith("_"):
+        return None
+    return kind
+
+
+def derive_lattice_constraints(requirements: ParsedRequirements) -> dict:
+    """Transform loose constraint text + available_elements into the typed
+    constraint dict ``check_lattice_against_constraints`` consumes.
+
+    Mirrors ``optimization.derive_bo_objectives`` — the important validation
+    boundary between loose LLM-friendly input and structured executor input.
+    Merges (a) each string in ``requirements.constraints``, (b) legacy
+    ``requirements.notes.lattice`` (removed in commit 8), and (c) an
+    ``allowed_kinds`` set from ``requirements.available_elements``.
+    """
+    merged: dict = {}
+
+    def _merge(other: dict) -> None:
+        if not other:
+            return
+        if "exact_counts" in other:
+            merged.setdefault("exact_counts", {}).update(other["exact_counts"])
+        if "forbidden_kinds" in other:
+            merged.setdefault("forbidden_kinds", [])
+            for kind in other["forbidden_kinds"]:
+                if kind not in merged["forbidden_kinds"]:
+                    merged["forbidden_kinds"].append(kind)
+        if "min_counts" in other:
+            current = merged.setdefault("min_counts", {})
+            for kind, count in other["min_counts"].items():
+                current[kind] = max(current.get(kind, 0), count)
+
+    for entry in requirements.constraints:
+        _merge(extract_lattice_constraints(entry))
+
+    if requirements.notes is not None:
+        _merge(extract_lattice_constraints(requirements.notes.lattice))
+
+    allowed: list[str] = []
+    for entry in requirements.available_elements:
+        canonical = _normalize_available_element(entry)
+        if canonical is not None and canonical not in allowed:
+            allowed.append(canonical)
+    if allowed:
+        merged["allowed_kinds"] = allowed
+
+    if merged.get("forbidden_kinds"):
+        merged["forbidden_kinds"] = sorted(set(merged["forbidden_kinds"]))
+    return merged
+
+
 def check_lattice_against_constraints(
     lattice: LatticeDesign, constraints: dict
 ) -> list[str]:
@@ -252,6 +319,19 @@ def check_lattice_against_constraints(
             violations.append(
                 f"user-specified topology requires at least {minimum} "
                 f"{kind}{'s' if minimum != 1 else ''}, lattice has {actual}"
+            )
+    allowed = constraints.get("allowed_kinds")
+    if allowed:
+        # Drift and marker are always structurally OK — a planner that
+        # emits a quads-only lattice still needs to sequence them with drifts.
+        implicit = {"drift", "marker"}
+        allowed_set = set(allowed) | implicit
+        used_disallowed = sorted(set(counts) - allowed_set)
+        for kind in used_disallowed:
+            violations.append(
+                f"lattice uses {counts[kind]} {kind}(s) but the user's "
+                f"available_elements list restricts allowed kinds to "
+                f"{sorted(set(allowed))}."
             )
     return violations
 
@@ -326,9 +406,7 @@ def design_lattice_with_constraint_retry(
     Returns (final_lattice, remaining_violations) so the caller can decide
     whether to proceed and warn or abort when violations persist.
     """
-    constraints = extract_lattice_constraints(
-        requirements.notes.lattice if requirements.notes else None
-    )
+    constraints = derive_lattice_constraints(requirements)
     attempts: list[RetryAttempt] = list(prior_attempts or [])
 
     design, attempts = _design_lattice_handling_validation(
@@ -347,9 +425,10 @@ def design_lattice_with_constraint_retry(
                 "Lattice violates the user's hard structural constraints: "
                 + "; ".join(violations)
                 + ". Produce a NEW lattice that exactly satisfies these counts/kinds. "
-                "Constraints derived from notes.lattice are NOT optional even if "
-                "you think they reduce design quality — comply first, the verdict "
-                "LLM judges feasibility afterward."
+                "Constraints derived from the constraints / available_elements "
+                "lists are NOT optional even if you think they reduce design "
+                "quality — comply first, the verdict LLM judges feasibility "
+                "afterward."
             ),
             verdict_confidence="high",
         )
