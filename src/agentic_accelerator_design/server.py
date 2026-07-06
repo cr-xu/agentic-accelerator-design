@@ -6,7 +6,6 @@ import asyncio
 import datetime as _dt
 import hashlib
 import json
-import os
 import re
 import shutil
 import threading
@@ -44,9 +43,10 @@ from .optimization import (
 from .parser import parse_requirements
 from .planner import design_lattice_with_constraint_retry
 from .reporter import generate_report, judge_sparse_eval
+from .run_config import RunConfig, load_run_config_from_env
 from .simulation import augment_lattice_units, simulate_design
 from .simulation_backends import get_backend
-from .verification import compute_verification
+from .verification import compute_verification, plan_verification
 
 _FRIENDLY_LABELS = {
     "summary": "Summary",
@@ -145,6 +145,9 @@ class Run:
         self.chromaticity: Chromaticity | None = None
         self.tuned_chromaticity: Chromaticity | None = None
         self.verification_summary: VerificationSummary | None = None
+        # Read fresh per run so tests using monkeypatch.setenv see current
+        # values without needing to reload the module.
+        self.config: RunConfig = load_run_config_from_env()
 
     def push(self, event: str, data: object | None = None) -> None:
         """Safe to call from any thread."""
@@ -1180,41 +1183,38 @@ def _optimization_step(run: Run) -> None:
         _verification_step(run)
 
 
-_ELEGANT_VERIFICATION_TRUTHY = {"1", "true", "yes", "on"}
-
-
-def _elegant_verification_enabled() -> bool:
-    """AAD_ENABLE_ELEGANT_VERIFICATION toggles the post-optimization Elegant pass."""
-    raw = os.environ.get("AAD_ENABLE_ELEGANT_VERIFICATION", "")
-    return raw.strip().lower() in _ELEGANT_VERIFICATION_TRUTHY
-
-
 def _verification_step(run: Run) -> None:
-    """Re-run the tuned lattice through Elegant and emit a verification event.
+    """Re-run the tuned lattice through the verifier backend and emit an event.
 
-    Opt-in via AAD_ENABLE_ELEGANT_VERIFICATION. Runs AFTER _emit_best_solution
-    so the user sees Cheetah results immediately; the Elegant follow-up
-    arrives as its own SSE event a few seconds later. Failures never break
-    the run — they surface as summary.status="failed".
+    Whether verification runs comes from plan_verification(run.config):
+    dev/prod default ON, test default OFF, verify_override wins. Runs
+    AFTER _emit_best_solution so any waiting cost sits behind the
+    primary result the user already sees. Failures never break the run
+    — they surface as summary.status="failed".
     """
-    if not _elegant_verification_enabled():
-        return
     assert run.confirmed_requirements is not None
     if run.tuned_lattice is None or run.tuned_simulation is None:
         return
 
-    available, reason = get_backend("elegant").is_available()
+    plan = plan_verification(run.config)
+    if not plan.should_run:
+        return
+
+    available, reason = get_backend(plan.verifier_backend).is_available()
     if not available:
         skipped = VerificationSummary(
-            primary_backend="cheetah",
-            verifier_backend="elegant",
+            primary_backend=plan.primary_backend,
+            verifier_backend=plan.verifier_backend,
             status="skipped",
             agreement="unknown",
             error=reason,
         )
         run.verification_summary = skipped
         _save_artifact(run, "verification.json", skipped.model_dump(mode="json"))
-        run.push("verification", skipped.model_dump(mode="json"))
+        run.push(
+            "verification",
+            {"summary": skipped.model_dump(mode="json"), "plan": plan.model_dump()},
+        )
         return
 
     run.push("step", {"step": "step-verification", "status": "running"})
@@ -1222,10 +1222,14 @@ def _verification_step(run: Run) -> None:
         run.confirmed_requirements.beam,
         run.tuned_lattice,
         run.tuned_simulation,
+        plan,
     )
     run.verification_summary = summary
     _save_artifact(run, "verification.json", summary.model_dump(mode="json"))
-    run.push("verification", summary.model_dump(mode="json"))
+    run.push(
+        "verification",
+        {"summary": summary.model_dump(mode="json"), "plan": plan.model_dump()},
+    )
     step_status = "done" if summary.status == "ok" else summary.status
     run.push("step", {"step": "step-verification", "status": step_status})
 

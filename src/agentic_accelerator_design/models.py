@@ -457,3 +457,20 @@ class VerificationSummary(BaseModel):
     agreement: Literal["good", "questionable", "poor", "unknown"] = "unknown"
     warnings: list[str] = Field(default_factory=list)
     error: str | None = None
+
+
+class VerificationPlan(BaseModel):
+    """Instruction for the verification step: what to check, with which backends.
+
+    Today built deterministically from RunConfig — one plan per run with
+    primary=cheetah, verifier=elegant. Long-term an LLM verdict step can
+    emit one plan per stage so different stages verify against different
+    backends or skip verification entirely; consumers of compute_verification
+    already accept whatever plan this hook produces.
+    """
+
+    should_run: bool
+    primary_backend: str
+    verifier_backend: str
+    stage_label: str = "post-optimization"
+    reason: str = "default policy for this run mode"

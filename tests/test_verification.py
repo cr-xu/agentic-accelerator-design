@@ -20,14 +20,28 @@ from agentic_accelerator_design.models import (
     SimulationResult,
     TwissPlane,
     TwissPoint,
+    VerificationPlan,
 )
+from agentic_accelerator_design.run_config import RunConfig
 from agentic_accelerator_design.simulation import simulate_design
 from agentic_accelerator_design.simulation_backends import (
     get_backend,
     register_backend,
     unregister_backend,
 )
-from agentic_accelerator_design.verification import compute_verification
+from agentic_accelerator_design.verification import (
+    compute_verification,
+    plan_verification,
+)
+
+
+def _plan(verifier_name: str = "elegant") -> VerificationPlan:
+    """Build a default 'run it' plan with the named verifier."""
+    return VerificationPlan(
+        should_run=True,
+        primary_backend="cheetah",
+        verifier_backend=verifier_name,
+    )
 
 
 def _electron_beam(beta: float = 5.0) -> BeamInput:
@@ -121,9 +135,7 @@ def test_compute_verification_returns_good_when_backends_agree():
     stub = _StubBackend("stub-good", response=identical)
     register_backend(stub)
     try:
-        summary = compute_verification(
-            beam, lattice, identical, verifier_backend="stub-good"
-        )
+        summary = compute_verification(beam, lattice, identical, _plan("stub-good"))
     finally:
         unregister_backend("stub-good")
 
@@ -157,9 +169,7 @@ def test_compute_verification_returns_questionable_when_beta_diff_exceeds_5pct(
     )
     register_stub(_StubBackend("stub-10pct", response=verifier_response))
 
-    summary = compute_verification(
-        beam, lattice, primary, verifier_backend="stub-10pct"
-    )
+    summary = compute_verification(beam, lattice, primary, _plan("stub-10pct"))
     assert summary.status == "ok"
     assert summary.agreement == "questionable"
     assert summary.outgoing_beta_x_rel_diff == pytest.approx(0.1, rel=1e-6)
@@ -186,9 +196,7 @@ def test_compute_verification_returns_poor_when_beta_diff_exceeds_25pct(register
     )
     register_stub(_StubBackend("stub-40pct", response=verifier_response))
 
-    summary = compute_verification(
-        beam, lattice, primary, verifier_backend="stub-40pct"
-    )
+    summary = compute_verification(beam, lattice, primary, _plan("stub-40pct"))
     assert summary.agreement == "poor"
 
 
@@ -203,7 +211,7 @@ def test_compute_verification_returns_failed_when_verifier_raises(register_stub)
         total_length_m=1.0,
     )
     register_stub(_StubBackend("stub-boom", raises=RuntimeError("verifier exploded")))
-    summary = compute_verification(beam, lattice, primary, verifier_backend="stub-boom")
+    summary = compute_verification(beam, lattice, primary, _plan("stub-boom"))
     assert summary.status == "failed"
     assert summary.agreement == "unknown"
     assert summary.error is not None
@@ -231,9 +239,7 @@ def test_compute_verification_returns_failed_when_verifier_returns_failed_status
         error="synthetic verifier failure",
     )
     register_stub(_StubBackend("stub-failed", response=failed))
-    summary = compute_verification(
-        beam, lattice, primary, verifier_backend="stub-failed"
-    )
+    summary = compute_verification(beam, lattice, primary, _plan("stub-failed"))
     assert summary.status == "failed"
     assert summary.agreement == "unknown"
     assert summary.error == "synthetic verifier failure"
@@ -262,10 +268,27 @@ def test_compute_verification_returns_questionable_when_fallback_warnings_presen
         warnings=["element kind 'cavity' fell back to DRIF"],
     )
     register_stub(_StubBackend("stub-warn", response=verifier_response))
-    summary = compute_verification(beam, lattice, primary, verifier_backend="stub-warn")
+    summary = compute_verification(beam, lattice, primary, _plan("stub-warn"))
     assert summary.status == "ok"
     assert summary.agreement == "questionable"
     assert summary.warnings == ["element kind 'cavity' fell back to DRIF"]
+
+
+def test_plan_verification_reflects_run_mode_and_override():
+    """plan_verification wires RunConfig into a plan the verifier step consumes."""
+    dev_plan = plan_verification(RunConfig(mode="dev"))
+    assert dev_plan.should_run is True
+    assert dev_plan.primary_backend == "cheetah"
+    assert dev_plan.verifier_backend == "elegant"
+    assert "dev" in dev_plan.reason
+
+    test_plan = plan_verification(RunConfig(mode="test"))
+    assert test_plan.should_run is False
+    assert "test" in test_plan.reason
+
+    forced_on = plan_verification(RunConfig(mode="test", verify_override=True))
+    assert forced_on.should_run is True
+    assert "override" in forced_on.reason.lower()
 
 
 @pytest.mark.skipif(
@@ -285,7 +308,7 @@ def test_compute_verification_real_elegant_agrees_with_cheetah_on_simple_lattice
     )
     primary = simulate_design(beam, lattice, backend="cheetah")
     assert primary.status == "ok"
-    summary = compute_verification(beam, lattice, primary)
+    summary = compute_verification(beam, lattice, primary, _plan("elegant"))
     assert summary.status == "ok"
     assert summary.agreement == "good"
     assert summary.outgoing_beta_x_rel_diff is not None
