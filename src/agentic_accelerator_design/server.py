@@ -41,6 +41,7 @@ from .optimization import (
     suggest_budget,
 )
 from .parser import parse_requirements
+from .ingest import LteParseError, parse_lte
 from .planner import design_lattice_with_constraint_retry
 from .reporter import generate_report, judge_sparse_eval
 from .run_config import RunConfig, load_run_config_from_env
@@ -676,10 +677,63 @@ def _design_step(run: Run) -> None:
     run.push("step", {"step": "step-planner", "status": "done"})
 
 
+def _design_from_lattice_file(run: Run) -> bool:
+    """Skip the LLM planner: parse the user's .lte, simulate once, sparse-eval.
+
+    Called from `_design_loop` when `run.lattice_file_path` is set. No retries
+    — a user-supplied lattice is treated as authoritative. Returns True iff
+    the lattice tracks and the sparse-eval pass produced a usable result.
+    """
+    assert run.confirmed_requirements is not None
+    assert run.lattice_file_path is not None
+
+    run.push("step", {"step": "step-planner", "status": "running"})
+    try:
+        text = Path(run.lattice_file_path).read_text()
+        parsed = parse_lte(text)
+    except (OSError, LteParseError) as exc:
+        run.push("step", {"step": "step-planner", "status": "error"})
+        run.push(
+            "error_msg",
+            {"message": f"failed to parse {run.lattice_file_path!r}: {exc}"},
+        )
+        return False
+
+    design = augment_lattice_units(run.confirmed_requirements.beam, parsed.lattice)
+    run.lattice_design = design
+    _save_artifact(run, "lattice.json", design.model_dump(mode="json"))
+    run.push(
+        "file_ingested",
+        {
+            "kind": "lattice",
+            "path": run.lattice_file_path,
+            "warnings": parsed.warnings,
+        },
+    )
+    if parsed.warnings:
+        run.push("constraint_warning", {"violations": parsed.warnings})
+    run.push("step", {"step": "step-planner", "status": "done"})
+
+    _simulation_step(run)
+    sim_ok = run.simulation_result is not None and run.simulation_result.status == "ok"
+    if not sim_ok:
+        # User's own design doesn't track; surface but don't retry.
+        return False
+
+    # Sparse-eval still runs so we get an OptimizationProblem + a baseline
+    # loss the optimizer downstream can pick up from — but skip the LLM
+    # judge, since we're not deciding whether to try a different topology.
+    return _run_sparse_pass(run)
+
+
 def _design_loop(run: Run) -> bool:
     """Run design → simulate → preeval until the verdict LLM declares done or
     the no-improvement / max-retries ceiling is hit. Returns True iff the loop
     ended with a feasible winner."""
+    # Fast path: user supplied a .lte file. Their lattice is authoritative;
+    # skip the LLM planner and its retry loop entirely.
+    if run.lattice_file_path is not None:
+        return _design_from_lattice_file(run)
     max_attempts = run.max_retries + 1
     no_improvement_streak = 0
     try:
