@@ -1,0 +1,105 @@
+"""End-to-end fast-path test: both lattice_file_path and beam_file_path set.
+
+Proves that with a user-supplied .lte plus a user-supplied beam file, the
+full pipeline runs from `_run_pipeline` through optimization without
+touching the LLM parser or the LLM planner — those get monkeypatched to
+raise so any accidental call fails the test.
+"""
+
+import asyncio
+import pickle
+import threading
+
+import pytest
+
+import agentic_accelerator_design.server as server_module
+from agentic_accelerator_design.server import Run, _run_pipeline
+
+
+def _write_lattice_file(tmp_path):
+    lte = tmp_path / "user.lte"
+    lte.write_text("""
+        D: DRIF, L=1.0
+        QF: QUAD, L=0.2, K1=1.0
+        QD: QUAD, L=0.2, K1=-1.0
+        USER: LINE=(D, QF, D, QD, D)
+        """)
+    return lte
+
+
+def _write_beam_pickle(tmp_path):
+    import cheetah
+    import torch
+
+    beam = cheetah.ParticleBeam.from_twiss(
+        num_particles=2000,
+        beta_x=torch.tensor(5.0),
+        alpha_x=torch.tensor(0.0),
+        emittance_x=torch.tensor(1e-9),
+        beta_y=torch.tensor(3.0),
+        alpha_y=torch.tensor(0.5),
+        emittance_y=torch.tensor(2e-9),
+        sigma_p=torch.tensor(1e-4),
+        energy=torch.tensor(1e9),
+        species=cheetah.Species("electron"),
+    )
+    path = tmp_path / "user_beam.pkl"
+    with path.open("wb") as f:
+        pickle.dump(beam, f)
+    return path
+
+
+def test_full_fast_path_never_calls_llm_and_produces_tuned_lattice(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(server_module, "_runs_dir", tmp_path)
+
+    # Any accidental LLM invocation fails the test loudly.
+    def _fail_if_called(*_a, **_kw):
+        raise AssertionError("LLM must NOT be called on the fast path")
+
+    monkeypatch.setattr(server_module, "parse_requirements", _fail_if_called)
+    monkeypatch.setattr(
+        server_module, "design_lattice_with_constraint_retry", _fail_if_called
+    )
+    monkeypatch.setattr(server_module, "generate_report", _fail_if_called)
+    monkeypatch.setattr(server_module, "judge_sparse_eval", _fail_if_called)
+    # LLMRuntimeConfig resolver is called from _parse_step / _design_step /
+    # _report_step — none of them should fire, but stub it too so a stray
+    # call gives a clean signal instead of a network error.
+    monkeypatch.setattr(server_module, "resolve_report_llm_config", _fail_if_called)
+
+    lte = _write_lattice_file(tmp_path)
+    beam = _write_beam_pickle(tmp_path)
+
+    loop = asyncio.new_event_loop()
+    threading.Thread(target=loop.run_forever, daemon=True).start()
+    run = Run(run_id="r-fastpath", loop=loop, prompt="please optimize my design")
+    run.lattice_file_path = str(lte)
+    run.beam_file_path = str(beam)
+    # Preset budget so _budget_step doesn't block waiting for user input.
+    run.budget_value = 6
+    run.budget_event.set()
+
+    _run_pipeline(run, prefilled=None)
+
+    # Beam ingested → confirmed_requirements populated from the pickle.
+    assert run.confirmed_requirements is not None
+    assert run.confirmed_requirements.beam.particle == "electron"
+    assert run.confirmed_requirements.beam.twiss_x.beta_m == pytest.approx(
+        5.0, rel=0.05
+    )
+
+    # Lattice ingested → design is the parsed .lte.
+    assert run.lattice_design is not None
+    assert run.lattice_design.name == "USER"
+    kinds = [e.kind for e in run.lattice_design.elements]
+    assert kinds == ["drift", "quadrupole", "drift", "quadrupole", "drift"]
+
+    # Simulation and optimization actually ran end-to-end.
+    assert run.simulation_result is not None
+    assert run.simulation_result.status == "ok"
+    assert run.optimization_result is not None
+    assert run.optimization_result.status == "ok"
+    assert run.tuned_lattice is not None
+    assert run.tuned_simulation is not None
