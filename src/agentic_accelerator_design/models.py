@@ -437,3 +437,23 @@ class DesignVariable(BaseModel):
         return self
 
 
+class VerificationSummary(BaseModel):
+    """Cheetah-vs-Elegant agreement report for a tuned lattice.
+
+    Emitted by verification.py after the primary (Cheetah) simulation has
+    already been shown to the user. Every diff field is None when the
+    verifier failed or was skipped — consumers must gate on `status` first.
+    """
+
+    primary_backend: str
+    verifier_backend: str
+    status: Literal["ok", "failed", "skipped"]
+    verifier_result: SimulationResult | None = None
+    outgoing_beta_x_rel_diff: float | None = None
+    outgoing_beta_y_rel_diff: float | None = None
+    outgoing_alpha_x_abs_diff: float | None = None
+    outgoing_alpha_y_abs_diff: float | None = None
+    total_length_abs_diff_m: float | None = None
+    agreement: Literal["good", "questionable", "poor", "unknown"] = "unknown"
+    warnings: list[str] = Field(default_factory=list)
+    error: str | None = None
