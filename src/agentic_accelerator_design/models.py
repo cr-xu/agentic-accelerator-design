@@ -132,7 +132,10 @@ class ParsedRequirements(BaseModel):
     objective: str | None = None
 
     notes: NotesBundle = Field(default_factory=NotesBundle)
-    optimization_budget: int | None = Field(default=None, ge=4, le=500)
+    # No upper bound on the model — the runtime cap comes from
+    # RunConfig.mode (see run_config.max_budget). Keeping the Pydantic
+    # ceiling here would prevent prod HPC runs from picking large budgets.
+    optimization_budget: int | None = Field(default=None, ge=4)
 
     @model_validator(mode="before")
     @classmethod

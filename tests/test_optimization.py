@@ -1074,13 +1074,24 @@ def test_parsed_requirements_accepts_optimization_budget():
 
 
 def test_parsed_requirements_rejects_nonsense_budget():
-    for bad in [0, 3, 1000]:
+    """Below the minimum still fails at Pydantic — but the upper bound is
+    now runtime-enforced by run_config.max_budget, not the model itself,
+    so a large integer must validate cleanly (prod mode needs to accept
+    values in the tens of thousands)."""
+    for bad in [0, 3]:
         with pytest.raises(ValueError):
             ParsedRequirements(
                 goal="x",
                 incoming=BeamDescription(beam=_beam()),
                 optimization_budget=bad,
             )
+    # 10_000 used to be rejected by le=500; the runtime cap replaces it.
+    reqs = ParsedRequirements(
+        goal="x",
+        incoming=BeamDescription(beam=_beam()),
+        optimization_budget=10_000,
+    )
+    assert reqs.optimization_budget == 10_000
 
 
 def _twiss_at(s: float, eta_x: float = 0.0) -> TwissPoint:

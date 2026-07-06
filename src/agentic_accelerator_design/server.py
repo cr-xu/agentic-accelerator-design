@@ -54,7 +54,7 @@ from .optimization import (
 from .parser import parse_requirements
 from .planner import design_lattice_with_constraint_retry
 from .reporter import generate_report, judge_sparse_eval
-from .run_config import RunConfig, load_run_config_from_env
+from .run_config import RunConfig, load_run_config_from_env, max_budget
 from .simulation import augment_lattice_units, simulate_design
 from .simulation_backends import get_backend
 from .verification import compute_verification, plan_verification
@@ -342,8 +342,14 @@ async def api_stop(req: RunIdRequest):
 @app.post("/api/set_budget")
 async def api_set_budget(req: BudgetRequest):
     run = _get_run(req.run_id)
-    if not (1 <= req.budget <= 500):
-        raise HTTPException(status_code=400, detail="Budget must be between 1 and 500.")
+    cap = max_budget(run.config)
+    if not (1 <= req.budget <= cap):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Budget must be between 1 and {cap} in " f"{run.config.mode!r} mode."
+            ),
+        )
     run.budget_value = req.budget
     run.budget_event.set()
     return {"ok": True}
@@ -1302,8 +1308,13 @@ def _budget_step(run: Run) -> bool:
         _save_artifact(
             run, "optimization_problem.json", problem.model_dump(mode="json")
         )
+    cap = max_budget(run.config)
     parsed = run.confirmed_requirements.optimization_budget
     suggested = parsed if parsed is not None else suggest_budget(problem)
+    # Clamp so the UI's default value can't exceed the mode cap — an LLM
+    # that recommends 5000 evaluations in test mode would otherwise
+    # immediately fail /api/set_budget.
+    suggested = min(suggested, cap)
     run.push("step", {"step": "step-budget", "status": "running"})
     run.push("section", {"id": "sec-opt-budget"})
     run.push(
@@ -1313,6 +1324,8 @@ def _budget_step(run: Run) -> bool:
             "parsed_from_prompt": parsed,
             "num_variables": len(problem.variables),
             "objective_description": problem.objective_description,
+            "max_budget": cap,
+            "run_mode": run.config.mode,
         },
     )
     while not run.stop_event.is_set():

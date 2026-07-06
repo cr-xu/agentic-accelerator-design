@@ -105,6 +105,45 @@ def test_guard_incoming_beam_accepts_described_beam():
     assert _guard_incoming_beam(run) is True
 
 
+def test_api_set_budget_rejects_value_over_dev_cap_with_mode_specific_message():
+    """The 500-in-Pydantic ceiling is gone; the API enforces the mode cap
+    at runtime. Dev cap is 500 today — a request for 5000 evaluations must
+    fail with a message that names the mode so the user knows to escalate."""
+    loop = asyncio.new_event_loop()
+    threading.Thread(target=loop.run_forever, daemon=True).start()
+    run = Run(run_id="r-cap", loop=loop, prompt="x")
+    # RunConfig defaults to dev; leave it.
+    server_module.app.state.runs[run.run_id] = run
+    try:
+        client = TestClient(server_module.app)
+        resp = client.post(
+            "/api/set_budget", json={"run_id": run.run_id, "budget": 5000}
+        )
+        assert resp.status_code == 400
+        assert "dev" in resp.json()["detail"]
+        assert "500" in resp.json()["detail"]
+    finally:
+        server_module.app.state.runs.pop(run.run_id, None)
+
+
+def test_api_set_budget_accepts_large_value_in_prod_mode():
+    """Prod mode is intentionally uncapped (very high ceiling) so long HPC
+    runs aren't blocked by the model-side limit that used to be there."""
+    loop = asyncio.new_event_loop()
+    threading.Thread(target=loop.run_forever, daemon=True).start()
+    run = Run(run_id="r-prod", loop=loop, prompt="x")
+    run.config = server_module.RunConfig(mode="prod")
+    server_module.app.state.runs[run.run_id] = run
+    try:
+        client = TestClient(server_module.app)
+        resp = client.post(
+            "/api/set_budget", json={"run_id": run.run_id, "budget": 5000}
+        )
+        assert resp.status_code == 200
+    finally:
+        server_module.app.state.runs.pop(run.run_id, None)
+
+
 def test_guard_incoming_beam_rejects_periodic_with_clean_error():
     """Periodic-solution requests can't be simulated (solver not implemented);
     the guard must fail the run cleanly rather than crashing later in
