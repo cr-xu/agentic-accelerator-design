@@ -59,6 +59,42 @@ function _stepClass(id, cls) {
   el.className = 'pipe-step' + (cls ? ' ' + cls : '');
 }
 
+// Fast-path: the server bypassed this step because the user supplied its
+// input as a file. Grey the corresponding section, hide any action buttons
+// the user would normally see, and inject a banner naming the source path.
+function markStepSkipped(step, payload) {
+  _stepClass(step, 'skipped');
+  const sectionId = STEP_TO_SECTION[step];
+  if (!sectionId) return;
+  const section = document.getElementById(sectionId);
+  if (!section) return;
+  showSection(sectionId);
+  section.classList.add('skipped');
+  const card = section.querySelector('.card');
+  if (card && !card.querySelector('.skipped-banner')) {
+    const banner = document.createElement('div');
+    banner.className = 'skipped-banner';
+    const label = document.createElement('span');
+    label.className = 'skipped-banner-label';
+    label.textContent = 'Skipped';
+    const reason = document.createElement('span');
+    reason.textContent = payload.reason || 'input supplied by upload';
+    banner.appendChild(label);
+    banner.appendChild(reason);
+    if (payload.path) {
+      const path = document.createElement('span');
+      path.className = 'skipped-banner-path';
+      path.textContent = payload.path;
+      banner.appendChild(path);
+    }
+    card.insertBefore(banner, card.firstChild);
+  }
+  // sec-requirements normally waits for the user to Confirm/Scrap — on the
+  // fast path there is nothing to confirm, so hide those actions.
+  const actions = section.querySelector('.card-actions');
+  if (actions) actions.classList.add('hidden');
+}
+
 const THINKING_VERBS = [
   'Thinking', 'Pondering', 'Cogitating', 'Reasoning', 'Reflecting',
   'Considering', 'Brainstorming', 'Computing', 'Deliberating', 'Musing',
@@ -737,11 +773,13 @@ function connectSSE(runId) {
   state.sseSource = src;
 
   src.addEventListener('step', e => {
-    const { step, status } = JSON.parse(e.data);
+    const payload = JSON.parse(e.data);
+    const { step, status } = payload;
     if (status === 'running') stepRunning(step);
     else if (status === 'done') stepDone(step);
     else if (status === 'error') stepError(step);
     else if (status === 'warning') _stepClass(step, 'warning');
+    else if (status === 'skipped') markStepSkipped(step, payload);
   });
 
   src.addEventListener('thinking', e => {
