@@ -13,6 +13,7 @@ import threading
 import pytest
 
 import agentic_accelerator_design.server as server_module
+from agentic_accelerator_design.models import VocsVariable
 from agentic_accelerator_design.server import Run, _run_pipeline
 
 
@@ -132,3 +133,58 @@ def test_full_fast_path_never_calls_llm_and_produces_tuned_lattice(
     assert parser_evt["path"] == str(beam)
     assert planner_evt["reason"] == "lattice supplied by file"
     assert planner_evt["path"] == str(lte)
+
+
+def test_fast_path_with_vocs_override_uses_declared_variables_only(
+    tmp_path, monkeypatch
+):
+    """VocsOverride wired through StartRequest → Run → build_optimization_problem
+    on the fast path: only the declared knobs get tuned, and the declared
+    objective replaces the prompt-derived one."""
+    monkeypatch.setattr(server_module, "_runs_dir", tmp_path)
+
+    def _fail_if_called(*_a, **_kw):
+        raise AssertionError("LLM must NOT be called on the fast path")
+
+    monkeypatch.setattr(server_module, "parse_requirements", _fail_if_called)
+    monkeypatch.setattr(
+        server_module, "design_lattice_with_constraint_retry", _fail_if_called
+    )
+    monkeypatch.setattr(server_module, "generate_report", _fail_if_called)
+    monkeypatch.setattr(server_module, "judge_sparse_eval", _fail_if_called)
+    monkeypatch.setattr(server_module, "resolve_report_llm_config", _fail_if_called)
+
+    lte = _write_lattice_file(tmp_path)
+    beam = _write_beam_pickle(tmp_path)
+
+    loop = asyncio.new_event_loop()
+    threading.Thread(target=loop.run_forever, daemon=True).start()
+    run = Run(run_id="r-vocs", loop=loop, prompt="please optimize my design")
+    run.lattice_file_path = str(lte)
+    run.beam_file_path = str(beam)
+    run.budget_value = 6
+    run.budget_event.set()
+    # Only QF tuned; the auto-derivation would have picked both QF and QD.
+    run.user_variables = {
+        "QF.k1_1_per_m2": VocsVariable(lower=-2.0, upper=2.0, initial=0.5),
+    }
+    run.user_objectives = ["match beta_x = 3.0 m and beta_y = 3.0 m"]
+
+    _run_pipeline(run, prefilled=None)
+
+    assert run.optimization_problem is not None
+    variables = run.optimization_problem.variables
+    assert list(variables) == ["QF.k1_1_per_m2"]
+    var = variables["QF.k1_1_per_m2"]
+    assert var.bound_source == "user"
+    assert var.initial == 0.5
+    assert (var.lower, var.upper) == (-2.0, 2.0)
+
+    # The declared objective replaced the prompt-derived one so
+    # derive_bo_objectives sees the Twiss match and NOT the raw prompt.
+    assert run.confirmed_requirements is not None
+    assert run.confirmed_requirements.objectives == [
+        "match beta_x = 3.0 m and beta_y = 3.0 m"
+    ]
+    assert run.optimization_result is not None
+    assert run.optimization_result.status == "ok"

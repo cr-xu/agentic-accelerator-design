@@ -479,7 +479,9 @@ class DesignVariable(BaseModel):
     lower: float
     upper: float
     initial: float
-    bound_source: Literal["planner", "physics-default"] | None = None
+    # "user" tags variables that came from a StartRequest.vocs override,
+    # bypassing the planner-emitted / physics-default range.
+    bound_source: Literal["planner", "physics-default", "user"] | None = None
 
     @model_validator(mode="after")
     def validate_bounds(self) -> "DesignVariable":
@@ -488,6 +490,46 @@ class DesignVariable(BaseModel):
         if not self.lower <= self.initial <= self.upper:
             raise ValueError("variable initial value must be inside bounds")
         return self
+
+
+class VocsVariable(BaseModel):
+    """One user-declared tuning variable for the optimization-only fast path.
+
+    ``initial`` is optional: when omitted, the pipeline reads the current
+    value off the referenced lattice element so the user only has to think
+    about bounds.
+    """
+
+    lower: float
+    upper: float
+    initial: float | None = None
+
+    @model_validator(mode="after")
+    def _bounds_are_ordered(self) -> "VocsVariable":
+        if self.lower >= self.upper:
+            raise ValueError("VocsVariable.lower must be strictly less than .upper")
+        if self.initial is not None and not self.lower <= self.initial <= self.upper:
+            raise ValueError("VocsVariable.initial must fall inside [lower, upper]")
+        return self
+
+
+class VocsOverride(BaseModel):
+    """User-declared VOCS attached to a fast-path run.
+
+    ``variables`` keys must be the same ``element_name.field_name`` strings
+    the optimizer produces (e.g. ``"QF.k1_1_per_m2"``). ``objectives`` is
+    forwarded to ``derive_bo_objectives`` unchanged, so any string the
+    regex path recognizes (``"match beta_x = 3.0 m"`` etc.) works. Empty
+    lists / dicts fall back to the same auto-derivation the LLM path uses.
+
+    Precedence on the fast path: ``variables`` wins over any planner-emitted
+    ``*_min``/``*_max`` on the lattice and over physics-default bounds;
+    ``objectives`` wins over the free-text objective list built from the
+    prompt in ``_requirements_from_beam_file``.
+    """
+
+    variables: dict[str, VocsVariable] = Field(default_factory=dict)
+    objectives: list[str] = Field(default_factory=list)
 
 
 class VerificationSummary(BaseModel):

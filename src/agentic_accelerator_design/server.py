@@ -42,6 +42,8 @@ from .models import (
     SimulationResult,
     SparseVerdict,
     VerificationSummary,
+    VocsOverride,
+    VocsVariable,
     resolved_beam,
 )
 from .optimization import (
@@ -164,6 +166,10 @@ class Run:
         # None means the LLM path runs as before.
         self.lattice_file_path: str | None = None
         self.beam_file_path: str | None = None
+        # Optional user-declared VOCS override (fast path only). Empty
+        # dict/list mean "no override" — auto-derive as usual.
+        self.user_variables: dict[str, VocsVariable] | None = None
+        self.user_objectives: list[str] = []
 
     def push(self, event: str, data: object | None = None) -> None:
         """Safe to call from any thread."""
@@ -216,6 +222,11 @@ class StartRequest(BaseModel):
     # any extension accepted). When set, the LLM parser is bypassed for
     # beam construction; Twiss + emittance come from the file.
     beam_file_path: str | None = None
+    # Optional user-declared VOCS override for the optimization-only fast
+    # path. When variables is non-empty it REPLACES auto-derived variables;
+    # when objectives is non-empty it REPLACES prompt-derived objectives.
+    # Fields that are empty fall back to the same defaults as the LLM path.
+    vocs: VocsOverride | None = None
 
 
 class RunIdRequest(BaseModel):
@@ -288,6 +299,14 @@ async def api_start(req: StartRequest):
             raise HTTPException(status_code=400, detail="; ".join(errors))
         run.lattice_file_path = req.lattice_file_path
         run.beam_file_path = req.beam_file_path
+
+    if req.vocs is not None:
+        # Empty dict/list means "no override" — leave the Run defaults so the
+        # auto-derivation runs as if vocs hadn't been supplied at all.
+        if req.vocs.variables:
+            run.user_variables = dict(req.vocs.variables)
+        if req.vocs.objectives:
+            run.user_objectives = list(req.vocs.objectives)
 
     app.state.runs[run_id] = run
     thread = threading.Thread(
@@ -467,6 +486,7 @@ def _run_pipeline(run: Run, prefilled: ParsedRequirements | None) -> None:
             if not _guard_incoming_beam(run):
                 return
             if _design_loop(run):
+                _apply_user_objectives(run)
                 if _budget_step(run):
                     _optimization_step(run)
             _report_step(run)
@@ -477,6 +497,29 @@ def _run_pipeline(run: Run, prefilled: ParsedRequirements | None) -> None:
     finally:
         _finalize_run(run, error)
         run.close()
+
+
+def _apply_user_objectives(run: Run) -> None:
+    """Overwrite parsed objectives with the user's VOCS declaration.
+
+    Called after _design_loop succeeds so it also overrides whatever the
+    lattice-file bypass carried through from the prompt. derive_bo_objectives
+    re-runs the next time build_optimization_problem is called, so no
+    other code needs to be aware.
+    """
+    if not run.user_objectives or run.confirmed_requirements is None:
+        return
+    run.confirmed_requirements = run.confirmed_requirements.model_copy(
+        update={"objectives": list(run.user_objectives)}
+    )
+    # Persisted so a past-run replay shows the effective objectives, not
+    # the prompt-derived ones that were superseded.
+    _save_artifact(
+        run,
+        "requirements.json",
+        run.confirmed_requirements.model_dump(mode="json"),
+    )
+    run.push("requirements", run.confirmed_requirements.model_dump(mode="json"))
 
 
 def _guard_incoming_beam(run: Run) -> bool:
@@ -1122,9 +1165,14 @@ def _finalize_winner(run: Run) -> bool:
     if run.lattice_design is not None and run.confirmed_requirements is not None:
         try:
             problem = build_optimization_problem(
-                run.lattice_design, run.confirmed_requirements
+                run.lattice_design,
+                run.confirmed_requirements,
+                user_variables=run.user_variables,
             )
-            if run.simulation_result is not None:
+            # A user-declared VOCS is authoritative — don't prune knobs the
+            # user explicitly asked to tune, even if the seed simulation
+            # showed them dead.
+            if run.simulation_result is not None and not run.user_variables:
                 problem = prune_nondispersive_sextupoles(
                     problem, run.lattice_design, run.simulation_result
                 )
@@ -1187,7 +1235,9 @@ def _run_sparse_pass(run: Run) -> bool:
         return False
     try:
         problem = build_optimization_problem(
-            run.lattice_design, run.confirmed_requirements
+            run.lattice_design,
+            run.confirmed_requirements,
+            user_variables=run.user_variables,
         )
     except ValueError as exc:
         run.push("step", {"step": "step-preeval", "status": "skipped"})
@@ -1195,7 +1245,9 @@ def _run_sparse_pass(run: Run) -> bool:
         return False
     # Drop sextupoles with zero chromatic kick by construction (placed outside
     # any dispersive region) so Xopt doesn't waste evals on dead variables.
-    if run.simulation_result is not None:
+    # Skip when the user declared the variable set — pruning a knob the user
+    # asked for would silently ignore their declaration.
+    if run.simulation_result is not None and not run.user_variables:
         problem = prune_nondispersive_sextupoles(
             problem, run.lattice_design, run.simulation_result
         )
@@ -1338,7 +1390,9 @@ def _budget_step(run: Run) -> bool:
     if problem is None:
         try:
             problem = build_optimization_problem(
-                run.lattice_design, run.confirmed_requirements
+                run.lattice_design,
+                run.confirmed_requirements,
+                user_variables=run.user_variables,
             )
         except ValueError as exc:
             run.push("step", {"step": "step-budget", "status": "skipped"})

@@ -19,6 +19,7 @@ from .models import (
     ParetoPoint,
     ParsedRequirements,
     SimulationResult,
+    VocsVariable,
     resolved_beam,
 )
 from .simulation import (
@@ -229,11 +230,9 @@ def _physics_bounds(
     return None
 
 
-def build_optimization_problem(
-    lattice: LatticeDesign, requirements: ParsedRequirements
-) -> OptimizationProblem:
-    """Planner-emitted bounds win; otherwise fall back to a physics-derived range from beam rigidity."""
-    beam = resolved_beam(requirements)
+def _variables_from_lattice(
+    lattice: LatticeDesign, beam: BeamInput
+) -> dict[str, DesignVariable]:
     variables: dict[str, DesignVariable] = {}
     for el in lattice.elements:
         for field in TUNABLE_FIELDS.get(el.kind, ()):
@@ -264,6 +263,70 @@ def build_optimization_problem(
             variables[f"{el.name}.{field.name}"] = DesignVariable(
                 initial=initial, lower=lower, upper=upper, bound_source=source
             )
+    return variables
+
+
+def _variables_from_user_declaration(
+    lattice: LatticeDesign, user_variables: dict[str, VocsVariable]
+) -> dict[str, DesignVariable]:
+    """Materialize user-declared VOCS into DesignVariables.
+
+    Each key must reference a real ``{element_name}.{tunable_field}`` on
+    the lattice. Missing initials fall back to the element's current value
+    so the caller only has to think about bounds.
+    """
+    lattice_by_name = {el.name: el for el in lattice.elements}
+    variables: dict[str, DesignVariable] = {}
+    for name, decl in user_variables.items():
+        if "." not in name:
+            raise ValueError(
+                f"vocs variable name {name!r} must be 'element.field' "
+                "(e.g. 'QF.k1_1_per_m2')"
+            )
+        el_name, field_name = name.rsplit(".", 1)
+        el = lattice_by_name.get(el_name)
+        if el is None:
+            raise ValueError(
+                f"vocs variable {name!r} references unknown element {el_name!r}"
+            )
+        tunable = {tf.name for tf in TUNABLE_FIELDS.get(el.kind, ())}
+        if field_name not in tunable:
+            raise ValueError(
+                f"vocs variable {name!r} references non-tunable field "
+                f"{field_name!r} on {el.kind} {el_name!r}"
+            )
+        if decl.initial is not None:
+            initial = float(decl.initial)
+        else:
+            current = getattr(el, field_name, None)
+            if current is None:
+                raise ValueError(
+                    f"vocs variable {name!r} has no initial and the lattice "
+                    f"element has no current value for {field_name!r}"
+                )
+            initial = float(current)
+        # Widen if the seed sits outside the declared range — matches the
+        # planner-emitted policy above so a lattice with a strong prior
+        # value isn't rejected on the user's chosen bounds.
+        lower = min(float(decl.lower), initial)
+        upper = max(float(decl.upper), initial)
+        variables[name] = DesignVariable(
+            initial=initial, lower=lower, upper=upper, bound_source="user"
+        )
+    return variables
+
+
+def build_optimization_problem(
+    lattice: LatticeDesign,
+    requirements: ParsedRequirements,
+    user_variables: dict[str, VocsVariable] | None = None,
+) -> OptimizationProblem:
+    """Planner-emitted bounds win; otherwise fall back to a physics-derived range from beam rigidity. When ``user_variables`` is set and non-empty, it REPLACES the auto-derived variables dict — every planner/physics bound is bypassed and only the declared names are tuned."""
+    beam = resolved_beam(requirements)
+    if user_variables:
+        variables = _variables_from_user_declaration(lattice, user_variables)
+    else:
+        variables = _variables_from_lattice(lattice, beam)
     if not variables:
         raise ValueError(
             "No tunable elements — no field has planner bounds or a physics "
