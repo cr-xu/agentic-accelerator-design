@@ -57,7 +57,7 @@ from .optimization import (
 )
 from .parser import parse_requirements
 from .planner import design_lattice_with_constraint_retry
-from .reporter import generate_report, judge_sparse_eval
+from .reporter import build_deterministic_report, generate_report, judge_sparse_eval
 from .run_config import RunConfig, load_run_config_from_env, max_budget
 from .simulation import augment_lattice_units, simulate_design
 from .simulation_backends import get_backend
@@ -1520,31 +1520,58 @@ def _report_step(run: Run) -> None:
         run.push("step", {"step": "step-reporter", "status": "skipped"})
         return
     run.push("step", {"step": "step-reporter", "status": "running"})
-    run.push("thinking", {"active": True, "step": "step-reporter"})
-    try:
-        config = resolve_report_llm_config()
-        output = generate_report(
-            requirements=run.confirmed_requirements,
-            lattice=run.lattice_design,
-            simulation=run.simulation_result,
-            optimization=run.optimization_result,
-            tuned_simulation=run.tuned_simulation,
-            config=config,
-            sparse_verdict=run.sparse_verdict,
-            chromaticity=run.tuned_chromaticity or run.chromaticity,
-        )
-    except Exception as exc:
-        run.push("step", {"step": "step-reporter", "status": "error"})
-        run.push("report_error", {"message": str(exc)})
-        return
-    finally:
-        run.push("thinking", {"active": False, "step": "step-reporter"})
+    # Fast path: both lattice and beam were supplied as files, so the LLM
+    # never framed the run — build a deterministic report from run state
+    # instead of pretending to summarize prose we don't have.
+    deterministic = run.lattice_file_path is not None and run.beam_file_path is not None
+    if deterministic:
+        try:
+            output = build_deterministic_report(
+                requirements=run.confirmed_requirements,
+                lattice=run.lattice_design,
+                simulation=run.simulation_result,
+                optimization=run.optimization_result,
+                tuned_simulation=run.tuned_simulation,
+                lattice_file_path=run.lattice_file_path,
+                beam_file_path=run.beam_file_path,
+                chromaticity=run.tuned_chromaticity or run.chromaticity,
+            )
+        except Exception as exc:
+            run.push("step", {"step": "step-reporter", "status": "error"})
+            run.push("report_error", {"message": str(exc)})
+            return
+    else:
+        run.push("thinking", {"active": True, "step": "step-reporter"})
+        try:
+            config = resolve_report_llm_config()
+            output = generate_report(
+                requirements=run.confirmed_requirements,
+                lattice=run.lattice_design,
+                simulation=run.simulation_result,
+                optimization=run.optimization_result,
+                tuned_simulation=run.tuned_simulation,
+                config=config,
+                sparse_verdict=run.sparse_verdict,
+                chromaticity=run.tuned_chromaticity or run.chromaticity,
+            )
+        except Exception as exc:
+            run.push("step", {"step": "step-reporter", "status": "error"})
+            run.push("report_error", {"message": str(exc)})
+            return
+        finally:
+            run.push("thinking", {"active": False, "step": "step-reporter"})
     run.report_name = output.name
     _save_artifact(run, "report.json", output.model_dump(mode="json"))
     _save_artifact(run, "report.md", output.report)
-    run.push("step", {"step": "step-reporter", "status": "done"})
+    run.push(
+        "step",
+        {"step": "step-reporter", "status": "done", "deterministic": deterministic},
+    )
     run.push("section", {"id": "sec-results"})
-    run.push("report", output.model_dump(mode="json"))
+    payload = output.model_dump(mode="json")
+    if deterministic:
+        payload["deterministic"] = True
+    run.push("report", payload)
 
 
 class _NoCacheStatic(StaticFiles):

@@ -104,3 +104,12 @@ def test_full_fast_path_never_calls_llm_and_produces_tuned_lattice(
     assert run.optimization_result.status == "ok"
     assert run.tuned_lattice is not None
     assert run.tuned_simulation is not None
+
+    # Deterministic reporter fired instead of the LLM — the report event
+    # carries deterministic=True and the report body is non-empty markdown.
+    report_events = [e for e in run._history if e.get("event") == "report"]
+    assert len(report_events) == 1
+    payload = report_events[0]["data"]
+    assert payload["deterministic"] is True
+    assert payload["report"].strip()
+    assert run.report_name and "Optimized" in run.report_name
