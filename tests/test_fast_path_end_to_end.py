@@ -113,3 +113,22 @@ def test_full_fast_path_never_calls_llm_and_produces_tuned_lattice(
     assert payload["deterministic"] is True
     assert payload["report"].strip()
     assert run.report_name and "Optimized" in run.report_name
+
+    # Wire protocol tells the truth: the parser and planner steps were
+    # skipped, not run to `done`. The frontend keys its grey-out on this.
+    step_events = [
+        e["data"]
+        for e in run._history
+        if e.get("event") == "step"
+        and e["data"].get("step") in {"step-parser", "step-planner"}
+    ]
+    parser_statuses = [d["status"] for d in step_events if d["step"] == "step-parser"]
+    planner_statuses = [d["status"] for d in step_events if d["step"] == "step-planner"]
+    assert parser_statuses == ["skipped"]
+    assert planner_statuses == ["skipped"]
+    parser_evt = next(d for d in step_events if d["step"] == "step-parser")
+    planner_evt = next(d for d in step_events if d["step"] == "step-planner")
+    assert parser_evt["reason"] == "beam supplied by file"
+    assert parser_evt["path"] == str(beam)
+    assert planner_evt["reason"] == "lattice supplied by file"
+    assert planner_evt["path"] == str(lte)

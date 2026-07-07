@@ -446,7 +446,22 @@ def _run_pipeline(run: Run, prefilled: ParsedRequirements | None) -> None:
             run.parsed_requirements = prefilled
             run.confirmed_requirements = prefilled
             _save_artifact(run, "requirements.json", prefilled.model_dump(mode="json"))
-            run.push("step", {"step": "step-parser", "status": "done"})
+            # A beam file supplied its own ParsedRequirements — the LLM
+            # parser didn't run. Emit `skipped` so downstream consumers
+            # (and the UI, once it lands) can distinguish "we ran and
+            # succeeded" from "we deliberately bypassed the LLM."
+            if run.beam_file_path is not None:
+                run.push(
+                    "step",
+                    {
+                        "step": "step-parser",
+                        "status": "skipped",
+                        "reason": "beam supplied by file",
+                        "path": run.beam_file_path,
+                    },
+                )
+            else:
+                run.push("step", {"step": "step-parser", "status": "done"})
             run.push("section", {"id": "sec-requirements"})
             run.push("requirements", prefilled.model_dump(mode="json"))
             if not _guard_incoming_beam(run):
@@ -784,7 +799,6 @@ def _design_from_lattice_file(run: Run) -> bool:
     assert run.confirmed_requirements is not None
     assert run.lattice_file_path is not None
 
-    run.push("step", {"step": "step-planner", "status": "running"})
     try:
         text = Path(run.lattice_file_path).read_text()
         parsed = parse_lte(text)
@@ -811,7 +825,17 @@ def _design_from_lattice_file(run: Run) -> bool:
     )
     if parsed.warnings:
         run.push("constraint_warning", {"violations": parsed.warnings})
-    run.push("step", {"step": "step-planner", "status": "done"})
+    # No LLM planner call at all on this path — emit `skipped` (not
+    # `running` → `done`) so consumers can grey the section out truthfully.
+    run.push(
+        "step",
+        {
+            "step": "step-planner",
+            "status": "skipped",
+            "reason": "lattice supplied by file",
+            "path": run.lattice_file_path,
+        },
+    )
 
     _simulation_step(run)
     sim_ok = run.simulation_result is not None and run.simulation_result.status == "ok"
