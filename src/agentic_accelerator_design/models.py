@@ -31,26 +31,36 @@ class BeamInput(BaseModel):
     emittance_y_normalized_m_rad: PositiveFloat
 
 
-class TargetTwiss(BaseModel):
-    """Desired beam state at the lattice exit. Any subset may be specified."""
-
-    beta_x_m: PositiveFloat | None = None
-    alpha_x: float | None = None
-    beta_y_m: PositiveFloat | None = None
-    alpha_y: float | None = None
-    dispersion_x_m: float | None = None
-    dispersion_y_m: float | None = None
-    # When set, the loss includes a chromaticity term (chromatic beta-beat
-    # slope) so the optimizer can drive sextupoles to satisfy it. 0.0 means
-    # full correction.
-    chromaticity_x: float | None = None
-    chromaticity_y: float | None = None
-
-
 class NotesBundle(BaseModel):
     beam: str | None = None
     lattice: str | None = None
     goal: str | None = None
+
+
+class BeamDescription(BaseModel):
+    """Incoming beam supplied as a structured BeamInput (from natural language)."""
+
+    kind: Literal["described"] = "described"
+    beam: BeamInput
+
+
+class BeamFileReference(BaseModel):
+    """Incoming beam that lives in a server-side file (resolved by the ingestion layer)."""
+
+    kind: Literal["file"] = "file"
+    path: str
+
+
+class PeriodicSolution(BaseModel):
+    """Request for a matched periodic solution rather than a specific incoming beam."""
+
+    kind: Literal["periodic"] = "periodic"
+
+
+BeamSource = Annotated[
+    Union[BeamDescription, BeamFileReference, PeriodicSolution],
+    Field(discriminator="kind"),
+]
 
 
 class TwissPoint(BaseModel):
@@ -79,12 +89,55 @@ class SimulationResult(BaseModel):
 
 
 class ParsedRequirements(BaseModel):
-    summary: str
-    beam: BeamInput
-    target: TargetTwiss | None = None
-    objective: str | None = None
+    """Parsed design request.
+
+    Deliberately loose: ``goal``, ``objectives``, ``constraints``, and
+    ``available_elements`` are free-text. The important validation happens
+    when this loose input is transformed into typed BO objectives (see
+    ``optimization.derive_bo_objectives``) and typed lattice constraints
+    (see ``planner.derive_lattice_constraints``). Structuring at parse time
+    would prematurely constrain the LLM's reasoning — the transformation
+    boundary is a much clearer place to schema-validate.
+    """
+
+    goal: str = Field(min_length=1)
+    incoming: BeamSource
+    objectives: list[str] = Field(default_factory=list)
+    constraints: list[str] = Field(default_factory=list)
+    available_elements: list[str] = Field(default_factory=list)
+
     notes: NotesBundle = Field(default_factory=NotesBundle)
-    optimization_budget: int | None = Field(default=None, ge=4, le=500)
+    # No upper bound on the model — the runtime cap comes from
+    # RunConfig.mode (see run_config.max_budget). Keeping the Pydantic
+    # ceiling here would prevent prod HPC runs from picking large budgets.
+    optimization_budget: int | None = Field(default=None, ge=4)
+
+
+def resolved_beam(req: "ParsedRequirements") -> BeamInput:
+    """Return the described-form ``BeamInput`` for downstream simulation.
+
+    Raises ``ValueError`` when the request is for a periodic solution (there
+    is no incoming beam to resolve — the pipeline must handle periodic at
+    the ingestion layer). Raises ``RuntimeError`` when ``incoming`` is
+    still a file reference: that indicates the ingestion layer failed to
+    resolve the file to a described beam before dispatching, which is a
+    pipeline bug rather than a caller error.
+    """
+    source = req.incoming
+    if isinstance(source, BeamDescription):
+        return source.beam
+    if isinstance(source, BeamFileReference):
+        raise RuntimeError(
+            f"BeamFileReference({source.path!r}) reached resolved_beam; the "
+            "ingestion layer must resolve file references to BeamDescription "
+            "before dispatching to downstream steps."
+        )
+    if isinstance(source, PeriodicSolution):
+        raise ValueError(
+            "This request asks for a periodic solution; there is no incoming "
+            "beam to resolve. Handle the periodic case at the pipeline level."
+        )
+    raise ValueError(f"Unknown BeamSource kind: {getattr(source, 'kind', source)!r}")
 
 
 def _check_bounds_consistency(

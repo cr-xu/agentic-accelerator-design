@@ -22,12 +22,16 @@ CompletionClient = Callable[..., Any]
 
 _V2_SYSTEM_PROMPT = (
     "You write concise summary reports for accelerator-lattice design runs. "
-    "Return ONLY a JSON object with two fields: "
-    "'name' — a short label (≤80 chars) for a list of past runs "
-    "(e.g. 'FODO match β=3m, 1 GeV e⁻'); and "
-    "'report' — a short Markdown body (3-6 paragraphs) summarizing what the "
-    "user asked for, the lattice the planner produced, how the optimizer "
-    "converged, and what the tuned design achieves. Use ## headings sparingly. "
+    "The request comes in as a loose schema: read 'goal' for the user's "
+    "one-sentence framing, 'objectives' for the free-text goals the "
+    "optimizer was scored against, 'constraints' for the structural rules "
+    "the planner had to satisfy, and 'available_elements' for the kinds of "
+    "magnets the planner was allowed to use. Return ONLY a JSON object "
+    "with two fields: 'name' — a short label (≤80 chars) for a list of past "
+    "runs (e.g. 'FODO match β=3m, 1 GeV e⁻'); and 'report' — a short "
+    "Markdown body (3-6 paragraphs) summarizing what the user asked for, "
+    "the lattice the planner produced, how the optimizer converged, and "
+    "what the tuned design achieves. Use ## headings sparingly. "
     "If a sparse pre-eval verdict says the lattice is infeasible, the report "
     "should explain that the design couldn't reach the goal, summarize the "
     "verdict's reason, and recommend a specific topology change to try next "
@@ -145,7 +149,8 @@ def _build_v2_prompt(
 
 _SPARSE_VERDICT_SYSTEM_PROMPT = (
     "You judge whether a particle accelerator lattice can be optimized to satisfy "
-    "the user's target/objective, based on a sparse pre-evaluation pass of a few "
+    "the user's goal + objectives (a loose free-text list of measurable targets), "
+    "based on a sparse pre-evaluation pass of a few "
     "quick Xopt evaluations. Return ONLY a JSON object with: "
     "'feasible' (bool), 'reason' (≤600 chars, 1-3 short sentences, physics-informed), "
     "'confidence' ('low' / 'medium' / 'high'), and 'should_retry' (bool). "

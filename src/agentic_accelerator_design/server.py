@@ -31,19 +31,25 @@ from .ingest import (
     read_beam_file,
 )
 from .models import (
+    BeamDescription,
     LatticeDesign,
     NotesBundle,
     OptimizationProblem,
     OptimizationResult,
     ParsedRequirements,
+    PeriodicSolution,
     RetryAttempt,
     SimulationResult,
     SparseVerdict,
     VerificationSummary,
+    resolved_beam,
 )
 from .optimization import (
+    _ChromaticityMatch,
+    _TwissMatch,
     apply_parameters,
     build_optimization_problem,
+    derive_bo_objectives,
     prune_nondispersive_sextupoles,
     run_optimization,
     split_budget,
@@ -52,35 +58,32 @@ from .optimization import (
 from .parser import parse_requirements
 from .planner import design_lattice_with_constraint_retry
 from .reporter import generate_report, judge_sparse_eval
-from .run_config import RunConfig, load_run_config_from_env
+from .run_config import RunConfig, load_run_config_from_env, max_budget
 from .simulation import augment_lattice_units, simulate_design
 from .simulation_backends import get_backend
 from .verification import compute_verification, plan_verification
 
 _FRIENDLY_LABELS = {
-    "summary": "Summary",
-    "beam.particle": "Beam · Particle",
-    "beam.energy_eV": "Beam · Energy",
-    "beam.energy_spread": "Beam · σ_E / E",
-    "beam.bunch_charge_C": "Beam · Bunch charge",
-    "beam.bunch_length_m": "Beam · σ_z",
-    "beam.emittance_x_normalized_m_rad": "Beam · ε_x norm",
-    "beam.emittance_y_normalized_m_rad": "Beam · ε_y norm",
-    "beam.twiss_x.beta_m": "Incoming Twiss · β_x",
-    "beam.twiss_x.alpha": "Incoming Twiss · α_x",
-    "beam.twiss_x.dispersion_m": "Incoming Twiss · η_x",
-    "beam.twiss_x.dispersion_prime": "Incoming Twiss · η'_x",
-    "beam.twiss_y.beta_m": "Incoming Twiss · β_y",
-    "beam.twiss_y.alpha": "Incoming Twiss · α_y",
-    "beam.twiss_y.dispersion_m": "Incoming Twiss · η_y",
-    "beam.twiss_y.dispersion_prime": "Incoming Twiss · η'_y",
-    "target.beta_x_m": "Target · β_x",
-    "target.alpha_x": "Target · α_x",
-    "target.beta_y_m": "Target · β_y",
-    "target.alpha_y": "Target · α_y",
-    "target.dispersion_x_m": "Target · η_x",
-    "target.dispersion_y_m": "Target · η_y",
-    "objective": "Objective",
+    "goal": "Goal",
+    "incoming.described.beam.particle": "Beam · Particle",
+    "incoming.described.beam.energy_eV": "Beam · Energy",
+    "incoming.described.beam.energy_spread": "Beam · σ_E / E",
+    "incoming.described.beam.bunch_charge_C": "Beam · Bunch charge",
+    "incoming.described.beam.bunch_length_m": "Beam · σ_z",
+    "incoming.described.beam.emittance_x_normalized_m_rad": "Beam · ε_x norm",
+    "incoming.described.beam.emittance_y_normalized_m_rad": "Beam · ε_y norm",
+    "incoming.described.beam.twiss_x.beta_m": "Incoming Twiss · β_x",
+    "incoming.described.beam.twiss_x.alpha": "Incoming Twiss · α_x",
+    "incoming.described.beam.twiss_x.dispersion_m": "Incoming Twiss · η_x",
+    "incoming.described.beam.twiss_x.dispersion_prime": "Incoming Twiss · η'_x",
+    "incoming.described.beam.twiss_y.beta_m": "Incoming Twiss · β_y",
+    "incoming.described.beam.twiss_y.alpha": "Incoming Twiss · α_y",
+    "incoming.described.beam.twiss_y.dispersion_m": "Incoming Twiss · η_y",
+    "incoming.described.beam.twiss_y.dispersion_prime": "Incoming Twiss · η'_y",
+    "incoming.file.path": "Beam · File path",
+    "objectives": "Objectives",
+    "constraints": "Constraints",
+    "available_elements": "Available elements",
     "notes.beam": "Notes · Beam",
     "notes.lattice": "Notes · Lattice",
     "notes.goal": "Notes · Goal",
@@ -340,8 +343,14 @@ async def api_stop(req: RunIdRequest):
 @app.post("/api/set_budget")
 async def api_set_budget(req: BudgetRequest):
     run = _get_run(req.run_id)
-    if not (1 <= req.budget <= 500):
-        raise HTTPException(status_code=400, detail="Budget must be between 1 and 500.")
+    cap = max_budget(run.config)
+    if not (1 <= req.budget <= cap):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Budget must be between 1 and {cap} in " f"{run.config.mode!r} mode."
+            ),
+        )
     run.budget_value = req.budget
     run.budget_event.set()
     return {"ok": True}
@@ -440,6 +449,8 @@ def _run_pipeline(run: Run, prefilled: ParsedRequirements | None) -> None:
             run.push("step", {"step": "step-parser", "status": "done"})
             run.push("section", {"id": "sec-requirements"})
             run.push("requirements", prefilled.model_dump(mode="json"))
+            if not _guard_incoming_beam(run):
+                return
             if _design_loop(run):
                 if _budget_step(run):
                     _optimization_step(run)
@@ -451,6 +462,33 @@ def _run_pipeline(run: Run, prefilled: ParsedRequirements | None) -> None:
     finally:
         _finalize_run(run, error)
         run.close()
+
+
+def _guard_incoming_beam(run: Run) -> bool:
+    """Reject the run early when it needs a beam the executor can't yet
+    resolve.
+
+    Today the only such case is ``PeriodicSolution`` — the schema seat is
+    reserved for the periodic-matching solver but the solver itself isn't
+    implemented, so we surface a clean error rather than crash deeper in
+    the pipeline when ``resolved_beam`` raises. Returns True when the run
+    is OK to proceed, False when it was rejected (caller should return).
+    """
+    assert run.confirmed_requirements is not None
+    incoming = run.confirmed_requirements.incoming
+    if isinstance(incoming, PeriodicSolution):
+        run.push("step", {"step": "step-parser", "status": "error"})
+        run.push(
+            "error_msg",
+            {
+                "message": (
+                    "periodic-solution solver is not yet implemented; "
+                    "provide a beam via natural language or a beam file."
+                )
+            },
+        )
+        return False
+    return True
 
 
 def _requirements_from_beam_file(run: Run) -> ParsedRequirements | None:
@@ -476,9 +514,9 @@ def _requirements_from_beam_file(run: Run) -> ParsedRequirements | None:
         {"kind": "beam", "path": run.beam_file_path, "warnings": []},
     )
     return ParsedRequirements(
-        summary=f"beam ingested from {Path(run.beam_file_path).name}",
-        beam=beam,
-        objective=run.prompt or None,
+        goal=f"beam ingested from {Path(run.beam_file_path).name}",
+        incoming=BeamDescription(beam=beam),
+        objectives=[run.prompt] if run.prompt else [],
         notes=NotesBundle(beam=f"from file: {run.beam_file_path}"),
     )
 
@@ -545,58 +583,67 @@ def _evaluate_run_quality(run: "Run", error: str | None) -> tuple[str, str]:
                     f"(+{delta / denom * 100:.0f}%)"
                 )
 
-    target = run.confirmed_requirements.target if run.confirmed_requirements else None
     tuned_out = run.tuned_simulation.outgoing if run.tuned_simulation else None
     misses: list[str] = []
-    if target is not None and tuned_out is not None:
-        if (
-            target.beta_x_m is not None
-            and abs(tuned_out.beta_x_m - target.beta_x_m) / max(target.beta_x_m, 1.0e-9)
-            > _BETA_REL_TOLERANCE
-        ):
-            misses.append(
-                f"β_x={tuned_out.beta_x_m:.3g} vs target {target.beta_x_m:.3g}"
-            )
-        if (
-            target.beta_y_m is not None
-            and abs(tuned_out.beta_y_m - target.beta_y_m) / max(target.beta_y_m, 1.0e-9)
-            > _BETA_REL_TOLERANCE
-        ):
-            misses.append(
-                f"β_y={tuned_out.beta_y_m:.3g} vs target {target.beta_y_m:.3g}"
-            )
-        if (
-            target.alpha_x is not None
-            and abs(tuned_out.alpha_x - target.alpha_x) > _ALPHA_ABS_TOLERANCE
-        ):
-            misses.append(
-                f"α_x={tuned_out.alpha_x:+.3g} vs target {target.alpha_x:+.3g}"
-            )
-        if (
-            target.alpha_y is not None
-            and abs(tuned_out.alpha_y - target.alpha_y) > _ALPHA_ABS_TOLERANCE
-        ):
-            misses.append(
-                f"α_y={tuned_out.alpha_y:+.3g} vs target {target.alpha_y:+.3g}"
-            )
-    chrom = run.tuned_chromaticity
-    if target is not None and chrom is not None and chrom.well_defined:
-        if (
-            target.chromaticity_x is not None
-            and chrom.xi_x is not None
-            and abs(chrom.xi_x - target.chromaticity_x) > _CHROMATICITY_ABS_TOLERANCE
-        ):
-            misses.append(
-                f"ξ_x={chrom.xi_x:+.3g} vs target {target.chromaticity_x:+.3g}"
-            )
-        if (
-            target.chromaticity_y is not None
-            and chrom.xi_y is not None
-            and abs(chrom.xi_y - target.chromaticity_y) > _CHROMATICITY_ABS_TOLERANCE
-        ):
-            misses.append(
-                f"ξ_y={chrom.xi_y:+.3g} vs target {target.chromaticity_y:+.3g}"
-            )
+    if run.confirmed_requirements is not None and tuned_out is not None:
+        bo_objectives = derive_bo_objectives(run.confirmed_requirements)
+        for obj in bo_objectives:
+            if isinstance(obj, _TwissMatch):
+                if (
+                    obj.beta_x_m is not None
+                    and abs(tuned_out.beta_x_m - obj.beta_x_m)
+                    / max(obj.beta_x_m, 1.0e-9)
+                    > _BETA_REL_TOLERANCE
+                ):
+                    misses.append(
+                        f"β_x={tuned_out.beta_x_m:.3g} vs target {obj.beta_x_m:.3g}"
+                    )
+                if (
+                    obj.beta_y_m is not None
+                    and abs(tuned_out.beta_y_m - obj.beta_y_m)
+                    / max(obj.beta_y_m, 1.0e-9)
+                    > _BETA_REL_TOLERANCE
+                ):
+                    misses.append(
+                        f"β_y={tuned_out.beta_y_m:.3g} vs target {obj.beta_y_m:.3g}"
+                    )
+                if (
+                    obj.alpha_x is not None
+                    and abs(tuned_out.alpha_x - obj.alpha_x) > _ALPHA_ABS_TOLERANCE
+                ):
+                    misses.append(
+                        f"α_x={tuned_out.alpha_x:+.3g} vs target {obj.alpha_x:+.3g}"
+                    )
+                if (
+                    obj.alpha_y is not None
+                    and abs(tuned_out.alpha_y - obj.alpha_y) > _ALPHA_ABS_TOLERANCE
+                ):
+                    misses.append(
+                        f"α_y={tuned_out.alpha_y:+.3g} vs target {obj.alpha_y:+.3g}"
+                    )
+        chrom = run.tuned_chromaticity
+        if chrom is not None and chrom.well_defined:
+            for obj in bo_objectives:
+                if not isinstance(obj, _ChromaticityMatch):
+                    continue
+                if (
+                    obj.chromaticity_x is not None
+                    and chrom.xi_x is not None
+                    and abs(chrom.xi_x - obj.chromaticity_x)
+                    > _CHROMATICITY_ABS_TOLERANCE
+                ):
+                    misses.append(
+                        f"ξ_x={chrom.xi_x:+.3g} vs target {obj.chromaticity_x:+.3g}"
+                    )
+                if (
+                    obj.chromaticity_y is not None
+                    and chrom.xi_y is not None
+                    and abs(chrom.xi_y - obj.chromaticity_y)
+                    > _CHROMATICITY_ABS_TOLERANCE
+                ):
+                    misses.append(
+                        f"ξ_y={chrom.xi_y:+.3g} vs target {obj.chromaticity_y:+.3g}"
+                    )
 
     if improvement < _MIN_IMPROVEMENT_FRACTION:
         return (
@@ -612,7 +659,14 @@ def _evaluate_run_quality(run: "Run", error: str | None) -> tuple[str, str]:
         )
     if misses:
         return "partial", "targets missed: " + "; ".join(misses)
-    if target is None:
+    # `bo_objectives` is populated only when we had a tuned simulation to
+    # check against; treat the "no scoreable target" case as an
+    # unqualified OK — the BO improvement is the only signal we have.
+    has_scoreable = run.confirmed_requirements is not None and any(
+        isinstance(o, (_TwissMatch, _ChromaticityMatch))
+        for o in derive_bo_objectives(run.confirmed_requirements)
+    )
+    if not has_scoreable:
         return (
             "ok",
             f"BO improved loss by {improvement * 100:.1f}% (no target specified)",
@@ -709,7 +763,7 @@ def _design_step(run: Run) -> None:
         )
     finally:
         run.push("thinking", {"active": False, "step": "step-planner"})
-    design = augment_lattice_units(run.confirmed_requirements.beam, design)
+    design = augment_lattice_units(resolved_beam(run.confirmed_requirements), design)
     run.lattice_design = design
     _save_artifact(run, "lattice.json", design.model_dump(mode="json"))
     if remaining_violations:
@@ -742,7 +796,9 @@ def _design_from_lattice_file(run: Run) -> bool:
         )
         return False
 
-    design = augment_lattice_units(run.confirmed_requirements.beam, parsed.lattice)
+    design = augment_lattice_units(
+        resolved_beam(run.confirmed_requirements), parsed.lattice
+    )
     run.lattice_design = design
     _save_artifact(run, "lattice.json", design.model_dump(mode="json"))
     run.push(
@@ -1083,7 +1139,9 @@ def _simulation_step(run: Run) -> None:
     assert run.lattice_design is not None
     run.push("step", {"step": "step-sim", "status": "running"})
     result = simulate_design(
-        run.confirmed_requirements.beam, run.lattice_design, seed=run.seed
+        resolved_beam(run.confirmed_requirements),
+        run.lattice_design,
+        seed=run.seed,
     )
     run.simulation_result = result
     _save_artifact(run, "simulation.json", result.model_dump(mode="json"))
@@ -1134,7 +1192,7 @@ def _run_sparse_pass(run: Run) -> bool:
 
     sparse = run_optimization(
         problem=problem,
-        beam=run.confirmed_requirements.beam,
+        beam=resolved_beam(run.confirmed_requirements),
         lattice=run.lattice_design,
         requirements=run.confirmed_requirements,
         on_iteration=on_iter,
@@ -1184,12 +1242,12 @@ def _judge_via_llm(run: Run) -> SparseVerdict | None:
 def _maybe_compute_chromaticity(run: Run) -> Chromaticity | None:
     assert run.confirmed_requirements is not None
     assert run.lattice_design is not None
-    target = run.confirmed_requirements.target
-    has_target = target is not None and (
-        target.chromaticity_x is not None or target.chromaticity_y is not None
+    has_chrom_target = any(
+        isinstance(o, _ChromaticityMatch)
+        for o in derive_bo_objectives(run.confirmed_requirements)
     )
     has_sext = any(el.kind == "sextupole" for el in run.lattice_design.elements)
-    if not has_target and not has_sext:
+    if not has_chrom_target and not has_sext:
         return None
     try:
         return compute_chromaticity(
@@ -1267,8 +1325,13 @@ def _budget_step(run: Run) -> bool:
         _save_artifact(
             run, "optimization_problem.json", problem.model_dump(mode="json")
         )
+    cap = max_budget(run.config)
     parsed = run.confirmed_requirements.optimization_budget
     suggested = parsed if parsed is not None else suggest_budget(problem)
+    # Clamp so the UI's default value can't exceed the mode cap — an LLM
+    # that recommends 5000 evaluations in test mode would otherwise
+    # immediately fail /api/set_budget.
+    suggested = min(suggested, cap)
     run.push("step", {"step": "step-budget", "status": "running"})
     run.push("section", {"id": "sec-opt-budget"})
     run.push(
@@ -1278,6 +1341,8 @@ def _budget_step(run: Run) -> bool:
             "parsed_from_prompt": parsed,
             "num_variables": len(problem.variables),
             "objective_description": problem.objective_description,
+            "max_budget": cap,
+            "run_mode": run.config.mode,
         },
     )
     while not run.stop_event.is_set():
@@ -1309,7 +1374,7 @@ def _optimization_step(run: Run) -> None:
 
     result = run_optimization(
         problem=problem,
-        beam=run.confirmed_requirements.beam,
+        beam=resolved_beam(run.confirmed_requirements),
         lattice=run.lattice_design,
         requirements=run.confirmed_requirements,
         on_iteration=on_iteration,
@@ -1366,7 +1431,7 @@ def _verification_step(run: Run) -> None:
 
     run.push("step", {"step": "step-verification", "status": "running"})
     summary = compute_verification(
-        run.confirmed_requirements.beam,
+        resolved_beam(run.confirmed_requirements),
         run.tuned_lattice,
         run.tuned_simulation,
         plan,
@@ -1386,8 +1451,9 @@ def _emit_best_solution(run: Run, result: OptimizationResult) -> None:
     assert run.confirmed_requirements is not None
     run.push("step", {"step": "step-best", "status": "running"})
     tuned = apply_parameters(run.lattice_design, result.best_params)
-    tuned = augment_lattice_units(run.confirmed_requirements.beam, tuned)
-    tuned_sim = simulate_design(run.confirmed_requirements.beam, tuned, seed=run.seed)
+    beam = resolved_beam(run.confirmed_requirements)
+    tuned = augment_lattice_units(beam, tuned)
+    tuned_sim = simulate_design(beam, tuned, seed=run.seed)
     run.tuned_lattice = tuned
     run.tuned_simulation = tuned_sim
     best_payload: dict = {
@@ -1432,12 +1498,12 @@ def _maybe_compute_chromaticity_on(
     run: Run, lattice: LatticeDesign
 ) -> Chromaticity | None:
     assert run.confirmed_requirements is not None
-    target = run.confirmed_requirements.target
-    has_target = target is not None and (
-        target.chromaticity_x is not None or target.chromaticity_y is not None
+    has_chrom_target = any(
+        isinstance(o, _ChromaticityMatch)
+        for o in derive_bo_objectives(run.confirmed_requirements)
     )
     has_sext = any(el.kind == "sextupole" for el in lattice.elements)
-    if not has_target and not has_sext:
+    if not has_chrom_target and not has_sext:
         return None
     try:
         return compute_chromaticity(run.confirmed_requirements, lattice, seed=run.seed)

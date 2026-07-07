@@ -38,17 +38,21 @@ def _make_run() -> Run:
 
 
 def test_requirements_from_beam_file_produces_parsed_requirements(tmp_path):
+    from agentic_accelerator_design.models import resolved_beam
+
     run = _make_run()
     run.beam_file_path = str(_pickle_beam(tmp_path))
 
     req = _requirements_from_beam_file(run)
 
     assert req is not None
-    assert req.beam.particle == "electron"
-    assert req.beam.twiss_x.beta_m > 0
+    beam = resolved_beam(req)
+    assert beam.particle == "electron"
+    assert beam.twiss_x.beta_m > 0
     assert "from file" in req.notes.beam
-    # The prompt gets stashed as the objective for downstream loss context.
-    assert req.objective == "ingest my beam please"
+    # The prompt is stashed as an entry in the loose objectives list so
+    # derive_bo_objectives / the LLM reporter still see the user's intent.
+    assert req.objectives == ["ingest my beam please"]
 
 
 def test_requirements_from_beam_file_returns_none_on_bad_file(tmp_path):
@@ -72,6 +76,8 @@ def test_pipeline_promotes_beam_file_to_prefilled_requirements(tmp_path, monkeyp
 
     # We can't run the whole pipeline (it would call the LLM planner);
     # instead verify the requirements-building step in isolation.
+    from agentic_accelerator_design.models import resolved_beam
+
     req = _requirements_from_beam_file(run)
     assert req is not None
-    assert req.beam.energy_eV > 0
+    assert resolved_beam(req).energy_eV > 0

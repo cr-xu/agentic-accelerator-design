@@ -15,7 +15,13 @@ import math
 
 from pydantic import BaseModel
 
-from .models import BeamInput, LatticeDesign, ParsedRequirements, TwissPoint
+from .models import (
+    BeamInput,
+    LatticeDesign,
+    ParsedRequirements,
+    TwissPoint,
+    resolved_beam,
+)
 from .simulation import (
     REST_MASS_eV,
     gradient_to_k1,
@@ -146,7 +152,7 @@ def compute_chromaticity(
     propagation, not three perturbed-energy particle tracks.
     """
     del seed, delta, num_particles  # signature-only; no longer used
-    beam = requirements.beam
+    beam = resolved_beam(requirements)
 
     points = _propagate_twiss(beam, lattice)
     if points is None:

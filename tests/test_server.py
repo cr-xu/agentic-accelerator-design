@@ -6,6 +6,7 @@ from fastapi.testclient import TestClient
 
 import agentic_accelerator_design.server as server_module
 from agentic_accelerator_design.models import (
+    BeamDescription,
     BeamInput,
     Drift,
     LatticeDesign,
@@ -13,10 +14,10 @@ from agentic_accelerator_design.models import (
     OptimizationIteration,
     OptimizationResult,
     ParsedRequirements,
+    PeriodicSolution,
     Quadrupole,
     SimulationResult,
     SparseVerdict,
-    TargetTwiss,
     TwissPlane,
     TwissPoint,
 )
@@ -27,6 +28,7 @@ from agentic_accelerator_design.server import (
     _emit_best_solution,
     _evaluate_run_quality,
     _finalize_run,
+    _guard_incoming_beam,
     _save_artifact,
     _sparse_eval_step,
     _verification_step,
@@ -55,16 +57,18 @@ def _make_run(
     threading.Thread(target=loop.run_forever, daemon=True).start()
     run = Run(run_id="r", loop=loop, prompt="x")
     run.confirmed_requirements = ParsedRequirements(
-        summary="x",
-        beam=BeamInput(
-            particle="electron",
-            energy_eV=1.0e9,
-            twiss_x=TwissPlane(beta_m=10.0),
-            twiss_y=TwissPlane(beta_m=10.0),
-            emittance_x_normalized_m_rad=1.0e-6,
-            emittance_y_normalized_m_rad=1.0e-6,
+        goal="x",
+        incoming=BeamDescription(
+            beam=BeamInput(
+                particle="electron",
+                energy_eV=1.0e9,
+                twiss_x=TwissPlane(beta_m=10.0),
+                twiss_y=TwissPlane(beta_m=10.0),
+                emittance_x_normalized_m_rad=1.0e-6,
+                emittance_y_normalized_m_rad=1.0e-6,
+            )
         ),
-        target=TargetTwiss(beta_x_m=3.0, beta_y_m=3.0),
+        objectives=["match beta_x = 3.0 m and beta_y = 3.0 m"],
         notes=NotesBundle(),
         optimization_budget=parsed_budget,
     )
@@ -95,6 +99,75 @@ def _make_run(
         total_length_m=0.4,
     )
     return run
+
+
+def test_guard_incoming_beam_accepts_described_beam():
+    run = _make_run()
+    assert _guard_incoming_beam(run) is True
+
+
+def test_api_set_budget_rejects_value_over_dev_cap_with_mode_specific_message():
+    """The 500-in-Pydantic ceiling is gone; the API enforces the mode cap
+    at runtime. Dev cap is 500 today — a request for 5000 evaluations must
+    fail with a message that names the mode so the user knows to escalate."""
+    loop = asyncio.new_event_loop()
+    threading.Thread(target=loop.run_forever, daemon=True).start()
+    run = Run(run_id="r-cap", loop=loop, prompt="x")
+    # RunConfig defaults to dev; leave it.
+    server_module.app.state.runs[run.run_id] = run
+    try:
+        client = TestClient(server_module.app)
+        resp = client.post(
+            "/api/set_budget", json={"run_id": run.run_id, "budget": 5000}
+        )
+        assert resp.status_code == 400
+        assert "dev" in resp.json()["detail"]
+        assert "500" in resp.json()["detail"]
+    finally:
+        server_module.app.state.runs.pop(run.run_id, None)
+
+
+def test_api_set_budget_accepts_large_value_in_prod_mode():
+    """Prod mode is intentionally uncapped (very high ceiling) so long HPC
+    runs aren't blocked by the model-side limit that used to be there."""
+    loop = asyncio.new_event_loop()
+    threading.Thread(target=loop.run_forever, daemon=True).start()
+    run = Run(run_id="r-prod", loop=loop, prompt="x")
+    run.config = server_module.RunConfig(mode="prod")
+    server_module.app.state.runs[run.run_id] = run
+    try:
+        client = TestClient(server_module.app)
+        resp = client.post(
+            "/api/set_budget", json={"run_id": run.run_id, "budget": 5000}
+        )
+        assert resp.status_code == 200
+    finally:
+        server_module.app.state.runs.pop(run.run_id, None)
+
+
+def test_guard_incoming_beam_rejects_periodic_with_clean_error():
+    """Periodic-solution requests can't be simulated (solver not implemented);
+    the guard must fail the run cleanly rather than crashing later in
+    resolved_beam."""
+    loop = asyncio.new_event_loop()
+    threading.Thread(target=loop.run_forever, daemon=True).start()
+    run = Run(run_id="r-periodic", loop=loop, prompt="find a periodic cell")
+    run.confirmed_requirements = ParsedRequirements(
+        goal="find a matched periodic solution",
+        incoming=PeriodicSolution(),
+    )
+    errors: list[dict] = []
+    original_push = run.push
+    run.push = lambda event, payload: (
+        errors.append({"event": event, "payload": payload}),
+        original_push(event, payload),
+    )[1]
+
+    assert _guard_incoming_beam(run) is False
+    assert any(
+        e["event"] == "error_msg" and "periodic" in e["payload"]["message"]
+        for e in errors
+    )
 
 
 def test_budget_step_waits_then_resumes_with_user_value():
@@ -1022,9 +1095,10 @@ def test_emit_best_solution_includes_chromaticity_when_target_set():
     run = _make_run()
     run.confirmed_requirements = run.confirmed_requirements.model_copy(
         update={
-            "target": TargetTwiss(
-                beta_x_m=3.0, beta_y_m=3.0, chromaticity_x=0.0, chromaticity_y=0.0
-            )
+            "objectives": [
+                "match beta_x = 3.0 m and beta_y = 3.0 m",
+                "correct chromaticity_x = 0.0 and chromaticity_y = 0.0",
+            ]
         }
     )
     result = OptimizationResult(

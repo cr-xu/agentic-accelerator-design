@@ -5,10 +5,10 @@ import threading
 
 import agentic_accelerator_design.server as server_module
 from agentic_accelerator_design.models import (
+    BeamDescription,
     BeamInput,
     NotesBundle,
     ParsedRequirements,
-    TargetTwiss,
     TwissPlane,
 )
 from agentic_accelerator_design.server import Run, _design_from_lattice_file
@@ -20,16 +20,18 @@ def _make_run_with_lattice_file(tmp_path, lte_body: str) -> Run:
     threading.Thread(target=loop.run_forever, daemon=True).start()
     run = Run(run_id="r-latfile", loop=loop, prompt="ingest my lattice please")
     run.confirmed_requirements = ParsedRequirements(
-        summary="from file test",
-        beam=BeamInput(
-            particle="electron",
-            energy_eV=1.0e9,
-            twiss_x=TwissPlane(beta_m=5.0),
-            twiss_y=TwissPlane(beta_m=5.0),
-            emittance_x_normalized_m_rad=1.0e-6,
-            emittance_y_normalized_m_rad=1.0e-6,
+        goal="from file test",
+        incoming=BeamDescription(
+            beam=BeamInput(
+                particle="electron",
+                energy_eV=1.0e9,
+                twiss_x=TwissPlane(beta_m=5.0),
+                twiss_y=TwissPlane(beta_m=5.0),
+                emittance_x_normalized_m_rad=1.0e-6,
+                emittance_y_normalized_m_rad=1.0e-6,
+            )
         ),
-        target=TargetTwiss(beta_x_m=3.0, beta_y_m=3.0),
+        objectives=["match beta_x = 3.0 m and beta_y = 3.0 m"],
         notes=NotesBundle(),
     )
     lte = tmp_path / "user.lte"

@@ -70,3 +70,20 @@ def should_verify(config: RunConfig) -> bool:
     if config.verify_override is not None:
         return config.verify_override
     return config.mode in {"dev", "prod"}
+
+
+# Per-mode ceilings for the user-supplied optimization budget.
+# `test` and `dev` keep small caps so accidental huge runs from the local
+# UI don't burn compute; `prod` intentionally goes very high so HPC runs can
+# iterate indefinitely — end-goal memory calls for prod runs that "run for
+# days or weeks" governed by the LLM's stopping condition, not a numeric cap.
+_MAX_BUDGET_BY_MODE: dict[RunMode, int] = {
+    "test": 50,
+    "dev": 500,
+    "prod": 100_000,
+}
+
+
+def max_budget(config: RunConfig) -> int:
+    """Ceiling on ``optimization_budget`` for the given run mode."""
+    return _MAX_BUDGET_BY_MODE[config.mode]

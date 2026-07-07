@@ -2,13 +2,30 @@ import pytest
 from pydantic import ValidationError
 
 from agentic_accelerator_design.models import (
+    BeamDescription,
+    BeamFileReference,
+    BeamInput,
     Cavity,
     Dipole,
     Drift,
     LatticeDesign,
+    ParsedRequirements,
+    PeriodicSolution,
     Quadrupole,
     Sextupole,
+    TwissPlane,
+    resolved_beam,
 )
+
+
+def _minimal_beam() -> BeamInput:
+    return BeamInput(
+        energy_eV=1.0e9,
+        twiss_x=TwissPlane(beta_m=5.0),
+        twiss_y=TwissPlane(beta_m=5.0),
+        emittance_x_normalized_m_rad=1.0e-6,
+        emittance_y_normalized_m_rad=1.0e-6,
+    )
 
 
 def test_lattice_design_routes_elements_by_kind():
@@ -138,3 +155,91 @@ def test_lattice_design_rejects_missing_required_field():
                 ],
             }
         )
+
+
+# ---------------------------------------------------------------------------
+# New-shape schema (goal + incoming + loose free-text lists)
+# ---------------------------------------------------------------------------
+
+
+def test_beam_source_discriminates_between_described_file_and_periodic():
+    described = BeamDescription.model_validate(
+        {"kind": "described", "beam": _minimal_beam().model_dump()}
+    )
+    file_ref = BeamFileReference.model_validate(
+        {"kind": "file", "path": "/tmp/beam.dat"}
+    )
+    periodic = PeriodicSolution.model_validate({"kind": "periodic"})
+    assert described.beam.energy_eV == 1.0e9
+    assert file_ref.path == "/tmp/beam.dat"
+    assert periodic.kind == "periodic"
+
+
+def test_parsed_requirements_accepts_loose_free_text_lists():
+    """The whole point of the pivot: objectives/constraints/available_elements
+    take arbitrary strings so the LLM has full freedom at parse time.
+    Structural validation happens at the transformation boundary
+    (optimization.derive_bo_objectives, planner.derive_lattice_constraints),
+    not here."""
+    req = ParsedRequirements(
+        goal="design a FODO cell that matches beta=3 at exit",
+        incoming=BeamDescription(beam=_minimal_beam()),
+        objectives=[
+            "match beta_x = 3.0 m at exit",
+            "keep the beam collimated through the cell",
+        ],
+        constraints=["exactly 2 quadrupoles", "no dipoles", "total length < 3 m"],
+        available_elements=["quadrupole", "drift"],
+    )
+    assert req.goal.startswith("design a FODO")
+    assert isinstance(req.incoming, BeamDescription)
+    assert req.objectives == [
+        "match beta_x = 3.0 m at exit",
+        "keep the beam collimated through the cell",
+    ]
+    assert req.constraints[0] == "exactly 2 quadrupoles"
+    assert req.available_elements == ["quadrupole", "drift"]
+
+
+def test_parsed_requirements_defaults_lists_to_empty():
+    """The minimum viable request: just goal + incoming."""
+    req = ParsedRequirements(
+        goal="just focus the beam",
+        incoming=BeamDescription(beam=_minimal_beam()),
+    )
+    assert req.objectives == []
+    assert req.constraints == []
+    assert req.available_elements == []
+
+
+def test_parsed_requirements_rejects_when_goal_missing():
+    with pytest.raises(ValidationError):
+        ParsedRequirements(incoming=BeamDescription(beam=_minimal_beam()))
+
+
+def test_parsed_requirements_rejects_when_incoming_missing():
+    with pytest.raises(ValidationError):
+        ParsedRequirements(goal="x")
+
+
+def test_resolved_beam_returns_beam_for_described():
+    req = ParsedRequirements(goal="x", incoming=BeamDescription(beam=_minimal_beam()))
+    assert resolved_beam(req).energy_eV == 1.0e9
+
+
+def test_resolved_beam_raises_for_periodic():
+    """Periodic requests have no beam to resolve — the pipeline must handle
+    the periodic case explicitly rather than accidentally simulating with a
+    fabricated fallback beam."""
+    req = ParsedRequirements(goal="x", incoming=PeriodicSolution())
+    with pytest.raises(ValueError, match="periodic"):
+        resolved_beam(req)
+
+
+def test_resolved_beam_raises_for_unresolved_file_reference():
+    """A file reference at simulation time means the ingestion layer failed
+    to convert the file to a described beam — that's a bug, not a caller
+    error; the RuntimeError makes it obvious in traceback."""
+    req = ParsedRequirements(goal="x", incoming=BeamFileReference(path="/tmp/nope.h5"))
+    with pytest.raises(RuntimeError, match="ingestion layer"):
+        resolved_beam(req)

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import math
+import re
 import threading
 from collections.abc import Callable, Mapping
-from typing import Any, Literal, NamedTuple
+from dataclasses import dataclass, field
+from typing import Any, Literal, NamedTuple, Union
 
 from .models import (
     BeamInput,
@@ -17,7 +19,7 @@ from .models import (
     ParetoPoint,
     ParsedRequirements,
     SimulationResult,
-    TargetTwiss,
+    resolved_beam,
 )
 from .simulation import (
     DEFAULT_NUM_PARTICLES,
@@ -42,6 +44,150 @@ TUNABLE_FIELDS: dict[str, tuple[TunableField, ...]] = {
     "vcor": (TunableField("angle_rad", conjugate="field_integral_T_m"),),
     "cavity": (TunableField("voltage_V"), TunableField("phase_rad")),
 }
+
+
+# ---------------------------------------------------------------------------
+# Typed BO objectives (internal): the transformation boundary between the
+# loose free-text ``ParsedRequirements.objectives`` and the concrete BO loss
+# names the optimizer scores. Kept module-private because content-typing
+# belongs *here*, not on the initial parse (see ParsedRequirements docstring).
+# The regex-based derivation below is a placeholder — when the multi-stage
+# orchestrator lands (#2) an LLM call replaces the regex, but the shape of
+# the derived objects stays the same.
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _TwissMatch:
+    beta_x_m: float | None = None
+    beta_y_m: float | None = None
+    alpha_x: float | None = None
+    alpha_y: float | None = None
+
+
+@dataclass
+class _ChromaticityMatch:
+    chromaticity_x: float | None = None
+    chromaticity_y: float | None = None
+
+
+@dataclass
+class _MinimizeFinalBeta:
+    planes: list[str] = field(default_factory=lambda: ["x", "y"])
+
+
+@dataclass
+class _FreeTextObjective:
+    """Objective the transformation couldn't map to a scalar loss. Recorded
+    in the objective description so the LLM judge/reporter still sees it;
+    contributes no BO objective."""
+
+    description: str
+
+
+_BOObjective = Union[
+    _TwissMatch, _ChromaticityMatch, _MinimizeFinalBeta, _FreeTextObjective
+]
+
+
+# Regex library for the loose-text → typed transformation.  Case-insensitive.
+# Recognizes patterns like "beta_x = 3", "β_x → 3.0 m", "match beta_x to 3.0",
+# "alpha_y = 0", "chromaticity_x = 0.0".
+_BETA_PATTERN = re.compile(
+    r"(?:β|beta)[_\s]*(x|y)\s*(?:=|:|to|of|is|→|->)\s*(-?[\d.]+)",
+    re.IGNORECASE,
+)
+_ALPHA_PATTERN = re.compile(
+    r"(?:α|alpha)[_\s]*(x|y)\s*(?:=|:|to|of|is|→|->)\s*(-?[\d.]+)",
+    re.IGNORECASE,
+)
+_CHROM_TOKEN = re.compile(r"chromaticit(?:y|ies)", re.IGNORECASE)
+_CHROM_TARGETED = re.compile(
+    r"(?:ξ|xi|chromaticity)[_\s]*(x|y)\s*(?:=|:|to|of|is|→|->)\s*(-?[\d.]+)",
+    re.IGNORECASE,
+)
+
+
+def _parse_objective_text(text: str) -> list[_BOObjective]:
+    """Best-effort parse of one free-text objective into typed BO objectives.
+
+    Returns an empty list when nothing recognizable was found — the caller
+    decides whether to fall back to :class:`_MinimizeFinalBeta` or record
+    the text as a :class:`_FreeTextObjective` so the LLM judge still sees it.
+    """
+    typed: list[_BOObjective] = []
+    twiss = _TwissMatch()
+    for match in _BETA_PATTERN.finditer(text):
+        plane, value = match.group(1).lower(), float(match.group(2))
+        if plane == "x":
+            twiss.beta_x_m = value
+        else:
+            twiss.beta_y_m = value
+    for match in _ALPHA_PATTERN.finditer(text):
+        plane, value = match.group(1).lower(), float(match.group(2))
+        if plane == "x":
+            twiss.alpha_x = value
+        else:
+            twiss.alpha_y = value
+    if any(
+        v is not None
+        for v in (twiss.beta_x_m, twiss.beta_y_m, twiss.alpha_x, twiss.alpha_y)
+    ):
+        typed.append(twiss)
+
+    if _CHROM_TOKEN.search(text):
+        chrom = _ChromaticityMatch()
+        for match in _CHROM_TARGETED.finditer(text):
+            plane, value = match.group(1).lower(), float(match.group(2))
+            if plane == "x":
+                chrom.chromaticity_x = value
+            else:
+                chrom.chromaticity_y = value
+        if chrom.chromaticity_x is None and chrom.chromaticity_y is None:
+            # "correct chromaticity" without a specific value → both to 0.
+            chrom.chromaticity_x = 0.0
+            chrom.chromaticity_y = 0.0
+        typed.append(chrom)
+
+    return typed
+
+
+def derive_bo_objectives(requirements: ParsedRequirements) -> list[_BOObjective]:
+    """Transform loose free-text objectives into typed BO objectives the
+    executor can score.
+
+    This function is the "important validation" boundary the mentor called
+    out: the loose input has full freedom; the typed output has explicit
+    structure the optimizer, judge, and reporter all rely on. Today's
+    implementation is regex-based; when the multi-stage orchestrator lands
+    an LLM call will replace the regex step but the return shape is fixed.
+
+    Falls back to :class:`_MinimizeFinalBeta` when no objective is
+    recognized so a BO run always has something to optimize; unrecognized
+    text is recorded as :class:`_FreeTextObjective` so the LLM judge/reporter
+    still sees the intent even when the executor cannot score it.
+    """
+    typed: list[_BOObjective] = []
+
+    for text in requirements.objectives:
+        text = text.strip()
+        if not text:
+            continue
+        recognized = _parse_objective_text(text)
+        if recognized:
+            typed.extend(recognized)
+        else:
+            typed.append(_FreeTextObjective(description=text[:400]))
+
+    if not any(
+        isinstance(o, (_TwissMatch, _ChromaticityMatch, _MinimizeFinalBeta))
+        for o in typed
+    ):
+        # Nothing scorable — inject the default "just focus" so BO has a
+        # scalar surface.
+        typed.append(_MinimizeFinalBeta())
+
+    return typed
 
 
 _SPEED_OF_LIGHT_M_PER_S = 2.99792458e8
@@ -87,6 +233,7 @@ def build_optimization_problem(
     lattice: LatticeDesign, requirements: ParsedRequirements
 ) -> OptimizationProblem:
     """Planner-emitted bounds win; otherwise fall back to a physics-derived range from beam rigidity."""
+    beam = resolved_beam(requirements)
     variables: dict[str, DesignVariable] = {}
     for el in lattice.elements:
         for field in TUNABLE_FIELDS.get(el.kind, ()):
@@ -102,7 +249,7 @@ def build_optimization_problem(
                     "planner",
                 )
             else:
-                physics = _physics_bounds(field.name, el.kind, requirements.beam)
+                physics = _physics_bounds(field.name, el.kind, beam)
                 if physics is None:
                     continue
                 phys_lo, phys_hi = physics
@@ -123,7 +270,7 @@ def build_optimization_problem(
             "default. Add Quadrupole/Sextupole/Solenoid/Corrector elements, or "
             "emit *_min/_max on a Dipole or Cavity."
         )
-    objectives, description = _select_objectives(requirements.target)
+    objectives, description = _select_objectives(derive_bo_objectives(requirements))
     # Conservative default: a residual of 1.0 already means "100% off-target on
     # β" or "unit absolute error on α/ξ". _build_mobo_xopt sharpens this from
     # the actual seed residuals before constructing the MOBO generator.
@@ -153,30 +300,58 @@ _FINAL_BETA_Y_OBJ = "final_beta_y"
 
 
 def _select_objectives(
-    target: TargetTwiss | None,
+    objectives: list[_BOObjective],
 ) -> tuple[dict[str, str], str]:
-    """Split the user's target fields into independent MINIMIZE objectives, one per non-None field. Without a target, fall back to a two-objective β-minimization."""
-    objectives: dict[str, str] = {}
-    if target is None or not _has_any_target_or_chromaticity(target):
-        objectives[_FINAL_BETA_X_OBJ] = "MINIMIZE"
-        objectives[_FINAL_BETA_Y_OBJ] = "MINIMIZE"
-        return objectives, (
-            "Minimize β_x and β_y at the lattice exit (no target Twiss given)."
-        )
-    if target.beta_x_m is not None:
-        objectives[_BETA_X_OBJ] = "MINIMIZE"
-    if target.beta_y_m is not None:
-        objectives[_BETA_Y_OBJ] = "MINIMIZE"
-    if target.alpha_x is not None:
-        objectives[_ALPHA_X_OBJ] = "MINIMIZE"
-    if target.alpha_y is not None:
-        objectives[_ALPHA_Y_OBJ] = "MINIMIZE"
-    if target.chromaticity_x is not None:
-        objectives[_CHROM_X_OBJ] = "MINIMIZE"
-    if target.chromaticity_y is not None:
-        objectives[_CHROM_Y_OBJ] = "MINIMIZE"
-    description = _describe_target_match(target) + _describe_chromaticity(target)
-    return objectives, description
+    """Walk the typed BO objectives (produced by ``derive_bo_objectives``); emit one MINIMIZE BO name per matched Twiss/chromaticity field. Empty input falls back to a two-plane final-β minimization so a run always has something to optimize."""
+    if not objectives:
+        objectives = [_MinimizeFinalBeta()]
+
+    bo_objectives: dict[str, str] = {}
+    description_parts: list[str] = []
+
+    for obj in objectives:
+        if isinstance(obj, _MinimizeFinalBeta):
+            planes = obj.planes or ["x", "y"]
+            if "x" in planes:
+                bo_objectives[_FINAL_BETA_X_OBJ] = "MINIMIZE"
+            if "y" in planes:
+                bo_objectives[_FINAL_BETA_Y_OBJ] = "MINIMIZE"
+            names = ", ".join(f"β_{p}" for p in planes)
+            description_parts.append(f"Minimize {names} at the lattice exit.")
+        elif isinstance(obj, _TwissMatch):
+            if obj.beta_x_m is not None:
+                bo_objectives[_BETA_X_OBJ] = "MINIMIZE"
+            if obj.beta_y_m is not None:
+                bo_objectives[_BETA_Y_OBJ] = "MINIMIZE"
+            if obj.alpha_x is not None:
+                bo_objectives[_ALPHA_X_OBJ] = "MINIMIZE"
+            if obj.alpha_y is not None:
+                bo_objectives[_ALPHA_Y_OBJ] = "MINIMIZE"
+            desc = _describe_twiss_match(obj)
+            if desc:
+                description_parts.append(desc)
+        elif isinstance(obj, _ChromaticityMatch):
+            if obj.chromaticity_x is not None:
+                bo_objectives[_CHROM_X_OBJ] = "MINIMIZE"
+            if obj.chromaticity_y is not None:
+                bo_objectives[_CHROM_Y_OBJ] = "MINIMIZE"
+            desc = _describe_chromaticity_match(obj)
+            if desc:
+                description_parts.append(desc)
+        elif isinstance(obj, _FreeTextObjective):
+            # No BO objective — the executor cannot yet score free text.
+            # Recorded in the description so the LLM judge/reporter sees it.
+            description_parts.append(f"Note: {obj.description}")
+
+    if not bo_objectives:
+        # Every objective was a no-op (empty match or free text only).
+        # Guarantee something to optimize so a run always has a scalar surface.
+        bo_objectives[_FINAL_BETA_X_OBJ] = "MINIMIZE"
+        bo_objectives[_FINAL_BETA_Y_OBJ] = "MINIMIZE"
+        description_parts.append("Fall back to minimizing β_x and β_y at exit.")
+
+    description = " ".join(description_parts) or "Minimize final β."
+    return bo_objectives, description
 
 
 def prune_nondispersive_sextupoles(
@@ -239,17 +414,17 @@ def apply_parameters(
     return lattice.model_copy(update={"elements": new_elements})
 
 
-def _twiss_match_terms(out, target) -> dict[str, float]:
-    """Per-objective normalized squared residuals for the active Twiss targets."""
+def _twiss_match_terms(out, obj: _TwissMatch) -> dict[str, float]:
+    """Per-objective normalized squared residuals for the active _TwissMatch fields."""
     terms: dict[str, float] = {}
-    if target.beta_x_m is not None:
-        terms[_BETA_X_OBJ] = ((out.beta_x_m - target.beta_x_m) / target.beta_x_m) ** 2
-    if target.beta_y_m is not None:
-        terms[_BETA_Y_OBJ] = ((out.beta_y_m - target.beta_y_m) / target.beta_y_m) ** 2
-    if target.alpha_x is not None:
-        terms[_ALPHA_X_OBJ] = (out.alpha_x - target.alpha_x) ** 2
-    if target.alpha_y is not None:
-        terms[_ALPHA_Y_OBJ] = (out.alpha_y - target.alpha_y) ** 2
+    if obj.beta_x_m is not None:
+        terms[_BETA_X_OBJ] = ((out.beta_x_m - obj.beta_x_m) / obj.beta_x_m) ** 2
+    if obj.beta_y_m is not None:
+        terms[_BETA_Y_OBJ] = ((out.beta_y_m - obj.beta_y_m) / obj.beta_y_m) ** 2
+    if obj.alpha_x is not None:
+        terms[_ALPHA_X_OBJ] = (out.alpha_x - obj.alpha_x) ** 2
+    if obj.alpha_y is not None:
+        terms[_ALPHA_Y_OBJ] = (out.alpha_y - obj.alpha_y) ** 2
     return terms
 
 
@@ -264,50 +439,64 @@ def evaluate_objectives(
     if result.status != "ok":
         return None
     out = result.outgoing
-    target = requirements.target
     losses: dict[str, float] = {}
+    chrom_target: _ChromaticityMatch | None = None
 
-    if _FINAL_BETA_X_OBJ in problem.objectives:
+    for obj in derive_bo_objectives(requirements):
+        if isinstance(obj, _MinimizeFinalBeta):
+            planes = obj.planes or ["x", "y"]
+            if "x" in planes and _FINAL_BETA_X_OBJ in problem.objectives:
+                losses[_FINAL_BETA_X_OBJ] = float(out.beta_x_m)
+            if "y" in planes and _FINAL_BETA_Y_OBJ in problem.objectives:
+                losses[_FINAL_BETA_Y_OBJ] = float(out.beta_y_m)
+        elif isinstance(obj, _TwissMatch):
+            twiss_terms = _twiss_match_terms(out, obj)
+            for name in (_BETA_X_OBJ, _BETA_Y_OBJ, _ALPHA_X_OBJ, _ALPHA_Y_OBJ):
+                if name in problem.objectives and name in twiss_terms:
+                    losses[name] = twiss_terms[name]
+        elif isinstance(obj, _ChromaticityMatch):
+            # The chromaticity computation is expensive (three-energy tracking);
+            # do it once even if both ξ_x and ξ_y are targeted.
+            chrom_target = obj
+
+    # Fallback for the "no objectives" case: _select_objectives injected a
+    # MinimizeFinalBeta above, but the objectives list on requirements may
+    # still be empty. Mirror that here so BO always gets a value.
+    if _FINAL_BETA_X_OBJ in problem.objectives and _FINAL_BETA_X_OBJ not in losses:
         losses[_FINAL_BETA_X_OBJ] = float(out.beta_x_m)
-    if _FINAL_BETA_Y_OBJ in problem.objectives:
+    if _FINAL_BETA_Y_OBJ in problem.objectives and _FINAL_BETA_Y_OBJ not in losses:
         losses[_FINAL_BETA_Y_OBJ] = float(out.beta_y_m)
 
-    if target is not None:
-        twiss_terms = _twiss_match_terms(out, target)
-        for name in (_BETA_X_OBJ, _BETA_Y_OBJ, _ALPHA_X_OBJ, _ALPHA_Y_OBJ):
-            if name in problem.objectives and name in twiss_terms:
-                losses[name] = twiss_terms[name]
+    needs_chrom = (
+        _CHROM_X_OBJ in problem.objectives or _CHROM_Y_OBJ in problem.objectives
+    )
+    if needs_chrom and lattice is not None and chrom_target is not None:
+        from .chromaticity import compute_chromaticity
 
-        needs_chrom = (
-            _CHROM_X_OBJ in problem.objectives or _CHROM_Y_OBJ in problem.objectives
-        )
-        if needs_chrom and lattice is not None:
-            from .chromaticity import compute_chromaticity
-
-            chrom = compute_chromaticity(requirements, lattice, seed=seed)
-            if not chrom.well_defined:
-                # Unstable lattice — treat the whole evaluation as infeasible
-                # rather than reporting a partial objective vector.
-                return None
-            # Floor the denominator at 0.1 so a target of 0 stays well-scaled.
-            if (
-                _CHROM_X_OBJ in problem.objectives
-                and target.chromaticity_x is not None
-                and chrom.xi_x is not None
-            ):
-                denom = max(abs(target.chromaticity_x), 0.1)
-                losses[_CHROM_X_OBJ] = (
-                    (chrom.xi_x - target.chromaticity_x) / denom
-                ) ** 2
-            if (
-                _CHROM_Y_OBJ in problem.objectives
-                and target.chromaticity_y is not None
-                and chrom.xi_y is not None
-            ):
-                denom = max(abs(target.chromaticity_y), 0.1)
-                losses[_CHROM_Y_OBJ] = (
-                    (chrom.xi_y - target.chromaticity_y) / denom
-                ) ** 2
+        chrom = compute_chromaticity(requirements, lattice, seed=seed)
+        if not chrom.well_defined:
+            # Unstable lattice — treat the whole evaluation as infeasible
+            # rather than reporting a partial objective vector.
+            return None
+        # Floor the denominator at 0.1 so a target of 0 stays well-scaled.
+        if (
+            _CHROM_X_OBJ in problem.objectives
+            and chrom_target.chromaticity_x is not None
+            and chrom.xi_x is not None
+        ):
+            denom = max(abs(chrom_target.chromaticity_x), 0.1)
+            losses[_CHROM_X_OBJ] = (
+                (chrom.xi_x - chrom_target.chromaticity_x) / denom
+            ) ** 2
+        if (
+            _CHROM_Y_OBJ in problem.objectives
+            and chrom_target.chromaticity_y is not None
+            and chrom.xi_y is not None
+        ):
+            denom = max(abs(chrom_target.chromaticity_y), 0.1)
+            losses[_CHROM_Y_OBJ] = (
+                (chrom.xi_y - chrom_target.chromaticity_y) / denom
+            ) ** 2
     return losses
 
 
@@ -389,45 +578,30 @@ def split_budget(total: int) -> tuple[int, int]:
     return random, bayes
 
 
-def _has_any_target_or_chromaticity(target: TargetTwiss) -> bool:
-    return _has_any_target(target) or _has_chromaticity_target(target)
-
-
-def _has_any_target(target: TargetTwiss) -> bool:
-    return any(
-        getattr(target, f) is not None
-        for f in ("beta_x_m", "beta_y_m", "alpha_x", "alpha_y")
-    )
-
-
-def _describe_target_match(target: TargetTwiss) -> str:
+def _describe_twiss_match(obj: _TwissMatch) -> str:
     parts = []
-    if target.beta_x_m is not None:
-        parts.append(f"β_x → {target.beta_x_m:g} m")
-    if target.beta_y_m is not None:
-        parts.append(f"β_y → {target.beta_y_m:g} m")
-    if target.alpha_x is not None:
-        parts.append(f"α_x → {target.alpha_x:g}")
-    if target.alpha_y is not None:
-        parts.append(f"α_y → {target.alpha_y:g}")
+    if obj.beta_x_m is not None:
+        parts.append(f"β_x → {obj.beta_x_m:g} m")
+    if obj.beta_y_m is not None:
+        parts.append(f"β_y → {obj.beta_y_m:g} m")
+    if obj.alpha_x is not None:
+        parts.append(f"α_x → {obj.alpha_x:g}")
+    if obj.alpha_y is not None:
+        parts.append(f"α_y → {obj.alpha_y:g}")
     if not parts:
         return ""
     return "Match target Twiss: " + ", ".join(parts) + "."
 
 
-def _has_chromaticity_target(target: TargetTwiss) -> bool:
-    return target.chromaticity_x is not None or target.chromaticity_y is not None
-
-
-def _describe_chromaticity(target: TargetTwiss) -> str:
+def _describe_chromaticity_match(obj: _ChromaticityMatch) -> str:
     parts = []
-    if target.chromaticity_x is not None:
-        parts.append(f"ξ_x → {target.chromaticity_x:g}")
-    if target.chromaticity_y is not None:
-        parts.append(f"ξ_y → {target.chromaticity_y:g}")
+    if obj.chromaticity_x is not None:
+        parts.append(f"ξ_x → {obj.chromaticity_x:g}")
+    if obj.chromaticity_y is not None:
+        parts.append(f"ξ_y → {obj.chromaticity_y:g}")
     if not parts:
         return ""
-    return " Correct chromaticity: " + ", ".join(parts) + "."
+    return "Correct chromaticity: " + ", ".join(parts) + "."
 
 
 def run_optimization(
