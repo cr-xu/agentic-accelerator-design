@@ -187,8 +187,9 @@ def build_optimization_problem(
     lattice: LatticeDesign,
     requirements: ParsedRequirements,
     user_variables: dict[str, VocsVariable] | None = None,
+    typed_objectives: list[TypedObjective] | None = None,
 ) -> OptimizationProblem:
-    """Planner-emitted bounds win; otherwise fall back to a physics-derived range from beam rigidity. When ``user_variables`` is set and non-empty, it REPLACES the auto-derived variables dict — every planner/physics bound is bypassed and only the declared names are tuned."""
+    """Planner-emitted bounds win; otherwise fall back to a physics-derived range from beam rigidity. When ``user_variables`` is set and non-empty, it REPLACES the auto-derived variables dict — every planner/physics bound is bypassed and only the declared names are tuned. Passing pre-computed ``typed_objectives`` skips the loose→typed transform — the server pre-computes it once per run so the LLM transform doesn't fire on every sparse-eval iteration."""
     beam = resolved_beam(requirements)
     if user_variables:
         variables = _variables_from_user_declaration(lattice, user_variables)
@@ -200,7 +201,9 @@ def build_optimization_problem(
             "default. Add Quadrupole/Sextupole/Solenoid/Corrector elements, or "
             "emit *_min/_max on a Dipole or Cavity."
         )
-    objectives, description = _select_objectives(derive_bo_objectives(requirements))
+    if typed_objectives is None:
+        typed_objectives = transform_objectives_regex(requirements)
+    objectives, description = _select_objectives(typed_objectives)
     # Conservative default: a residual of 1.0 already means "100% off-target on
     # β" or "unit absolute error on α/ξ". _build_mobo_xopt sharpens this from
     # the actual seed residuals before constructing the MOBO generator.
@@ -364,15 +367,19 @@ def evaluate_objectives(
     requirements: ParsedRequirements,
     lattice: LatticeDesign | None = None,
     seed: int = 0,
+    typed_objectives: list[TypedObjective] | None = None,
 ) -> dict[str, float] | None:
-    """Per-objective residuals at this evaluation, or None when the simulation failed/diverged. Chromaticity objectives need ``lattice`` to recompute ξ via three-energy tracking; if ``lattice`` is omitted they're silently dropped (matches the legacy scalar behavior)."""
+    """Per-objective residuals at this evaluation, or None when the simulation failed/diverged. Chromaticity objectives need ``lattice`` to recompute ξ via three-energy tracking; if ``lattice`` is omitted they're silently dropped (matches the legacy scalar behavior). ``typed_objectives`` is the loose→typed transform result; the server pre-computes it once per run so the LLM transform doesn't re-fire on every Xopt evaluation."""
     if result.status != "ok":
         return None
     out = result.outgoing
     losses: dict[str, float] = {}
     chrom_target: ChromaticityMatch | None = None
 
-    for obj in derive_bo_objectives(requirements):
+    if typed_objectives is None:
+        typed_objectives = transform_objectives_regex(requirements)
+
+    for obj in typed_objectives:
         if isinstance(obj, MinimizeFinalBeta):
             planes = obj.planes or ["x", "y"]
             if "x" in planes and _FINAL_BETA_X_OBJ in problem.objectives:
@@ -545,8 +552,11 @@ def run_optimization(
     seed: int = 42,
     stop_event: threading.Event | None = None,
     num_particles: int = DEFAULT_NUM_PARTICLES,
+    typed_objectives: list[TypedObjective] | None = None,
 ) -> OptimizationResult:
-    """`seed` is reused for every per-evaluation simulation so the particle realization is fixed across BO steps; otherwise sampling noise drowns the real signal in the BO surface. Commit 1: every problem uses the legacy single-objective EI path on the Chebyshev scalarization of the per-objective residuals; commit 2 will add a MOBO branch for multi-objective problems."""
+    """`seed` is reused for every per-evaluation simulation so the particle realization is fixed across BO steps; otherwise sampling noise drowns the real signal in the BO surface. ``typed_objectives`` is the pre-computed loose→typed transform result; when omitted the deterministic regex path runs once here and is reused for every evaluation."""
+    if typed_objectives is None:
+        typed_objectives = transform_objectives_regex(requirements)
     objective_names = list(problem.objectives.keys())
     state: dict[str, Any] = {
         "i": 0,
@@ -598,7 +608,14 @@ def run_optimization(
     def evaluate_at(params: dict[str, float]) -> dict[str, float] | None:
         tuned = apply_parameters(lattice, params)
         sim = simulate_design(beam, tuned, seed=seed, num_particles=num_particles)
-        return evaluate_objectives(sim, problem, requirements, lattice=tuned, seed=seed)
+        return evaluate_objectives(
+            sim,
+            problem,
+            requirements,
+            lattice=tuned,
+            seed=seed,
+            typed_objectives=typed_objectives,
+        )
 
     initial_params = {k: float(v) for k, v in problem.initial_point.items()}
     record(initial_params, evaluate_at(initial_params))

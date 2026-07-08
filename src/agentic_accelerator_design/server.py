@@ -49,6 +49,8 @@ from .models import (
 from .objectives_transform import (
     ChromaticityMatch,
     TwissMatch,
+    TypedObjective,
+    transform_objectives,
     transform_objectives_regex,
 )
 from .optimization import (
@@ -142,6 +144,10 @@ class Run:
         self.optimization_result: OptimizationResult | None = None
         self.sparse_eval_result: OptimizationResult | None = None
         self.sparse_verdict: SparseVerdict | None = None
+        # Populated once per run by _populate_typed_objectives (right after
+        # the parser + beam guard, before _design_loop) so the LLM-driven
+        # loose→typed transform doesn't re-fire on every Xopt evaluation.
+        self.typed_objectives: list[TypedObjective] | None = None
         self.budget_event = threading.Event()
         self.budget_value: int | None = None
         self.tuned_lattice: LatticeDesign | None = None
@@ -487,6 +493,7 @@ def _run_pipeline(run: Run, prefilled: ParsedRequirements | None) -> None:
             run.push("requirements", prefilled.model_dump(mode="json"))
             if not _guard_incoming_beam(run):
                 return
+            _populate_typed_objectives(run)
             if _design_loop(run):
                 _apply_user_objectives(run)
                 if _budget_step(run):
@@ -505,9 +512,9 @@ def _apply_user_objectives(run: Run) -> None:
     """Overwrite parsed objectives with the user's VOCS declaration.
 
     Called after _design_loop succeeds so it also overrides whatever the
-    lattice-file bypass carried through from the prompt. transform_objectives_regex
-    re-runs the next time build_optimization_problem is called, so no
-    other code needs to be aware.
+    lattice-file bypass carried through from the prompt. Re-runs the
+    loose→typed transform so downstream evaluators see the user-declared
+    objectives, not the ones from the original prompt.
     """
     if not run.user_objectives or run.confirmed_requirements is None:
         return
@@ -522,6 +529,26 @@ def _apply_user_objectives(run: Run) -> None:
         run.confirmed_requirements.model_dump(mode="json"),
     )
     run.push("requirements", run.confirmed_requirements.model_dump(mode="json"))
+    _populate_typed_objectives(run)
+
+
+def _populate_typed_objectives(run: Run) -> None:
+    """Compute the loose→typed objectives transform once per run and cache
+    the result on Run so downstream Xopt evaluators (which run 25×N times
+    inside sparse-eval and again during the real optimization) don't re-fire
+    the LLM transform on every iteration."""
+    assert run.confirmed_requirements is not None
+    try:
+        config = resolve_report_llm_config()
+    except Exception:
+        # No LLM config resolvable (env vars unset, or the resolver is
+        # monkey-patched to fail as in the fast-path tests): degrade to the
+        # deterministic regex transform. transform_objectives itself falls
+        # back on LLM errors, but config-resolution errors happen first and
+        # must degrade the same way.
+        run.typed_objectives = transform_objectives_regex(run.confirmed_requirements)
+        return
+    run.typed_objectives = transform_objectives(run.confirmed_requirements, config)
 
 
 def _guard_incoming_beam(run: Run) -> bool:
@@ -646,7 +673,9 @@ def _evaluate_run_quality(run: "Run", error: str | None) -> tuple[str, str]:
     tuned_out = run.tuned_simulation.outgoing if run.tuned_simulation else None
     misses: list[str] = []
     if run.confirmed_requirements is not None and tuned_out is not None:
-        bo_objectives = transform_objectives_regex(run.confirmed_requirements)
+        bo_objectives = run.typed_objectives or transform_objectives_regex(
+            run.confirmed_requirements
+        )
         for obj in bo_objectives:
             if isinstance(obj, TwissMatch):
                 if (
@@ -724,7 +753,10 @@ def _evaluate_run_quality(run: "Run", error: str | None) -> tuple[str, str]:
     # unqualified OK — the BO improvement is the only signal we have.
     has_scoreable = run.confirmed_requirements is not None and any(
         isinstance(o, (TwissMatch, ChromaticityMatch))
-        for o in transform_objectives_regex(run.confirmed_requirements)
+        for o in (
+            run.typed_objectives
+            or transform_objectives_regex(run.confirmed_requirements)
+        )
     )
     if not has_scoreable:
         return (
@@ -1170,6 +1202,7 @@ def _finalize_winner(run: Run) -> bool:
                 run.lattice_design,
                 run.confirmed_requirements,
                 user_variables=run.user_variables,
+                typed_objectives=run.typed_objectives,
             )
             # A user-declared VOCS is authoritative — don't prune knobs the
             # user explicitly asked to tune, even if the seed simulation
@@ -1240,6 +1273,7 @@ def _run_sparse_pass(run: Run) -> bool:
             run.lattice_design,
             run.confirmed_requirements,
             user_variables=run.user_variables,
+            typed_objectives=run.typed_objectives,
         )
     except ValueError as exc:
         run.push("step", {"step": "step-preeval", "status": "skipped"})
@@ -1278,6 +1312,7 @@ def _run_sparse_pass(run: Run) -> bool:
         bayes_evaluations=0,
         seed=run.seed,
         stop_event=run.stop_event,
+        typed_objectives=run.typed_objectives,
     )
     run.sparse_eval_result = sparse
     _save_artifact(run, "sparse_eval.json", sparse.model_dump(mode="json"))
@@ -1322,7 +1357,10 @@ def _maybe_compute_chromaticity(run: Run) -> Chromaticity | None:
     assert run.lattice_design is not None
     has_chrom_target = any(
         isinstance(o, ChromaticityMatch)
-        for o in transform_objectives_regex(run.confirmed_requirements)
+        for o in (
+            run.typed_objectives
+            or transform_objectives_regex(run.confirmed_requirements)
+        )
     )
     has_sext = any(el.kind == "sextupole" for el in run.lattice_design.elements)
     if not has_chrom_target and not has_sext:
@@ -1395,6 +1433,7 @@ def _budget_step(run: Run) -> bool:
                 run.lattice_design,
                 run.confirmed_requirements,
                 user_variables=run.user_variables,
+                typed_objectives=run.typed_objectives,
             )
         except ValueError as exc:
             run.push("step", {"step": "step-budget", "status": "skipped"})
@@ -1462,6 +1501,7 @@ def _optimization_step(run: Run) -> None:
         bayes_evaluations=bayes_n,
         seed=run.seed,
         stop_event=run.stop_event,
+        typed_objectives=run.typed_objectives,
     )
     run.optimization_result = result
     _save_artifact(run, "optimization.json", result.model_dump(mode="json"))
@@ -1580,7 +1620,10 @@ def _maybe_compute_chromaticity_on(
     assert run.confirmed_requirements is not None
     has_chrom_target = any(
         isinstance(o, ChromaticityMatch)
-        for o in transform_objectives_regex(run.confirmed_requirements)
+        for o in (
+            run.typed_objectives
+            or transform_objectives_regex(run.confirmed_requirements)
+        )
     )
     has_sext = any(el.kind == "sextupole" for el in lattice.elements)
     if not has_chrom_target and not has_sext:
