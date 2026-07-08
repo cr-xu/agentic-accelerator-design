@@ -21,6 +21,7 @@ from agentic_accelerator_design.models import (
     Solenoid,
     TwissPlane,
     TwissPoint,
+    VocsVariable,
     resolved_beam,
 )
 from agentic_accelerator_design.optimization import (
@@ -327,6 +328,90 @@ def test_build_optimization_problem_blends_one_sided_planner_bound_with_physics(
     assert var.lower == 1.0
     assert var.upper == pytest.approx(30.0 / (1.0e9 / 2.99792458e8))
     assert var.bound_source == "physics-default"
+
+
+def test_build_optimization_problem_honors_user_variables():
+    """A non-empty user_variables REPLACES auto-derivation; only the named
+    knobs are tuned and bounds/initial come straight from the declaration."""
+    lattice = _two_quad_lattice()
+
+    problem = build_optimization_problem(
+        lattice,
+        _requirements(),
+        user_variables={
+            "QF.k1_1_per_m2": VocsVariable(lower=-1.0, upper=1.0, initial=0.25),
+        },
+    )
+
+    # Only the declared variable — QD was auto-derived before, now dropped.
+    assert list(problem.variables) == ["QF.k1_1_per_m2"]
+    var = problem.variables["QF.k1_1_per_m2"]
+    assert var.bound_source == "user"
+    assert var.initial == 0.25
+    assert (var.lower, var.upper) == (-1.0, 1.0)
+
+
+def test_build_optimization_problem_user_variables_falls_back_to_lattice_initial():
+    """When VocsVariable.initial is omitted, the pipeline reads the current
+    value off the referenced element."""
+    lattice = _two_quad_lattice()  # QF.k1_1_per_m2 seeded at 2.0
+
+    problem = build_optimization_problem(
+        lattice,
+        _requirements(),
+        user_variables={
+            "QF.k1_1_per_m2": VocsVariable(lower=-5.0, upper=5.0),
+        },
+    )
+
+    var = problem.variables["QF.k1_1_per_m2"]
+    assert var.initial == 2.0
+    assert var.bound_source == "user"
+
+
+def test_build_optimization_problem_empty_user_variables_falls_back_to_auto():
+    """An empty user_variables={} is the identity — same variables as an
+    LLM-path build (both quads, planner bounds)."""
+    lattice = _two_quad_lattice()
+
+    problem = build_optimization_problem(lattice, _requirements(), user_variables={})
+
+    assert set(problem.variables) == {"QF.k1_1_per_m2", "QD.k1_1_per_m2"}
+    assert problem.variables["QF.k1_1_per_m2"].bound_source == "planner"
+
+
+def test_build_optimization_problem_user_variable_unknown_element_errors():
+    lattice = _two_quad_lattice()
+    with pytest.raises(ValueError, match="unknown element"):
+        build_optimization_problem(
+            lattice,
+            _requirements(),
+            user_variables={
+                "GHOST.k1_1_per_m2": VocsVariable(lower=-1.0, upper=1.0),
+            },
+        )
+
+
+def test_build_optimization_problem_user_variable_non_tunable_field_errors():
+    lattice = _two_quad_lattice()
+    with pytest.raises(ValueError, match="non-tunable field"):
+        build_optimization_problem(
+            lattice,
+            _requirements(),
+            user_variables={
+                "QF.length_m": VocsVariable(lower=0.1, upper=0.5),
+            },
+        )
+
+
+def test_build_optimization_problem_user_variable_bad_key_shape_errors():
+    lattice = _two_quad_lattice()
+    with pytest.raises(ValueError, match="element.field"):
+        build_optimization_problem(
+            lattice,
+            _requirements(),
+            user_variables={"QF_no_dot": VocsVariable(lower=-1.0, upper=1.0)},
+        )
 
 
 def test_build_optimization_problem_widens_physics_bounds_to_include_initial():

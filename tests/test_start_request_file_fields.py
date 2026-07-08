@@ -107,3 +107,60 @@ def test_api_start_accepts_valid_paths_and_stores_on_run(tmp_path, monkeypatch):
     run = app.state.runs[run_id]
     assert run.lattice_file_path == str(lte)
     assert run.beam_file_path == str(beam)
+
+
+def test_api_start_stores_vocs_override_on_run(tmp_path, monkeypatch):
+    monkeypatch.setattr(server_module, "_runs_dir", tmp_path)
+    lte = tmp_path / "ok.lte"
+    lte.write_text("D: DRIF, L=1\nL: LINE=(D)\n")
+    beam = tmp_path / "beam.dat"
+    beam.write_bytes(b"placeholder contents; content check runs later")
+    client = TestClient(app)
+    resp = client.post(
+        "/api/start",
+        json={
+            "prompt": "test",
+            "lattice_file_path": str(lte),
+            "beam_file_path": str(beam),
+            "vocs": {
+                "variables": {
+                    "QF.k1_1_per_m2": {"lower": -2.0, "upper": 2.0, "initial": 0.5}
+                },
+                "objectives": ["match beta_x = 3.0 m"],
+            },
+        },
+    )
+    assert resp.status_code == 200
+    run = app.state.runs[resp.json()["run_id"]]
+    assert run.user_variables is not None
+    assert "QF.k1_1_per_m2" in run.user_variables
+    var = run.user_variables["QF.k1_1_per_m2"]
+    assert (var.lower, var.upper, var.initial) == (-2.0, 2.0, 0.5)
+    assert run.user_objectives == ["match beta_x = 3.0 m"]
+
+
+def test_api_start_defaults_vocs_fields_when_absent(tmp_path, monkeypatch):
+    """No vocs on the request → run.user_variables / user_objectives stay in
+    their defaults so auto-derivation runs as before."""
+    monkeypatch.setattr(server_module, "_runs_dir", tmp_path)
+    client = TestClient(app)
+    resp = client.post("/api/start", json={"prompt": "test"})
+    assert resp.status_code == 200
+    run = app.state.runs[resp.json()["run_id"]]
+    assert run.user_variables is None
+    assert run.user_objectives == []
+
+
+def test_api_start_empty_vocs_dict_still_leaves_no_override(tmp_path, monkeypatch):
+    """{variables: {}, objectives: []} is the identity: no override, LLM /
+    auto-derived variables run as before."""
+    monkeypatch.setattr(server_module, "_runs_dir", tmp_path)
+    client = TestClient(app)
+    resp = client.post(
+        "/api/start",
+        json={"prompt": "test", "vocs": {"variables": {}, "objectives": []}},
+    )
+    assert resp.status_code == 200
+    run = app.state.runs[resp.json()["run_id"]]
+    assert run.user_variables is None
+    assert run.user_objectives == []

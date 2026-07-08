@@ -42,6 +42,8 @@ from .models import (
     SimulationResult,
     SparseVerdict,
     VerificationSummary,
+    VocsOverride,
+    VocsVariable,
     resolved_beam,
 )
 from .optimization import (
@@ -57,7 +59,7 @@ from .optimization import (
 )
 from .parser import parse_requirements
 from .planner import design_lattice_with_constraint_retry
-from .reporter import generate_report, judge_sparse_eval
+from .reporter import build_deterministic_report, generate_report, judge_sparse_eval
 from .run_config import RunConfig, load_run_config_from_env, max_budget
 from .simulation import augment_lattice_units, simulate_design
 from .simulation_backends import get_backend
@@ -164,6 +166,10 @@ class Run:
         # None means the LLM path runs as before.
         self.lattice_file_path: str | None = None
         self.beam_file_path: str | None = None
+        # Optional user-declared VOCS override (fast path only). Empty
+        # dict/list mean "no override" — auto-derive as usual.
+        self.user_variables: dict[str, VocsVariable] | None = None
+        self.user_objectives: list[str] = []
 
     def push(self, event: str, data: object | None = None) -> None:
         """Safe to call from any thread."""
@@ -216,6 +222,11 @@ class StartRequest(BaseModel):
     # any extension accepted). When set, the LLM parser is bypassed for
     # beam construction; Twiss + emittance come from the file.
     beam_file_path: str | None = None
+    # Optional user-declared VOCS override for the optimization-only fast
+    # path. When variables is non-empty it REPLACES auto-derived variables;
+    # when objectives is non-empty it REPLACES prompt-derived objectives.
+    # Fields that are empty fall back to the same defaults as the LLM path.
+    vocs: VocsOverride | None = None
 
 
 class RunIdRequest(BaseModel):
@@ -288,6 +299,14 @@ async def api_start(req: StartRequest):
             raise HTTPException(status_code=400, detail="; ".join(errors))
         run.lattice_file_path = req.lattice_file_path
         run.beam_file_path = req.beam_file_path
+
+    if req.vocs is not None:
+        # Empty dict/list means "no override" — leave the Run defaults so the
+        # auto-derivation runs as if vocs hadn't been supplied at all.
+        if req.vocs.variables:
+            run.user_variables = dict(req.vocs.variables)
+        if req.vocs.objectives:
+            run.user_objectives = list(req.vocs.objectives)
 
     app.state.runs[run_id] = run
     thread = threading.Thread(
@@ -446,12 +465,28 @@ def _run_pipeline(run: Run, prefilled: ParsedRequirements | None) -> None:
             run.parsed_requirements = prefilled
             run.confirmed_requirements = prefilled
             _save_artifact(run, "requirements.json", prefilled.model_dump(mode="json"))
-            run.push("step", {"step": "step-parser", "status": "done"})
+            # A beam file supplied its own ParsedRequirements — the LLM
+            # parser didn't run. Emit `skipped` so downstream consumers
+            # (and the UI, once it lands) can distinguish "we ran and
+            # succeeded" from "we deliberately bypassed the LLM."
+            if run.beam_file_path is not None:
+                run.push(
+                    "step",
+                    {
+                        "step": "step-parser",
+                        "status": "skipped",
+                        "reason": "beam supplied by file",
+                        "path": run.beam_file_path,
+                    },
+                )
+            else:
+                run.push("step", {"step": "step-parser", "status": "done"})
             run.push("section", {"id": "sec-requirements"})
             run.push("requirements", prefilled.model_dump(mode="json"))
             if not _guard_incoming_beam(run):
                 return
             if _design_loop(run):
+                _apply_user_objectives(run)
                 if _budget_step(run):
                     _optimization_step(run)
             _report_step(run)
@@ -462,6 +497,29 @@ def _run_pipeline(run: Run, prefilled: ParsedRequirements | None) -> None:
     finally:
         _finalize_run(run, error)
         run.close()
+
+
+def _apply_user_objectives(run: Run) -> None:
+    """Overwrite parsed objectives with the user's VOCS declaration.
+
+    Called after _design_loop succeeds so it also overrides whatever the
+    lattice-file bypass carried through from the prompt. derive_bo_objectives
+    re-runs the next time build_optimization_problem is called, so no
+    other code needs to be aware.
+    """
+    if not run.user_objectives or run.confirmed_requirements is None:
+        return
+    run.confirmed_requirements = run.confirmed_requirements.model_copy(
+        update={"objectives": list(run.user_objectives)}
+    )
+    # Persisted so a past-run replay shows the effective objectives, not
+    # the prompt-derived ones that were superseded.
+    _save_artifact(
+        run,
+        "requirements.json",
+        run.confirmed_requirements.model_dump(mode="json"),
+    )
+    run.push("requirements", run.confirmed_requirements.model_dump(mode="json"))
 
 
 def _guard_incoming_beam(run: Run) -> bool:
@@ -784,7 +842,6 @@ def _design_from_lattice_file(run: Run) -> bool:
     assert run.confirmed_requirements is not None
     assert run.lattice_file_path is not None
 
-    run.push("step", {"step": "step-planner", "status": "running"})
     try:
         text = Path(run.lattice_file_path).read_text()
         parsed = parse_lte(text)
@@ -811,7 +868,17 @@ def _design_from_lattice_file(run: Run) -> bool:
     )
     if parsed.warnings:
         run.push("constraint_warning", {"violations": parsed.warnings})
-    run.push("step", {"step": "step-planner", "status": "done"})
+    # No LLM planner call at all on this path — emit `skipped` (not
+    # `running` → `done`) so consumers can grey the section out truthfully.
+    run.push(
+        "step",
+        {
+            "step": "step-planner",
+            "status": "skipped",
+            "reason": "lattice supplied by file",
+            "path": run.lattice_file_path,
+        },
+    )
 
     _simulation_step(run)
     sim_ok = run.simulation_result is not None and run.simulation_result.status == "ok"
@@ -1098,9 +1165,14 @@ def _finalize_winner(run: Run) -> bool:
     if run.lattice_design is not None and run.confirmed_requirements is not None:
         try:
             problem = build_optimization_problem(
-                run.lattice_design, run.confirmed_requirements
+                run.lattice_design,
+                run.confirmed_requirements,
+                user_variables=run.user_variables,
             )
-            if run.simulation_result is not None:
+            # A user-declared VOCS is authoritative — don't prune knobs the
+            # user explicitly asked to tune, even if the seed simulation
+            # showed them dead.
+            if run.simulation_result is not None and not run.user_variables:
                 problem = prune_nondispersive_sextupoles(
                     problem, run.lattice_design, run.simulation_result
                 )
@@ -1163,7 +1235,9 @@ def _run_sparse_pass(run: Run) -> bool:
         return False
     try:
         problem = build_optimization_problem(
-            run.lattice_design, run.confirmed_requirements
+            run.lattice_design,
+            run.confirmed_requirements,
+            user_variables=run.user_variables,
         )
     except ValueError as exc:
         run.push("step", {"step": "step-preeval", "status": "skipped"})
@@ -1171,7 +1245,9 @@ def _run_sparse_pass(run: Run) -> bool:
         return False
     # Drop sextupoles with zero chromatic kick by construction (placed outside
     # any dispersive region) so Xopt doesn't waste evals on dead variables.
-    if run.simulation_result is not None:
+    # Skip when the user declared the variable set — pruning a knob the user
+    # asked for would silently ignore their declaration.
+    if run.simulation_result is not None and not run.user_variables:
         problem = prune_nondispersive_sextupoles(
             problem, run.lattice_design, run.simulation_result
         )
@@ -1314,7 +1390,9 @@ def _budget_step(run: Run) -> bool:
     if problem is None:
         try:
             problem = build_optimization_problem(
-                run.lattice_design, run.confirmed_requirements
+                run.lattice_design,
+                run.confirmed_requirements,
+                user_variables=run.user_variables,
             )
         except ValueError as exc:
             run.push("step", {"step": "step-budget", "status": "skipped"})
@@ -1520,31 +1598,58 @@ def _report_step(run: Run) -> None:
         run.push("step", {"step": "step-reporter", "status": "skipped"})
         return
     run.push("step", {"step": "step-reporter", "status": "running"})
-    run.push("thinking", {"active": True, "step": "step-reporter"})
-    try:
-        config = resolve_report_llm_config()
-        output = generate_report(
-            requirements=run.confirmed_requirements,
-            lattice=run.lattice_design,
-            simulation=run.simulation_result,
-            optimization=run.optimization_result,
-            tuned_simulation=run.tuned_simulation,
-            config=config,
-            sparse_verdict=run.sparse_verdict,
-            chromaticity=run.tuned_chromaticity or run.chromaticity,
-        )
-    except Exception as exc:
-        run.push("step", {"step": "step-reporter", "status": "error"})
-        run.push("report_error", {"message": str(exc)})
-        return
-    finally:
-        run.push("thinking", {"active": False, "step": "step-reporter"})
+    # Fast path: both lattice and beam were supplied as files, so the LLM
+    # never framed the run — build a deterministic report from run state
+    # instead of pretending to summarize prose we don't have.
+    deterministic = run.lattice_file_path is not None and run.beam_file_path is not None
+    if deterministic:
+        try:
+            output = build_deterministic_report(
+                requirements=run.confirmed_requirements,
+                lattice=run.lattice_design,
+                simulation=run.simulation_result,
+                optimization=run.optimization_result,
+                tuned_simulation=run.tuned_simulation,
+                lattice_file_path=run.lattice_file_path,
+                beam_file_path=run.beam_file_path,
+                chromaticity=run.tuned_chromaticity or run.chromaticity,
+            )
+        except Exception as exc:
+            run.push("step", {"step": "step-reporter", "status": "error"})
+            run.push("report_error", {"message": str(exc)})
+            return
+    else:
+        run.push("thinking", {"active": True, "step": "step-reporter"})
+        try:
+            config = resolve_report_llm_config()
+            output = generate_report(
+                requirements=run.confirmed_requirements,
+                lattice=run.lattice_design,
+                simulation=run.simulation_result,
+                optimization=run.optimization_result,
+                tuned_simulation=run.tuned_simulation,
+                config=config,
+                sparse_verdict=run.sparse_verdict,
+                chromaticity=run.tuned_chromaticity or run.chromaticity,
+            )
+        except Exception as exc:
+            run.push("step", {"step": "step-reporter", "status": "error"})
+            run.push("report_error", {"message": str(exc)})
+            return
+        finally:
+            run.push("thinking", {"active": False, "step": "step-reporter"})
     run.report_name = output.name
     _save_artifact(run, "report.json", output.model_dump(mode="json"))
     _save_artifact(run, "report.md", output.report)
-    run.push("step", {"step": "step-reporter", "status": "done"})
+    run.push(
+        "step",
+        {"step": "step-reporter", "status": "done", "deterministic": deterministic},
+    )
     run.push("section", {"id": "sec-results"})
-    run.push("report", output.model_dump(mode="json"))
+    payload = output.model_dump(mode="json")
+    if deterministic:
+        payload["deterministic"] = True
+    run.push("report", payload)
 
 
 class _NoCacheStatic(StaticFiles):

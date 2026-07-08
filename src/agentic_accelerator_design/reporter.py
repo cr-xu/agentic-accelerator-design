@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Callable
 from typing import Any
 
@@ -256,6 +257,189 @@ def _build_sparse_verdict_prompt(
                 "(lattice is unstable). Treat as infeasible."
             )
     return "\n\n".join(parts)
+
+
+def build_deterministic_report(
+    requirements: ParsedRequirements,
+    lattice: LatticeDesign,
+    simulation: SimulationResult,
+    optimization: OptimizationResult | None,
+    tuned_simulation: SimulationResult | None,
+    lattice_file_path: str | None,
+    beam_file_path: str | None,
+    chromaticity: Chromaticity | None = None,
+) -> ReportOutput:
+    """Assemble a ReportOutput from run state without invoking an LLM.
+
+    Used by the optimization-only fast path (both lattice and beam files
+    supplied): the natural-language framing that generate_report produces
+    is not available, so we render the facts — what was optimized, initial
+    vs tuned Twiss, per-objective residuals, chromaticity if computed — as
+    stable markdown. Same ReportOutput shape as the LLM path so report.json
+    / the frontend 'report' SSE handler / past-runs replay all keep working.
+    """
+    name = _deterministic_report_name(lattice_file_path, beam_file_path)
+    body = _deterministic_report_body(
+        requirements,
+        lattice,
+        simulation,
+        optimization,
+        tuned_simulation,
+        lattice_file_path,
+        beam_file_path,
+        chromaticity,
+    )
+    return ReportOutput(name=name, report=body)
+
+
+def _deterministic_report_name(
+    lattice_file_path: str | None, beam_file_path: str | None
+) -> str:
+    if lattice_file_path and beam_file_path:
+        # Budget: 80 char cap on ReportOutput.name — keep the two basenames
+        # legible even when the caller passed absolute HPC paths.
+        lat = os.path.basename(lattice_file_path)
+        beam = os.path.basename(beam_file_path)
+        candidate = f"Optimized {lat} vs {beam}"
+        if len(candidate) <= 80:
+            return candidate
+        # Split the budget between the two names; leave room for "Optimized … vs …".
+        room = 80 - len("Optimized  vs ")
+        each = max(6, room // 2)
+        return f"Optimized {_truncate(lat, each)} vs {_truncate(beam, each)}"
+    if lattice_file_path:
+        return _truncate(f"Optimized {os.path.basename(lattice_file_path)}", 80)
+    if beam_file_path:
+        return _truncate(
+            f"Optimized user lattice vs {os.path.basename(beam_file_path)}", 80
+        )
+    return "Optimized user-supplied lattice"
+
+
+def _truncate(s: str, limit: int) -> str:
+    if len(s) <= limit:
+        return s
+    if limit <= 1:
+        return s[:limit]
+    return s[: limit - 1] + "…"
+
+
+def _deterministic_report_body(
+    requirements: ParsedRequirements,
+    lattice: LatticeDesign,
+    simulation: SimulationResult,
+    optimization: OptimizationResult | None,
+    tuned_simulation: SimulationResult | None,
+    lattice_file_path: str | None,
+    beam_file_path: str | None,
+    chromaticity: Chromaticity | None,
+) -> str:
+    lines: list[str] = []
+    lat = os.path.basename(lattice_file_path) if lattice_file_path else "user lattice"
+    beam = os.path.basename(beam_file_path) if beam_file_path else "user beam"
+    lines.append(
+        f"Optimized user-supplied lattice `{lat}` against beam `{beam}` "
+        "using Bayesian optimization; no LLM was invoked on this run."
+    )
+    lines.append("")
+    lines.append(f"**Goal:** {requirements.goal}")
+
+    if requirements.objectives:
+        lines.append("")
+        lines.append("## Objectives")
+        for obj in requirements.objectives:
+            lines.append(f"- {obj}")
+
+    kinds = _lattice_summary(lattice)
+    if kinds:
+        lines.append("")
+        lines.append("## Lattice")
+        lines.append(f"{len(lattice.elements)} elements: {kinds}.")
+
+    if optimization is not None:
+        lines.append("")
+        lines.append("## Optimization")
+        init_v = _fmt_float(optimization.initial_loss)
+        best_v = _fmt_float(optimization.best_loss)
+        lines.append(
+            f"{optimization.total_iterations} evaluations; "
+            f"loss {init_v} → {best_v} (L∞ to ideal-zero)."
+        )
+        residuals = _per_objective_residuals(optimization)
+        if residuals:
+            lines.append("")
+            lines.append("| objective | initial | recommended |")
+            lines.append("| --- | ---: | ---: |")
+            lines.extend(residuals)
+
+    twiss_rows = _twiss_rows(simulation, tuned_simulation)
+    if twiss_rows:
+        lines.append("")
+        lines.append("## Twiss at exit")
+        lines.append("| metric | initial | tuned |")
+        lines.append("| --- | ---: | ---: |")
+        lines.extend(twiss_rows)
+
+    if chromaticity is not None:
+        lines.append("")
+        lines.append("## Chromaticity")
+        if chromaticity.well_defined:
+            lines.append(
+                f"ξ_x = {chromaticity.xi_x:+.3g}, ξ_y = {chromaticity.xi_y:+.3g}."
+            )
+        else:
+            lines.append("Undefined — Twiss propagation failed (lattice unstable).")
+
+    return "\n".join(lines).strip() + "\n"
+
+
+def _lattice_summary(lattice: LatticeDesign) -> str:
+    counts: dict[str, int] = {}
+    for el in lattice.elements:
+        counts[el.kind] = counts.get(el.kind, 0) + 1
+    return ", ".join(f"{n}× {k}" for k, n in counts.items())
+
+
+def _fmt_float(x: float | None) -> str:
+    return "n/a" if x is None else f"{x:.3g}"
+
+
+def _per_objective_residuals(optimization: OptimizationResult) -> list[str]:
+    if not (optimization.initial_losses and optimization.best_losses):
+        return []
+    rows: list[str] = []
+    for name in optimization.objective_names:
+        init_v = optimization.initial_losses.get(name)
+        best_v = optimization.best_losses.get(name)
+        if init_v is None or best_v is None:
+            continue
+        rows.append(f"| {name} | {init_v:.3g} | {best_v:.3g} |")
+    return rows
+
+
+def _twiss_rows(
+    simulation: SimulationResult, tuned_simulation: SimulationResult | None
+) -> list[str]:
+    if tuned_simulation is None:
+        return []
+    initial = simulation.outgoing
+    tuned = tuned_simulation.outgoing
+    metrics = [
+        ("β_x [m]", initial.beta_x_m, tuned.beta_x_m),
+        ("β_y [m]", initial.beta_y_m, tuned.beta_y_m),
+        ("α_x", initial.alpha_x, tuned.alpha_x),
+        ("α_y", initial.alpha_y, tuned.alpha_y),
+        ("η_x [m]", initial.dispersion_x_m, tuned.dispersion_x_m),
+        ("η_y [m]", initial.dispersion_y_m, tuned.dispersion_y_m),
+    ]
+    rows: list[str] = []
+    for label, init_v, tuned_v in metrics:
+        # Suppress rows that didn't move — a dispersion row of 0 → 0 is noise
+        # in a report about what the optimizer actually did.
+        if abs(init_v) < 1e-9 and abs(tuned_v) < 1e-9:
+            continue
+        rows.append(f"| {label} | {init_v:.3g} | {tuned_v:.3g} |")
+    return rows
 
 
 def _load_litellm_completion() -> CompletionClient:

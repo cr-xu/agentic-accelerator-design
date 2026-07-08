@@ -18,6 +18,7 @@ from agentic_accelerator_design.models import (
     TwissPoint,
 )
 from agentic_accelerator_design.reporter import (
+    build_deterministic_report,
     generate_report,
     judge_sparse_eval,
 )
@@ -334,3 +335,81 @@ def test_judge_sparse_eval_marks_unstable_cell_in_prompt():
 
     user_msg = captured["messages"][1]["content"]
     assert "undefined" in user_msg or "unstable" in user_msg
+
+
+def _tuned_twiss():
+    return TwissPoint(
+        s_m=1.0,
+        beta_x_m=3.0,
+        alpha_x=0.1,
+        beta_y_m=3.0,
+        alpha_y=-0.1,
+        sigma_x_m=0.0,
+        sigma_y_m=0.0,
+        energy_eV=1.0e9,
+    )
+
+
+def test_build_deterministic_report_stable_shape():
+    requirements, lattice, sim, opt = _v2_inputs()
+    tuned_sim = SimulationResult(
+        status="ok",
+        incoming=sim.incoming,
+        outgoing=_tuned_twiss(),
+        per_element=[sim.incoming, _tuned_twiss()],
+        total_length_m=1.0,
+    )
+    # Per-objective residuals require both dicts + objective_names populated.
+    opt_with_residuals = opt.model_copy(
+        update={
+            "objective_names": ["beta_x_final", "beta_y_final"],
+            "initial_losses": {"beta_x_final": 7.0, "beta_y_final": 7.0},
+            "best_losses": {"beta_x_final": 0.0, "beta_y_final": 0.0},
+        }
+    )
+
+    output = build_deterministic_report(
+        requirements=requirements,
+        lattice=lattice,
+        simulation=sim,
+        optimization=opt_with_residuals,
+        tuned_simulation=tuned_sim,
+        lattice_file_path="/hpc/runs/user.lte",
+        beam_file_path="/hpc/runs/user_beam.pkl",
+    )
+
+    assert 1 <= len(output.name) <= 80
+    assert "user.lte" in output.name
+    assert "user_beam.pkl" in output.name
+    body = output.report
+    # Prose must not lie about LLM involvement.
+    assert "no LLM was invoked" in body
+    # Objectives, lattice summary, optimization + Twiss tables all present.
+    assert "## Objectives" in body
+    assert "match beta_x = 3.0 m and beta_y = 3.0 m" in body
+    assert "## Lattice" in body
+    assert "1× quadrupole" in body
+    assert "## Optimization" in body
+    assert "10 evaluations" in body
+    assert "beta_x_final" in body
+    assert "## Twiss at exit" in body
+    assert "β_x [m]" in body
+
+
+def test_build_deterministic_report_truncates_long_paths_within_name_limit():
+    requirements, lattice, sim, opt = _v2_inputs()
+    long_lat = "extremely_long_lattice_filename_that_exceeds_the_budget.lte"
+    long_beam = "another_very_long_beam_distribution_filename.pkl"
+
+    output = build_deterministic_report(
+        requirements=requirements,
+        lattice=lattice,
+        simulation=sim,
+        optimization=None,
+        tuned_simulation=None,
+        lattice_file_path=f"/tmp/{long_lat}",
+        beam_file_path=f"/tmp/{long_beam}",
+    )
+
+    assert len(output.name) <= 80
+    assert output.name.startswith("Optimized ")

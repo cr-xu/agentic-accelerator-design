@@ -68,6 +68,20 @@ def test_design_from_lattice_file_populates_run_lattice_from_parsed_lte(
     # Artifact was written.
     assert (tmp_path / run.run_id / "lattice.json").exists()
 
+    # Wire tells the truth: no `running` / `done` for the planner step —
+    # a single `skipped` emit with a reason and the source path. UI keys
+    # its grey-out on this.
+    planner_events = [
+        e["data"]
+        for e in run._history
+        if e.get("event") == "step" and e["data"].get("step") == "step-planner"
+    ]
+    assert len(planner_events) == 1
+    evt = planner_events[0]
+    assert evt["status"] == "skipped"
+    assert evt["reason"] == "lattice supplied by file"
+    assert evt["path"] == run.lattice_file_path
+
 
 def test_design_from_lattice_file_runs_simulation_and_sparse_eval(
     tmp_path, monkeypatch
