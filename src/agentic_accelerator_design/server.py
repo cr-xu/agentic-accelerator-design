@@ -538,6 +538,7 @@ def _populate_typed_objectives(run: Run) -> None:
     inside sparse-eval and again during the real optimization) don't re-fire
     the LLM transform on every iteration."""
     assert run.confirmed_requirements is not None
+    deterministic = True
     try:
         config = resolve_report_llm_config()
     except Exception:
@@ -547,8 +548,24 @@ def _populate_typed_objectives(run: Run) -> None:
         # back on LLM errors, but config-resolution errors happen first and
         # must degrade the same way.
         run.typed_objectives = transform_objectives_regex(run.confirmed_requirements)
-        return
-    run.typed_objectives = transform_objectives(run.confirmed_requirements, config)
+    else:
+        run.typed_objectives = transform_objectives(run.confirmed_requirements, config)
+        # transform_objectives is opaque about whether the LLM path or the
+        # internal fallback produced the result; if the user's objectives are
+        # non-empty the LLM path was attempted, so flag the event accordingly.
+        # (An LLM outage still yields typed_objectives via the fallback — the
+        # deterministic flag isn't a hard "LLM succeeded" guarantee, just a
+        # best-effort signal for the frontend.)
+        if any(text.strip() for text in run.confirmed_requirements.objectives):
+            deterministic = False
+    run.push(
+        "step",
+        {
+            "step": "step-objectives",
+            "status": "done",
+            "deterministic": deterministic,
+        },
+    )
 
 
 def _guard_incoming_beam(run: Run) -> bool:
