@@ -747,6 +747,15 @@ def run_optimization(
                 "Optimization requires `xopt`; run `uv sync`."
             ) from exc
 
+        # xopt / botorch tensor math needs float64. xopt's package __init__
+        # flips the default dtype at import time, so the FIRST run in a
+        # process gets float64 "for free"; the finally-clause below then
+        # restores the pre-import float32 and every subsequent run silently
+        # regresses to float32. Under float32 the diverging-lattice
+        # infeasibility test flips 'failed' → 'ok'. Pin float64 here so
+        # every call is order-independent.
+        torch.set_default_dtype(torch.float64)
+
         vocs = VOCS(**problem_to_xopt_vocs(problem))
         if problem.single_objective_fallback:
             xopt = _build_single_objective_xopt(
