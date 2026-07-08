@@ -24,15 +24,17 @@ from agentic_accelerator_design.models import (
     VocsVariable,
     resolved_beam,
 )
-from agentic_accelerator_design.optimization import (
-    _ChromaticityMatch,
-    _compress_for_gp,
-    _MinimizeFinalBeta,
+from agentic_accelerator_design.objectives_transform import (
+    ChromaticityMatch,
+    MinimizeFinalBeta,
+    TwissMatch,
     _parse_objective_text,
-    _TwissMatch,
+    transform_objectives_regex,
+)
+from agentic_accelerator_design.optimization import (
+    _compress_for_gp,
     apply_parameters,
     build_optimization_problem,
-    derive_bo_objectives,
     evaluate_objectives,
     pick_recommended_point,
     problem_to_xopt_vocs,
@@ -81,7 +83,7 @@ def _two_quad_lattice() -> LatticeDesign:
 
 
 def _requirements(*, objectives: list[str] | None = None) -> ParsedRequirements:
-    """Free-text objectives — the derive_bo_objectives regex maps them to
+    """Free-text objectives — the transform_objectives_regex regex maps them to
     typed BO objectives inside optimization.py."""
     return ParsedRequirements(
         goal="test",
@@ -107,7 +109,7 @@ def _twiss(
 
 
 # ---------------------------------------------------------------------------
-# derive_bo_objectives — the important-validation transformation boundary
+# transform_objectives_regex — the important-validation transformation boundary
 # from loose free-text objectives to typed BO objectives.
 # ---------------------------------------------------------------------------
 
@@ -115,7 +117,7 @@ def _twiss(
 def test_parse_objective_text_extracts_single_beta():
     parsed = _parse_objective_text("match beta_x = 3.0 m at exit")
     assert len(parsed) == 1
-    assert isinstance(parsed[0], _TwissMatch)
+    assert isinstance(parsed[0], TwissMatch)
     assert parsed[0].beta_x_m == 3.0
 
 
@@ -123,7 +125,7 @@ def test_parse_objective_text_extracts_multiple_twiss_fields_from_one_string():
     parsed = _parse_objective_text(
         "match beta_x = 3.0 m, beta_y = 5.0 m, alpha_x = 0.5, alpha_y = -0.2"
     )
-    twiss = next(o for o in parsed if isinstance(o, _TwissMatch))
+    twiss = next(o for o in parsed if isinstance(o, TwissMatch))
     assert twiss.beta_x_m == 3.0
     assert twiss.beta_y_m == 5.0
     assert twiss.alpha_x == 0.5
@@ -132,7 +134,7 @@ def test_parse_objective_text_extracts_multiple_twiss_fields_from_one_string():
 
 def test_parse_objective_text_extracts_chromaticity_with_explicit_value():
     parsed = _parse_objective_text("set chromaticity_x = -1.5 and chromaticity_y = 2.0")
-    chrom = next(o for o in parsed if isinstance(o, _ChromaticityMatch))
+    chrom = next(o for o in parsed if isinstance(o, ChromaticityMatch))
     assert chrom.chromaticity_x == -1.5
     assert chrom.chromaticity_y == 2.0
 
@@ -140,7 +142,7 @@ def test_parse_objective_text_extracts_chromaticity_with_explicit_value():
 def test_parse_objective_text_defaults_chromaticity_to_zero_without_value():
     """'correct chromaticity' → both planes to 0 (full correction)."""
     parsed = _parse_objective_text("correct chromaticity")
-    chrom = next(o for o in parsed if isinstance(o, _ChromaticityMatch))
+    chrom = next(o for o in parsed if isinstance(o, ChromaticityMatch))
     assert chrom.chromaticity_x == 0.0
     assert chrom.chromaticity_y == 0.0
 
@@ -151,34 +153,34 @@ def test_parse_objective_text_returns_empty_when_nothing_recognized():
     assert _parse_objective_text("keep the beam collimated") == []
 
 
-def test_derive_bo_objectives_falls_back_to_minimize_final_beta_when_empty():
+def test_transform_objectives_regex_falls_back_to_minimize_final_beta_when_empty():
     req = _requirements()
-    typed = derive_bo_objectives(req)
-    assert any(isinstance(o, _MinimizeFinalBeta) for o in typed)
+    typed = transform_objectives_regex(req)
+    assert any(isinstance(o, MinimizeFinalBeta) for o in typed)
 
 
-def test_derive_bo_objectives_records_unrecognized_text_as_free_text():
+def test_transform_objectives_regex_records_unrecognized_text_as_free_text():
     """Free-text objectives that don't match any pattern must not silently
     vanish — they're preserved so the LLM judge/reporter can see the user's
     stated intent even when the executor can't score it."""
     req = _requirements(objectives=["survive the whole beamline without loss"])
-    typed = derive_bo_objectives(req)
+    typed = transform_objectives_regex(req)
     assert any(
         getattr(o, "description", None) == "survive the whole beamline without loss"
         for o in typed
     )
 
 
-def test_derive_bo_objectives_maps_beta_and_chromaticity_from_loose_text():
+def test_transform_objectives_regex_maps_beta_and_chromaticity_from_loose_text():
     req = _requirements(
         objectives=[
             "match beta_x = 3.0 m at exit",
             "correct chromaticity_x = 0.0",
         ]
     )
-    typed = derive_bo_objectives(req)
-    twiss = [o for o in typed if isinstance(o, _TwissMatch)]
-    chrom = [o for o in typed if isinstance(o, _ChromaticityMatch)]
+    typed = transform_objectives_regex(req)
+    twiss = [o for o in typed if isinstance(o, TwissMatch)]
+    chrom = [o for o in typed if isinstance(o, ChromaticityMatch)]
     assert len(twiss) == 1 and twiss[0].beta_x_m == 3.0
     assert len(chrom) == 1 and chrom[0].chromaticity_x == 0.0
 
@@ -254,8 +256,8 @@ def test_build_optimization_problem_falls_back_when_no_target():
 
 def test_build_optimization_problem_falls_back_when_objective_text_is_unrecognized():
     """Free text the transformation regex can't parse becomes a
-    _FreeTextObjective (no BO objective). The safety net at the end of
-    derive_bo_objectives injects _MinimizeFinalBeta so the run still has
+    FreeTextObjective (no BO objective). The safety net at the end of
+    transform_objectives_regex injects MinimizeFinalBeta so the run still has
     something to optimize."""
     lattice = _two_quad_lattice()
 

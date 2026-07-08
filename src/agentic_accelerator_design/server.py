@@ -46,12 +46,14 @@ from .models import (
     VocsVariable,
     resolved_beam,
 )
+from .objectives_transform import (
+    ChromaticityMatch,
+    TwissMatch,
+    transform_objectives_regex,
+)
 from .optimization import (
-    _ChromaticityMatch,
-    _TwissMatch,
     apply_parameters,
     build_optimization_problem,
-    derive_bo_objectives,
     prune_nondispersive_sextupoles,
     run_optimization,
     split_budget,
@@ -503,7 +505,7 @@ def _apply_user_objectives(run: Run) -> None:
     """Overwrite parsed objectives with the user's VOCS declaration.
 
     Called after _design_loop succeeds so it also overrides whatever the
-    lattice-file bypass carried through from the prompt. derive_bo_objectives
+    lattice-file bypass carried through from the prompt. transform_objectives_regex
     re-runs the next time build_optimization_problem is called, so no
     other code needs to be aware.
     """
@@ -644,9 +646,9 @@ def _evaluate_run_quality(run: "Run", error: str | None) -> tuple[str, str]:
     tuned_out = run.tuned_simulation.outgoing if run.tuned_simulation else None
     misses: list[str] = []
     if run.confirmed_requirements is not None and tuned_out is not None:
-        bo_objectives = derive_bo_objectives(run.confirmed_requirements)
+        bo_objectives = transform_objectives_regex(run.confirmed_requirements)
         for obj in bo_objectives:
-            if isinstance(obj, _TwissMatch):
+            if isinstance(obj, TwissMatch):
                 if (
                     obj.beta_x_m is not None
                     and abs(tuned_out.beta_x_m - obj.beta_x_m)
@@ -682,7 +684,7 @@ def _evaluate_run_quality(run: "Run", error: str | None) -> tuple[str, str]:
         chrom = run.tuned_chromaticity
         if chrom is not None and chrom.well_defined:
             for obj in bo_objectives:
-                if not isinstance(obj, _ChromaticityMatch):
+                if not isinstance(obj, ChromaticityMatch):
                     continue
                 if (
                     obj.chromaticity_x is not None
@@ -721,8 +723,8 @@ def _evaluate_run_quality(run: "Run", error: str | None) -> tuple[str, str]:
     # check against; treat the "no scoreable target" case as an
     # unqualified OK — the BO improvement is the only signal we have.
     has_scoreable = run.confirmed_requirements is not None and any(
-        isinstance(o, (_TwissMatch, _ChromaticityMatch))
-        for o in derive_bo_objectives(run.confirmed_requirements)
+        isinstance(o, (TwissMatch, ChromaticityMatch))
+        for o in transform_objectives_regex(run.confirmed_requirements)
     )
     if not has_scoreable:
         return (
@@ -1319,8 +1321,8 @@ def _maybe_compute_chromaticity(run: Run) -> Chromaticity | None:
     assert run.confirmed_requirements is not None
     assert run.lattice_design is not None
     has_chrom_target = any(
-        isinstance(o, _ChromaticityMatch)
-        for o in derive_bo_objectives(run.confirmed_requirements)
+        isinstance(o, ChromaticityMatch)
+        for o in transform_objectives_regex(run.confirmed_requirements)
     )
     has_sext = any(el.kind == "sextupole" for el in run.lattice_design.elements)
     if not has_chrom_target and not has_sext:
@@ -1577,8 +1579,8 @@ def _maybe_compute_chromaticity_on(
 ) -> Chromaticity | None:
     assert run.confirmed_requirements is not None
     has_chrom_target = any(
-        isinstance(o, _ChromaticityMatch)
-        for o in derive_bo_objectives(run.confirmed_requirements)
+        isinstance(o, ChromaticityMatch)
+        for o in transform_objectives_regex(run.confirmed_requirements)
     )
     has_sext = any(el.kind == "sextupole" for el in lattice.elements)
     if not has_chrom_target and not has_sext:
