@@ -569,3 +569,129 @@ class VerificationPlan(BaseModel):
     verifier_backend: str
     stage_label: str = "post-optimization"
     reason: str = "default policy for this run mode"
+
+
+# ---------------------------------------------------------------------------
+# Multi-stage orchestration
+# ---------------------------------------------------------------------------
+# StagePlan is an ordered list of StageSpec entries; the orchestrator walks
+# it sequentially, feeding stage N's tuned lattice into stage N+1. Each
+# StageSpec carves out a subset of the run's typed objectives (by index into
+# run.typed_objectives) and optionally a subset of variables to tune;
+# StageResult records what one stage produced; StageMemory threads frozen
+# variable values across stages so stage N+1's optimizer doesn't re-tune
+# knobs stage N already locked in.
+#
+# Deliberate shape notes:
+# - StageSpec.objectives is a list of INDICES into the run's typed_objectives
+#   list, not the objectives themselves. Loose-text subset checks against
+#   LLM-generated content are fragile; indices make ordering + partitioning
+#   unambiguous. The orchestrator resolves them on demand.
+# - StageSpec.starting_lattice_from names a PRIOR stage's id whose tuned
+#   lattice this stage starts from. None means "reset to run.lattice_design"
+#   (the run's initial lattice); on the first stage None is the only valid
+#   value. Forward references are rejected by StagePlan's validator.
+# - StageMemory.frozen is a name→value map, not just names, so the
+#   orchestrator's apply_parameters call has concrete values to seed with;
+#   frozen_by_stage records which stage originated each value.
+
+
+class StageSpec(BaseModel):
+    """One optimization stage in an ordered StagePlan."""
+
+    id: str = Field(pattern=r"^[a-z][a-z0-9-]*$", max_length=64)
+    description: str = ""
+    # Indices into the run's typed_objectives list. Non-empty: a stage with
+    # no objectives has nothing to optimize.
+    objectives: list[int] = Field(min_length=1)
+    # Optional variable-name filters. Both empty (default) tunes every
+    # variable build_optimization_problem produces. Include is intersection
+    # with derived variables; exclude is set-subtract. Commit 6 wires these
+    # into build_optimization_problem — they're inert until then.
+    variables_include: list[str] = Field(default_factory=list)
+    variables_exclude: list[str] = Field(default_factory=list)
+    # Prior stage id whose tuned lattice this stage's optimizer starts from.
+    # None on a non-first stage means "reset to run.lattice_design"; on the
+    # first stage None is the only valid value. Forward references
+    # (referencing a stage that comes later) are rejected by StagePlan.
+    starting_lattice_from: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_dedup_and_disjoint(self) -> "StageSpec":
+        for label, xs in (
+            ("objectives", self.objectives),
+            ("variables_include", self.variables_include),
+            ("variables_exclude", self.variables_exclude),
+        ):
+            if len(set(xs)) != len(xs):
+                raise ValueError(f"{label} must be unique within a stage")
+        overlap = set(self.variables_include) & set(self.variables_exclude)
+        if overlap:
+            raise ValueError(
+                "variables_include and variables_exclude must be disjoint "
+                f"(overlap: {sorted(overlap)})"
+            )
+        return self
+
+
+class StagePlan(BaseModel):
+    """Ordered list of StageSpec + metadata about how the plan was derived.
+
+    ``derivation="one_per_objective"`` is the deterministic default; ``"llm"``
+    is reserved for the multi-stage LLM planner that lands in a later step.
+    """
+
+    derivation: Literal["one_per_objective", "llm"] = "one_per_objective"
+    stages: list[StageSpec] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _validate_ids_and_lattice_refs(self) -> "StagePlan":
+        seen: set[str] = set()
+        for stage in self.stages:
+            if stage.id in seen:
+                raise ValueError(f"duplicate stage id: {stage.id!r}")
+            seen.add(stage.id)
+        for i, stage in enumerate(self.stages):
+            if stage.starting_lattice_from is None:
+                continue
+            prior_ids = {s.id for s in self.stages[:i]}
+            if stage.starting_lattice_from not in prior_ids:
+                raise ValueError(
+                    f"stage {stage.id!r} starting_lattice_from="
+                    f"{stage.starting_lattice_from!r} does not reference a "
+                    "prior stage"
+                )
+        return self
+
+
+class StageResult(BaseModel):
+    """What one stage produced. ``error`` is required iff ``status='failed'``."""
+
+    stage_id: str
+    status: Literal["ok", "failed", "skipped"]
+    optimization_result: OptimizationResult | None = None
+    tuned_lattice: LatticeDesign | None = None
+    simulation_result: SimulationResult | None = None
+    error: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_error_iff_failed(self) -> "StageResult":
+        if self.status == "failed" and not self.error:
+            raise ValueError("status='failed' requires a non-empty error message")
+        if self.status != "failed" and self.error is not None:
+            raise ValueError("error may only be set when status='failed'")
+        return self
+
+
+class StageMemory(BaseModel):
+    """Cross-stage state threaded through run_stage_plan.
+
+    ``frozen`` maps variable name → value locked by an earlier stage; the
+    orchestrator seeds later stages' lattices with these via apply_parameters
+    and (in commit 6) excludes them from the optimizer search space.
+    ``frozen_by_stage`` records which stage originated each frozen value.
+    """
+
+    completed_stages: list[StageResult] = Field(default_factory=list)
+    frozen: dict[str, float] = Field(default_factory=dict)
+    frozen_by_stage: dict[str, str] = Field(default_factory=dict)

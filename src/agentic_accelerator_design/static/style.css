@@ -76,6 +76,24 @@ header {
 .pipe-step.done    { color: var(--green); border-color: var(--green); }
 .pipe-step.error   { color: var(--red); border-color: var(--red); }
 .pipe-step.warning { color: var(--yellow); border-color: var(--yellow); }
+/* LLM-in-flight indicator injected into the pipe-step pill by
+   showThinkingFor: a spinning circle and a rotating verb ("Thinking",
+   "Pondering", …) so the user can see which step is working. Cleared
+   by clearThinkingPlaceholders when the LLM returns. */
+.pipe-step.thinking { color: var(--blue); border-color: var(--blue); }
+.pipe-thinking {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: 8px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.pipe-thinking .spinner {
+  width: 10px;
+  height: 10px;
+  border-width: 1.5px;
+}
 /* Fast path: user uploaded the input for this step, so the LLM was skipped. */
 .pipe-step.skipped { color: var(--text-muted); border-color: var(--text-muted); border-style: dashed; }
 .pipe-arrow { color: var(--border); font-size: 12px; }
@@ -1042,3 +1060,54 @@ circle.opt-plot-dot    { fill: var(--text-muted); opacity: .55; }
 .pareto-table td.pareto-idx, .pareto-table th:first-child { text-align: left; font-variant-numeric: tabular-nums; }
 .pareto-row-recommended { background: var(--yellow-lt); }
 .pareto-row-recommended td { font-weight: 600; }
+
+/* -- Stage accordion (step 3 commit 5) -------------------------------- */
+.stage-accordion { display: flex; flex-direction: column; gap: 8px; }
+.stage-card {
+  border: 1px solid var(--bg);
+  border-radius: 6px;
+  background: var(--card-bg, #1a1d24);
+  overflow: hidden;
+}
+.stage-card-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 12px;
+  cursor: pointer;
+  user-select: none;
+  background: rgba(255, 255, 255, 0.02);
+}
+.stage-card-header:hover { background: rgba(255, 255, 255, 0.04); }
+.stage-card-id {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  color: var(--text-muted);
+  min-width: 60px;
+}
+.stage-card-desc { flex: 1; }
+.stage-card-status {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 2px 8px;
+  border-radius: 10px;
+  font-weight: 600;
+}
+.stage-card-status.running { background: var(--yellow-lt); color: var(--yellow); }
+.stage-card-status.done    { background: rgba(0, 200, 100, 0.15); color: #6ee7a3; }
+.stage-card-status.error   { background: rgba(220, 60, 60, 0.15); color: #ff8080; }
+.stage-card-status.skipped { color: var(--text-muted); border: 1px dashed var(--text-muted); }
+.stage-card-body {
+  padding: 12px;
+  border-top: 1px solid var(--bg);
+  font-size: 12px;
+}
+.stage-card-body.hidden { display: none; }
+.stage-metric-row {
+  display: flex;
+  justify-content: space-between;
+  padding: 3px 0;
+  font-variant-numeric: tabular-nums;
+}
+.stage-metric-row span:first-child { color: var(--text-muted); }

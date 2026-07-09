@@ -15,6 +15,11 @@ const state = {
   sparseVerdict: null,
   retryHistory: [],
   winnerAttemptIndex: null,
+  // Multi-stage orchestrator (step 3 commit 5). stages is a map
+  // stage_id → {spec, status, result, iterations}. Legacy runs
+  // (no stage_ids) leave this empty and sec-stages stays hidden.
+  stages: {},
+  stageOrder: [],
 };
 
 const STEPS = [
@@ -35,7 +40,7 @@ const STEP_TO_SECTION = {
 
 const SECTIONS = [
   'sec-prompt', 'sec-requirements',
-  'sec-preeval', 'sec-retries', 'sec-lattice', 'sec-opt-budget', 'sec-optimization', 'sec-best-solution', 'sec-results',
+  'sec-preeval', 'sec-retries', 'sec-lattice', 'sec-opt-budget', 'sec-stages', 'sec-optimization', 'sec-best-solution', 'sec-results',
 ];
 
 function showSection(id) {
@@ -111,35 +116,48 @@ const STEP_TO_BODY = {
 let _thinkingInterval = null;
 
 function showThinkingFor(step) {
-  const sectionId = STEP_TO_SECTION[step];
-  const bodyId = STEP_TO_BODY[step];
-  if (!sectionId || !bodyId) return;
-  showSection(sectionId);
-  const body = document.getElementById(bodyId);
-  if (!body) return;
-  // Preserve prior attempt's real content (e.g. previous chart) until the next
-  // attempt's data starts streaming in, rather than replacing it with a spinner.
-  const first = body.firstElementChild;
-  const hasRealContent =
-    body.children.length > 0 && !(first && first.classList.contains('thinking-placeholder'));
-  if (hasRealContent) return;
-  body.innerHTML =
-    `<div class="thinking-placeholder"><span class="spinner"></span> <span class="thinking-word">Thinking</span>…</div>`;
+  // Signal LLM activity on the pipeline pill: append a spinning circle
+  // and a rotating verb so the user can see the step is working. The
+  // corresponding section stays hidden until real data arrives so
+  // sec-requirements / sec-results don't flash blank.
+  const pill = document.getElementById(step);
+  if (!pill) return;
+  pill.classList.add('thinking');
+  if (pill.querySelector('.pipe-thinking')) return;
+  const indicator = document.createElement('span');
+  indicator.className = 'pipe-thinking';
+  indicator.innerHTML =
+    '<span class="spinner"></span><span class="thinking-word">Thinking</span>…';
+  pill.appendChild(indicator);
   _cycleThinkingWord();
   if (!_thinkingInterval) _thinkingInterval = setInterval(_cycleThinkingWord, 2500);
 }
 
 function clearThinkingPlaceholders(step) {
-  // Scoped to one step's body so a thinking-off event from one step doesn't
-  // wipe another step's still-active placeholder. Omit `step` to clear all.
+  // Strip the pill-level indicator (spinner + word). Also sweep any
+  // legacy in-body .thinking-placeholder spinners in case anything else
+  // still injects them, so a leftover doesn't linger.
   if (step) {
+    const pill = document.getElementById(step);
+    if (pill) {
+      pill.classList.remove('thinking');
+      pill.querySelectorAll('.pipe-thinking').forEach(el => el.remove());
+    }
     const bodyId = STEP_TO_BODY[step];
     const body = bodyId ? document.getElementById(bodyId) : null;
     if (body) body.querySelectorAll('.thinking-placeholder').forEach(el => el.remove());
   } else {
+    document.querySelectorAll('.pipe-step.thinking').forEach(el => {
+      el.classList.remove('thinking');
+      el.querySelectorAll('.pipe-thinking').forEach(x => x.remove());
+    });
     document.querySelectorAll('.thinking-placeholder').forEach(el => el.remove());
   }
-  if (_thinkingInterval && !document.querySelector('.thinking-placeholder')) {
+  if (
+    _thinkingInterval &&
+    !document.querySelector('.pipe-thinking') &&
+    !document.querySelector('.thinking-placeholder')
+  ) {
     clearInterval(_thinkingInterval);
     _thinkingInterval = null;
   }
@@ -507,6 +525,13 @@ function hydrateFromRun(data) {
   state.lastSimulation = null;
   state.lastBestSolution = null;
   state.lastRequirements = null;
+  state.stages = {};
+  state.stageOrder = [];
+
+  // Populate sec-stages from /api/run's per-stage bundles when this is
+  // a multi-stage past run; legacy runs (synthetic 'legacy' bundle only)
+  // leave sec-stages hidden.
+  hydrateStagesFromRun(data);
 
   const a = data.artifacts || {};
   if (!a.requirements) {
@@ -736,6 +761,8 @@ function resetUI() {
   state.lastSimulation = null;
   state.lastBestSolution = null;
   state.lastRequirements = null;
+  state.stages = {};
+  state.stageOrder = [];
   applyMode();
   STEPS.forEach(stepReset);
   SECTIONS.forEach(s => s === 'sec-prompt' ? showSection(s) : hideSection(s));
@@ -789,13 +816,24 @@ function connectSSE(runId) {
   });
 
   src.addEventListener('section', e => {
-    showSection(JSON.parse(e.data).id);
+    const id = JSON.parse(e.data).id;
+    // sec-requirements and sec-results are populated by dedicated data
+    // events (requirements / report) that show the section AFTER the
+    // form/report content is rendered. Suppress the plain section-show
+    // for those so the card doesn't flash blank while the LLM is still
+    // thinking; other sections open on this event as before.
+    if (id === 'sec-requirements' || id === 'sec-results') return;
+    showSection(id);
   });
 
   src.addEventListener('requirements', e => {
     const reqs = JSON.parse(e.data);
     state.lastRequirements = reqs;
     renderRequirements(reqs);
+    // Reveal the card only after the form has been populated, so the
+    // user sees the parsed content pop in cleanly instead of an empty
+    // section that fills a beat later.
+    showSection('sec-requirements');
     setPromptLocked(false);
     applyMode();
     document.getElementById('btn-edit').classList.add('hidden');
@@ -829,6 +867,10 @@ function connectSSE(runId) {
 
   src.addEventListener('report', e => {
     renderReport(JSON.parse(e.data));
+    // Reveal sec-results only after the report is rendered (the
+    // section event was suppressed above for the same reason as
+    // sec-requirements — no blank flash while the LLM is thinking).
+    showSection('sec-results');
   });
 
   src.addEventListener('report_error', e => {
@@ -836,6 +878,7 @@ function connectSSE(runId) {
     if (body) {
       body.innerHTML = `<div class="sim-error">Report generation failed: ${esc(JSON.parse(e.data).message)}</div>`;
     }
+    showSection('sec-results');
   });
 
   src.addEventListener('budget_pending', e => {
@@ -869,6 +912,55 @@ function connectSSE(runId) {
 
   src.addEventListener('optimization_skipped', e => {
     renderOptimizationSkipped(JSON.parse(e.data).reason);
+  });
+
+  // Multi-stage orchestrator events (step 3 commit 5). Legacy runs never
+  // fire these; sec-stages stays hidden. Multi-stage runs get one card
+  // per stage in the accordion under sec-stages.
+  src.addEventListener('stage_started', e => {
+    const evt = JSON.parse(e.data);
+    upsertStage(evt.stage_id, {
+      spec: evt.payload.spec,
+      status: 'running',
+      index: evt.stage_index,
+      total: evt.total_stages,
+    });
+    showSection('sec-stages');
+    renderStages();
+  });
+
+  src.addEventListener('stage_iter', e => {
+    const evt = JSON.parse(e.data);
+    upsertStage(evt.stage_id, { latestIter: evt.payload });
+    renderStages();
+  });
+
+  src.addEventListener('stage_done', e => {
+    const evt = JSON.parse(e.data);
+    upsertStage(evt.stage_id, {
+      status: 'done',
+      result: evt.payload.result,
+    });
+    renderStages();
+  });
+
+  src.addEventListener('stage_failed', e => {
+    const evt = JSON.parse(e.data);
+    upsertStage(evt.stage_id, {
+      status: 'error',
+      result: evt.payload.result,
+      error: evt.payload.error,
+    });
+    renderStages();
+  });
+
+  src.addEventListener('stage_skipped', e => {
+    const evt = JSON.parse(e.data);
+    upsertStage(evt.stage_id, {
+      status: 'skipped',
+      reason: evt.payload.reason,
+    });
+    renderStages();
   });
 
   src.addEventListener('sparse_eval_iter', e => {
@@ -1471,6 +1563,92 @@ async function submitBudget() {
     btn.disabled = false;
     input.disabled = false;
   }
+}
+
+// ---- Multi-stage accordion (step 3 commit 5) --------------------------
+
+function upsertStage(stageId, patch) {
+  const existing = state.stages[stageId] || {};
+  state.stages[stageId] = { ...existing, ...patch };
+  if (!state.stageOrder.includes(stageId)) state.stageOrder.push(stageId);
+}
+
+function renderStages() {
+  const container = document.getElementById('stages-accordion');
+  if (!container) return;
+  container.innerHTML = '';
+  for (const sid of state.stageOrder) {
+    container.appendChild(renderStageCard(sid, state.stages[sid]));
+  }
+}
+
+function renderStageCard(stageId, stage) {
+  const card = document.createElement('div');
+  card.className = 'stage-card';
+  card.dataset.stageId = stageId;
+  const isRunning = stage.status === 'running';
+
+  const header = document.createElement('div');
+  header.className = 'stage-card-header';
+  const idEl = document.createElement('div');
+  idEl.className = 'stage-card-id';
+  idEl.textContent = stageId;
+  const descEl = document.createElement('div');
+  descEl.className = 'stage-card-desc';
+  descEl.textContent = stage.spec?.description || '';
+  const statusEl = document.createElement('div');
+  statusEl.className = `stage-card-status ${stage.status || ''}`;
+  statusEl.textContent = stage.status || 'pending';
+  header.append(idEl, descEl, statusEl);
+
+  const body = document.createElement('div');
+  body.className = 'stage-card-body' + (isRunning ? '' : ' hidden');
+  const bestLoss = stage.result?.optimization_result?.best_loss;
+  const initialLoss = stage.result?.optimization_result?.initial_loss;
+  const iters = stage.result?.optimization_result?.total_iterations
+    ?? stage.latestIter?.total
+    ?? null;
+  if (initialLoss != null) body.appendChild(row('Initial loss', initialLoss.toExponential(3)));
+  if (bestLoss != null) body.appendChild(row('Best loss', bestLoss.toExponential(3)));
+  if (iters != null) body.appendChild(row('Iterations', String(iters)));
+  if (stage.status === 'skipped' && stage.reason) body.appendChild(row('Skipped', stage.reason));
+  if (stage.status === 'error' && stage.error) body.appendChild(row('Error', stage.error));
+
+  header.addEventListener('click', () => body.classList.toggle('hidden'));
+  card.append(header, body);
+  return card;
+
+  function row(label, value) {
+    const r = document.createElement('div');
+    r.className = 'stage-metric-row';
+    const l = document.createElement('span');
+    l.textContent = label;
+    const v = document.createElement('span');
+    v.textContent = value;
+    r.append(l, v);
+    return r;
+  }
+}
+
+function hydrateStagesFromRun(runData) {
+  // Called by loadRun/renderPastRun when a past-run's /api/run response
+  // includes a non-legacy stages[] bundle. Populates state.stages so
+  // renderStages produces the same accordion for replayed runs.
+  const stages = runData?.stages || [];
+  if (stages.length === 0 || (stages.length === 1 && stages[0].id === 'legacy')) return;
+  state.stages = {};
+  state.stageOrder = [];
+  for (const bundle of stages) {
+    const result = bundle.artifacts?.result || {};
+    const spec = bundle.artifacts?.spec || {};
+    upsertStage(bundle.id, {
+      spec,
+      status: result.status || 'done',
+      result,
+    });
+  }
+  showSection('sec-stages');
+  renderStages();
 }
 
 function renderOptimization({ status, result }) {

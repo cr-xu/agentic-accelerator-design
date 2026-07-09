@@ -188,13 +188,29 @@ def build_optimization_problem(
     requirements: ParsedRequirements,
     user_variables: dict[str, VocsVariable] | None = None,
     typed_objectives: list[TypedObjective] | None = None,
+    include_variables: list[str] | None = None,
+    exclude_variables: list[str] | None = None,
 ) -> OptimizationProblem:
-    """Planner-emitted bounds win; otherwise fall back to a physics-derived range from beam rigidity. When ``user_variables`` is set and non-empty, it REPLACES the auto-derived variables dict — every planner/physics bound is bypassed and only the declared names are tuned. Passing pre-computed ``typed_objectives`` skips the loose→typed transform — the server pre-computes it once per run so the LLM transform doesn't fire on every sparse-eval iteration."""
+    """Planner-emitted bounds win; otherwise fall back to a physics-derived range from beam rigidity. When ``user_variables`` is set and non-empty, it REPLACES the auto-derived variables dict — every planner/physics bound is bypassed and only the declared names are tuned. Passing pre-computed ``typed_objectives`` skips the loose→typed transform — the server pre-computes it once per run so the LLM transform doesn't fire on every sparse-eval iteration. ``include_variables`` (intersection) and ``exclude_variables`` (set-subtract) narrow the derived variables dict — the multi-stage orchestrator uses these to tune only a stage's subset; both empty (default) means "tune everything derived"."""
     beam = resolved_beam(requirements)
     if user_variables:
         variables = _variables_from_user_declaration(lattice, user_variables)
     else:
         variables = _variables_from_lattice(lattice, beam)
+    if include_variables is not None:
+        variables = {k: v for k, v in variables.items() if k in include_variables}
+        if not variables:
+            raise ValueError(
+                f"include_variables={include_variables} removed every derived "
+                "variable; nothing left to tune."
+            )
+    if exclude_variables:
+        variables = {k: v for k, v in variables.items() if k not in exclude_variables}
+        if not variables:
+            raise ValueError(
+                f"exclude_variables={exclude_variables} removed every derived "
+                "variable; nothing left to tune."
+            )
     if not variables:
         raise ValueError(
             "No tunable elements — no field has planner bounds or a physics "

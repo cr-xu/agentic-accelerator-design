@@ -41,6 +41,8 @@ from .models import (
     RetryAttempt,
     SimulationResult,
     SparseVerdict,
+    StagePlan,
+    StageResult,
     VerificationSummary,
     VocsOverride,
     VocsVariable,
@@ -61,6 +63,7 @@ from .optimization import (
     split_budget,
     suggest_budget,
 )
+from .orchestrator import derive_stage_plan, run_stage_plan
 from .parser import parse_requirements
 from .planner import design_lattice_with_constraint_retry
 from .reporter import build_deterministic_report, generate_report, judge_sparse_eval
@@ -148,6 +151,15 @@ class Run:
         # the parser + beam guard, before _design_loop) so the LLM-driven
         # loose→typed transform doesn't re-fire on every Xopt evaluation.
         self.typed_objectives: list[TypedObjective] | None = None
+        # Populated by _stages_step: the derived multi-stage plan (None
+        # when derive_stage_plan can't produce one — e.g. only
+        # FreeTextObjective entries — in which case the legacy single-stage
+        # _optimization_step runs as a fallback). stage_results carries
+        # per-stage outcomes; stage_ids is the flat id list persisted on
+        # result.json so /api/run's read-shim can enumerate stage bundles.
+        self.stage_plan: StagePlan | None = None
+        self.stage_results: list[StageResult] = []
+        self.stage_ids: list[str] = []
         self.budget_event = threading.Event()
         self.budget_value: int | None = None
         self.tuned_lattice: LatticeDesign | None = None
@@ -454,7 +466,41 @@ async def api_run(run_id: str):
         else:
             artifacts[key] = path.read_text()
     result["artifacts"] = artifacts
+    # Dual-emit: return per-stage artifact bundles alongside the flat
+    # ``artifacts`` map. Legacy runs (no ``stage_ids`` key) get a synthetic
+    # ``"legacy"`` stage so the frontend has one code path. Commit 5 does
+    # the JS reshaping; today's frontend ignores the new key silently.
+    result["stages"] = _load_stage_bundles(run_dir, result)
     return result
+
+
+def _load_stage_bundles(run_dir, result_json: dict) -> list[dict]:
+    stage_ids = result_json.get("stage_ids") or []
+    if not stage_ids:
+        # Legacy shape: synthesize one bundle whose artifacts point at the
+        # top-level flat files so the reader has a uniform structure.
+        return [
+            {
+                "id": "legacy",
+                "artifacts": dict(result_json.get("artifacts", {})),
+            }
+        ]
+    bundles: list[dict] = []
+    for sid in stage_ids:
+        stage_dir = run_dir / "stages" / sid
+        if not stage_dir.exists() or not stage_dir.is_dir():
+            continue
+        bundle_artifacts: dict[str, object] = {}
+        for entry in sorted(stage_dir.iterdir()):
+            if not entry.is_file():
+                continue
+            key = entry.stem
+            if entry.suffix == ".json":
+                bundle_artifacts[key] = json.loads(entry.read_text())
+            else:
+                bundle_artifacts[key] = entry.read_text()
+        bundles.append({"id": sid, "artifacts": bundle_artifacts})
+    return bundles
 
 
 def _run_pipeline(run: Run, prefilled: ParsedRequirements | None) -> None:
@@ -497,7 +543,7 @@ def _run_pipeline(run: Run, prefilled: ParsedRequirements | None) -> None:
             if _design_loop(run):
                 _apply_user_objectives(run)
                 if _budget_step(run):
-                    _optimization_step(run)
+                    _stages_step(run)
             _report_step(run)
         run.push("done", {"run_id": run.run_id})
     except Exception as exc:
@@ -630,6 +676,31 @@ def _save_artifact(run: Run, filename: str, payload) -> None:
     run_dir = _runs_dir / run.run_id
     run_dir.mkdir(parents=True, exist_ok=True)
     path = run_dir / filename
+    if isinstance(payload, str):
+        path.write_text(payload)
+    else:
+        path.write_text(json.dumps(payload, indent=2))
+
+
+def _save_stage_artifact(run: Run, stage_id: str, filename: str, payload) -> None:
+    """Write one per-stage artifact under ``runs/<run_id>/stages/<stage_id>/``.
+
+    Rejects ``stage_id`` or ``filename`` containing path-traversal characters
+    (``..``, ``/``, ``\\``) or absolute paths so a mis-formed stage id from
+    an LLM plan (unlikely — StageSpec's validator rules that out — but
+    defensive) can never escape the run directory.
+    """
+    for label, part in (("stage_id", stage_id), ("filename", filename)):
+        if not part:
+            raise ValueError(f"empty {label}")
+        if ".." in part or "/" in part or "\\" in part:
+            raise ValueError(f"{label}={part!r} contains a path-traversal character")
+        if part.startswith((".", "-")) and label == "filename":
+            # Hidden files or option-like names would be surprising here.
+            raise ValueError(f"filename={part!r} may not start with '.' or '-'")
+    stage_dir = _runs_dir / run.run_id / "stages" / stage_id
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    path = stage_dir / filename
     if isinstance(payload, str):
         path.write_text(payload)
     else:
@@ -840,6 +911,11 @@ def _finalize_run(run: Run, error: str | None) -> None:
         "artifacts": artifacts,
         "attempts": len(run.retry_history) + 1,
     }
+    # stage_ids only appears for orchestrator runs — legacy/single-stage
+    # runs omit the key so the read-shim in /api/run correctly falls back
+    # to the synthetic 'legacy' bundle.
+    if run.stage_ids:
+        summary["stage_ids"] = list(run.stage_ids)
     _save_artifact(run, "result.json", summary)
     run.push("result_quality", {"status": status, "reason": quality_reason})
 
@@ -1532,6 +1608,245 @@ def _optimization_step(run: Run) -> None:
         _verification_step(run)
 
 
+def _stages_step(run: Run) -> None:
+    """Multi-stage orchestrator entry: derive a StagePlan and drive each
+    stage in order, feeding tuned lattices forward.
+
+    Falls back to :func:`_optimization_step` when :func:`derive_stage_plan`
+    returns None (no scorable objectives) so the "empty/free-text-only"
+    edge case keeps the single-stage code path.
+
+    Emits the existing outer ``step-optimizer`` running/done frame so the
+    current frontend (which keys off step-optimizer) keeps working
+    unchanged; per-stage ``step-stage-<idx>`` events are also emitted for
+    the accordion UI that lands in commit 5. Terminal-stage artifacts
+    (``optimization.json``, ``optimization_problem.json``) are written at
+    the top level so single-stage runs stay byte-identical to the legacy
+    _optimization_step output.
+    """
+    assert run.confirmed_requirements is not None
+    assert run.lattice_design is not None
+    assert run.typed_objectives is not None
+    assert run.optimization_problem is not None
+    assert run.budget_value is not None
+
+    plan = derive_stage_plan(
+        run.confirmed_requirements,
+        run.typed_objectives,
+        lattice=run.lattice_design,
+    )
+    if plan is None:
+        # No scorable objectives — fall back to the legacy single-stage
+        # path. _optimization_step handles the same "MinimizeFinalBeta
+        # injection" via typed_objectives, so behavior is preserved.
+        _optimization_step(run)
+        return
+
+    run.stage_plan = plan
+    run.stage_ids = [s.id for s in plan.stages]
+    random_n, bayes_n = split_budget(run.budget_value)
+    run.push("step", {"step": "step-optimizer", "status": "running"})
+    run.push("section", {"id": "sec-optimization"})
+    # Persist the plan JSON at top level so past-run replay can enumerate
+    # the stages, and pre-write each stage's spec.json so an early kill
+    # still leaves a discoverable per-stage layout on disk.
+    _save_artifact(run, "stage_plan.json", plan.model_dump(mode="json"))
+    for spec in plan.stages:
+        _save_stage_artifact(run, spec.id, "spec.json", spec.model_dump(mode="json"))
+
+    def _on_event(event: dict) -> None:
+        # Fan out per-stage events over SSE. Frontend accordion (commit 5)
+        # consumes these; today they're harmless dead events for the
+        # current frontend.
+        kind = event["event"]
+        stage_id = event["stage_id"]
+        stage_index = event["stage_index"]
+        payload = event["payload"]
+        if kind == "stage_started":
+            run.push(
+                "step",
+                {
+                    "step": f"step-stage-{stage_index + 1}",
+                    "status": "running",
+                    "stage_id": stage_id,
+                    "spec": payload["spec"],
+                },
+            )
+            # Mirror the current optimization_problem event so existing
+            # sec-optimization renders the per-stage problem too.
+            run.push("stage_started", event)
+        elif kind == "stage_iter":
+            # Forward each iteration under the legacy event name so the
+            # current chart keeps updating; also emit a stage-tagged
+            # event for the accordion.
+            run.push("optimization_iter", payload)
+            run.push("stage_iter", event)
+        elif kind == "stage_done":
+            _save_stage_artifact(run, stage_id, "result.json", payload["result"])
+            run.push(
+                "step",
+                {
+                    "step": f"step-stage-{stage_index + 1}",
+                    "status": "done",
+                    "stage_id": stage_id,
+                },
+            )
+            run.push("stage_done", event)
+        elif kind == "stage_failed":
+            _save_stage_artifact(run, stage_id, "result.json", payload["result"])
+            run.push(
+                "step",
+                {
+                    "step": f"step-stage-{stage_index + 1}",
+                    "status": "error",
+                    "stage_id": stage_id,
+                    "error": event["payload"].get("error", ""),
+                },
+            )
+            run.push("stage_failed", event)
+        elif kind == "stage_skipped":
+            # Skipped stages still land a result.json so the frontend has
+            # something to render in the accordion instead of a hole.
+            _save_stage_artifact(
+                run,
+                stage_id,
+                "result.json",
+                {
+                    "stage_id": stage_id,
+                    "status": "skipped",
+                    "reason": payload.get("reason", ""),
+                },
+            )
+            run.push(
+                "step",
+                {
+                    "step": f"step-stage-{stage_index + 1}",
+                    "status": "skipped",
+                    "stage_id": stage_id,
+                    "reason": event["payload"].get("reason", ""),
+                },
+            )
+            run.push("stage_skipped", event)
+
+    stage_results = run_stage_plan(
+        plan=plan,
+        lattice=run.lattice_design,
+        requirements=run.confirmed_requirements,
+        typed_objectives=run.typed_objectives,
+        on_event=_on_event,
+        stop_event=run.stop_event,
+        random_evaluations=random_n,
+        bayes_evaluations=bayes_n,
+        seed=run.seed,
+        user_variables=run.user_variables,
+    )
+    run.stage_results = stage_results
+
+    # Find the last stage that produced a real OptimizationResult; that
+    # stage's outputs become the top-level artifacts for byte-parity with
+    # the pre-orchestrator flow. Iterate in reverse to skip 'skipped'
+    # tails and land on the last 'ok' or 'failed' stage that has data.
+    terminal: StageResult | None = None
+    for r in reversed(stage_results):
+        if r.optimization_result is not None:
+            terminal = r
+            break
+
+    if terminal is None or terminal.status == "failed":
+        # No stage produced a usable result; surface as optimizer error and
+        # skip best-solution + verification.
+        run.push("step", {"step": "step-optimizer", "status": "error"})
+        if terminal is not None and terminal.optimization_result is not None:
+            run.optimization_result = terminal.optimization_result
+            _save_artifact(
+                run,
+                "optimization.json",
+                terminal.optimization_result.model_dump(mode="json"),
+            )
+            run.push(
+                "optimization", terminal.optimization_result.model_dump(mode="json")
+            )
+        return
+
+    # Success path: terminal has a good OptimizationResult + tuned lattice.
+    # Rebuild the terminal stage's optimization_problem so its VOCS lands
+    # in optimization_problem.json (top-level, byte-parity).
+    stage_objectives = [
+        run.typed_objectives[i]
+        for i in _terminal_stage_spec(plan, terminal.stage_id).objectives
+    ]
+    terminal_starting_lattice = _resolve_terminal_starting_lattice(
+        plan, terminal.stage_id, run.lattice_design, stage_results
+    )
+    try:
+        terminal_problem = build_optimization_problem(
+            terminal_starting_lattice,
+            run.confirmed_requirements,
+            user_variables=run.user_variables,
+            typed_objectives=stage_objectives,
+            include_variables=(
+                _terminal_stage_spec(plan, terminal.stage_id).variables_include or None
+            ),
+            exclude_variables=(
+                _terminal_stage_spec(plan, terminal.stage_id).variables_exclude or None
+            ),
+        )
+        _save_artifact(
+            run, "optimization_problem.json", terminal_problem.model_dump(mode="json")
+        )
+        run.optimization_problem = terminal_problem
+    except ValueError:
+        # Extremely defensive — the stage already ran through this call
+        # once inside the orchestrator, so a raise here would be a race.
+        pass
+
+    run.optimization_result = terminal.optimization_result
+    _save_artifact(
+        run,
+        "optimization.json",
+        terminal.optimization_result.model_dump(mode="json"),
+    )
+    run.push("step", {"step": "step-optimizer", "status": "done"})
+    run.push("optimization", terminal.optimization_result.model_dump(mode="json"))
+
+    if terminal.optimization_result.best_params:
+        _emit_best_solution(
+            run,
+            terminal.optimization_result,
+            lattice=terminal_starting_lattice,
+        )
+        _verification_step(run)
+
+
+def _terminal_stage_spec(plan: StagePlan, stage_id: str):
+    for s in plan.stages:
+        if s.id == stage_id:
+            return s
+    raise KeyError(f"stage id {stage_id!r} not in plan")
+
+
+def _resolve_terminal_starting_lattice(
+    plan: StagePlan,
+    stage_id: str,
+    base_lattice: LatticeDesign,
+    completed: list[StageResult],
+) -> LatticeDesign:
+    """Mirror orchestrator._resolve_starting_lattice for the terminal stage
+    so best_params (indexed against that stage's starting lattice's
+    elements) land on the right magnets when _emit_best_solution's
+    apply_parameters fires."""
+    stage = _terminal_stage_spec(plan, stage_id)
+    if stage.starting_lattice_from is None:
+        return base_lattice
+    for prior in completed:
+        if (
+            prior.stage_id == stage.starting_lattice_from
+            and prior.tuned_lattice is not None
+        ):
+            return prior.tuned_lattice
+    return base_lattice
+
+
 def _verification_step(run: Run) -> None:
     """Re-run the tuned lattice through the verifier backend and emit an event.
 
@@ -1583,11 +1898,26 @@ def _verification_step(run: Run) -> None:
     run.push("step", {"step": "step-verification", "status": step_status})
 
 
-def _emit_best_solution(run: Run, result: OptimizationResult) -> None:
+def _emit_best_solution(
+    run: Run,
+    result: OptimizationResult,
+    *,
+    lattice: LatticeDesign | None = None,
+) -> None:
+    """Re-simulate the tuned lattice from ``result.best_params`` and emit
+    the best-solution SSE event.
+
+    ``lattice`` names the base lattice apply_parameters writes into. The
+    default (None) uses ``run.lattice_design`` — the single-stage legacy
+    behavior. The multi-stage orchestrator passes the terminal stage's
+    starting lattice here so best_params (which are indexed against that
+    lattice's elements) land on the right magnets.
+    """
     assert run.lattice_design is not None
     assert run.confirmed_requirements is not None
+    base = lattice if lattice is not None else run.lattice_design
     run.push("step", {"step": "step-best", "status": "running"})
-    tuned = apply_parameters(run.lattice_design, result.best_params)
+    tuned = apply_parameters(base, result.best_params)
     beam = resolved_beam(run.confirmed_requirements)
     tuned = augment_lattice_units(beam, tuned)
     tuned_sim = simulate_design(beam, tuned, seed=run.seed)
