@@ -116,32 +116,48 @@ const STEP_TO_BODY = {
 let _thinkingInterval = null;
 
 function showThinkingFor(step) {
-  // Signal LLM activity on the pipeline pill only. The section itself
-  // stays hidden until real data arrives so the sec-requirements /
-  // sec-results cards don't flash blank before their content populates.
+  // Signal LLM activity on the pipeline pill: append a spinning circle
+  // and a rotating verb so the user can see the step is working. The
+  // corresponding section stays hidden until real data arrives so
+  // sec-requirements / sec-results don't flash blank.
   const pill = document.getElementById(step);
-  if (pill) pill.classList.add('thinking');
+  if (!pill) return;
+  pill.classList.add('thinking');
+  if (pill.querySelector('.pipe-thinking')) return;
+  const indicator = document.createElement('span');
+  indicator.className = 'pipe-thinking';
+  indicator.innerHTML =
+    '<span class="spinner"></span><span class="thinking-word">Thinking</span>…';
+  pill.appendChild(indicator);
+  _cycleThinkingWord();
+  if (!_thinkingInterval) _thinkingInterval = setInterval(_cycleThinkingWord, 2500);
 }
 
 function clearThinkingPlaceholders(step) {
-  // Remove the pill-level thinking mark. Also sweep any legacy in-body
-  // .thinking-placeholder spinners (still injected by older code paths)
-  // so a leftover from before this UX change doesn't linger.
+  // Strip the pill-level indicator (spinner + word). Also sweep any
+  // legacy in-body .thinking-placeholder spinners in case anything else
+  // still injects them, so a leftover doesn't linger.
   if (step) {
     const pill = document.getElementById(step);
-    if (pill) pill.classList.remove('thinking');
+    if (pill) {
+      pill.classList.remove('thinking');
+      pill.querySelectorAll('.pipe-thinking').forEach(el => el.remove());
+    }
     const bodyId = STEP_TO_BODY[step];
     const body = bodyId ? document.getElementById(bodyId) : null;
     if (body) body.querySelectorAll('.thinking-placeholder').forEach(el => el.remove());
   } else {
-    document
-      .querySelectorAll('.pipe-step.thinking')
-      .forEach(el => el.classList.remove('thinking'));
-    document
-      .querySelectorAll('.thinking-placeholder')
-      .forEach(el => el.remove());
+    document.querySelectorAll('.pipe-step.thinking').forEach(el => {
+      el.classList.remove('thinking');
+      el.querySelectorAll('.pipe-thinking').forEach(x => x.remove());
+    });
+    document.querySelectorAll('.thinking-placeholder').forEach(el => el.remove());
   }
-  if (_thinkingInterval && !document.querySelector('.thinking-placeholder')) {
+  if (
+    _thinkingInterval &&
+    !document.querySelector('.pipe-thinking') &&
+    !document.querySelector('.thinking-placeholder')
+  ) {
     clearInterval(_thinkingInterval);
     _thinkingInterval = null;
   }
