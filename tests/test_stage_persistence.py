@@ -249,6 +249,121 @@ def test_api_run_stage_bundle_survives_missing_stage_dir(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# Writer wiring: _stages_step must land per-stage artifacts on disk
+# ---------------------------------------------------------------------------
+
+
+def test_stages_step_writes_spec_and_result_per_stage(tmp_path, monkeypatch):
+    """After _stages_step runs, each stage id in the plan must have both
+    spec.json and result.json under runs/<id>/stages/<sid>/."""
+    pytest.importorskip("cheetah")
+    monkeypatch.setattr(server_module, "_runs_dir", tmp_path)
+
+    from agentic_accelerator_design.models import (
+        BeamDescription,
+        BeamInput,
+        Drift,
+        LatticeDesign,
+        NotesBundle,
+        ParsedRequirements,
+        Quadrupole,
+        TwissPlane,
+    )
+    from agentic_accelerator_design.objectives_transform import MinimizeFinalBeta
+    from agentic_accelerator_design.optimization import build_optimization_problem
+    from agentic_accelerator_design.server import _stages_step
+
+    run = _make_run(tmp_path, "writer-check")
+    beam = BeamInput(
+        particle="electron",
+        energy_eV=1e9,
+        twiss_x=TwissPlane(beta_m=10.0),
+        twiss_y=TwissPlane(beta_m=10.0),
+        emittance_x_normalized_m_rad=1e-6,
+        emittance_y_normalized_m_rad=1e-6,
+    )
+    run.confirmed_requirements = ParsedRequirements(
+        goal="writer-test",
+        incoming=BeamDescription(beam=beam),
+        objectives=[],
+        notes=NotesBundle(),
+    )
+    run.lattice_design = LatticeDesign(
+        name="L",
+        elements=[
+            Drift(name="D1", length_m=0.5),
+            Quadrupole(
+                name="QF",
+                length_m=0.2,
+                k1_1_per_m2=2.0,
+                k1_1_per_m2_min=-4.0,
+                k1_1_per_m2_max=4.0,
+            ),
+        ],
+    )
+    run.typed_objectives = [MinimizeFinalBeta()]
+    run.budget_value = 6
+    run.optimization_problem = build_optimization_problem(
+        run.lattice_design,
+        run.confirmed_requirements,
+        typed_objectives=run.typed_objectives,
+    )
+
+    _stages_step(run)
+
+    assert run.stage_ids == ["stage-1"]
+    spec_path = tmp_path / "writer-check" / "stages" / "stage-1" / "spec.json"
+    result_path = tmp_path / "writer-check" / "stages" / "stage-1" / "result.json"
+    assert spec_path.exists(), "spec.json must be written per stage"
+    assert result_path.exists(), "result.json must be written per stage"
+
+    spec = json.loads(spec_path.read_text())
+    assert spec["id"] == "stage-1"
+    result = json.loads(result_path.read_text())
+    assert result["stage_id"] == "stage-1"
+    assert result["status"] == "ok"
+
+
+def test_finalize_run_populates_stage_ids_only_when_present(tmp_path, monkeypatch):
+    """result.json.stage_ids appears only when Run.stage_ids is populated;
+    legacy runs (no orchestrator) omit the key so the read-shim falls
+    back to the synthetic 'legacy' bundle."""
+    from agentic_accelerator_design.models import (
+        BeamDescription,
+        BeamInput,
+        NotesBundle,
+        ParsedRequirements,
+        TwissPlane,
+    )
+    from agentic_accelerator_design.server import _finalize_run
+
+    monkeypatch.setattr(server_module, "_runs_dir", tmp_path)
+
+    run = _make_run(tmp_path, "with-stages")
+    run.confirmed_requirements = ParsedRequirements(
+        goal="t",
+        incoming=BeamDescription(
+            beam=BeamInput(
+                particle="electron",
+                energy_eV=1e9,
+                twiss_x=TwissPlane(beta_m=10.0),
+                twiss_y=TwissPlane(beta_m=10.0),
+                emittance_x_normalized_m_rad=1e-6,
+                emittance_y_normalized_m_rad=1e-6,
+            )
+        ),
+        objectives=[],
+        notes=NotesBundle(),
+    )
+    run.stage_ids = ["stage-1", "stage-2"]
+    _save_artifact(run, "prompt.txt", "x")
+    _finalize_run(run, error=None)
+
+    result = json.loads((tmp_path / "with-stages" / "result.json").read_text())
+    assert result["stage_ids"] == ["stage-1", "stage-2"]
+
+
 def test_finalize_run_result_json_shape_unchanged_for_legacy_run(tmp_path, monkeypatch):
     """Commit 4 explicitly defers reshaping result.json. A minimal
     legacy-style run (no stage_ids) must produce the same top-level keys

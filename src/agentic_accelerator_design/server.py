@@ -155,9 +155,11 @@ class Run:
         # when derive_stage_plan can't produce one — e.g. only
         # FreeTextObjective entries — in which case the legacy single-stage
         # _optimization_step runs as a fallback). stage_results carries
-        # per-stage outcomes; commit 4 adds on-disk persistence for these.
+        # per-stage outcomes; stage_ids is the flat id list persisted on
+        # result.json so /api/run's read-shim can enumerate stage bundles.
         self.stage_plan: StagePlan | None = None
         self.stage_results: list[StageResult] = []
+        self.stage_ids: list[str] = []
         self.budget_event = threading.Event()
         self.budget_value: int | None = None
         self.tuned_lattice: LatticeDesign | None = None
@@ -909,6 +911,11 @@ def _finalize_run(run: Run, error: str | None) -> None:
         "artifacts": artifacts,
         "attempts": len(run.retry_history) + 1,
     }
+    # stage_ids only appears for orchestrator runs — legacy/single-stage
+    # runs omit the key so the read-shim in /api/run correctly falls back
+    # to the synthetic 'legacy' bundle.
+    if run.stage_ids:
+        summary["stage_ids"] = list(run.stage_ids)
     _save_artifact(run, "result.json", summary)
     run.push("result_quality", {"status": status, "reason": quality_reason})
 
@@ -1632,12 +1639,16 @@ def _stages_step(run: Run) -> None:
         return
 
     run.stage_plan = plan
+    run.stage_ids = [s.id for s in plan.stages]
     random_n, bayes_n = split_budget(run.budget_value)
     run.push("step", {"step": "step-optimizer", "status": "running"})
     run.push("section", {"id": "sec-optimization"})
     # Persist the plan JSON at top level so past-run replay can enumerate
-    # the stages before commit 4's per-stage artifacts land.
+    # the stages, and pre-write each stage's spec.json so an early kill
+    # still leaves a discoverable per-stage layout on disk.
     _save_artifact(run, "stage_plan.json", plan.model_dump(mode="json"))
+    for spec in plan.stages:
+        _save_stage_artifact(run, spec.id, "spec.json", spec.model_dump(mode="json"))
 
     def _on_event(event: dict) -> None:
         # Fan out per-stage events over SSE. Frontend accordion (commit 5)
@@ -1667,6 +1678,7 @@ def _stages_step(run: Run) -> None:
             run.push("optimization_iter", payload)
             run.push("stage_iter", event)
         elif kind == "stage_done":
+            _save_stage_artifact(run, stage_id, "result.json", payload["result"])
             run.push(
                 "step",
                 {
@@ -1677,6 +1689,7 @@ def _stages_step(run: Run) -> None:
             )
             run.push("stage_done", event)
         elif kind == "stage_failed":
+            _save_stage_artifact(run, stage_id, "result.json", payload["result"])
             run.push(
                 "step",
                 {
@@ -1688,6 +1701,18 @@ def _stages_step(run: Run) -> None:
             )
             run.push("stage_failed", event)
         elif kind == "stage_skipped":
+            # Skipped stages still land a result.json so the frontend has
+            # something to render in the accordion instead of a hole.
+            _save_stage_artifact(
+                run,
+                stage_id,
+                "result.json",
+                {
+                    "stage_id": stage_id,
+                    "status": "skipped",
+                    "reason": payload.get("reason", ""),
+                },
+            )
             run.push(
                 "step",
                 {
