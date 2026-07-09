@@ -25,11 +25,13 @@ from agentic_accelerator_design.models import (
     TwissPlane,
     TwissPoint,
 )
+from agentic_accelerator_design.objectives_transform import (
+    ChromaticityMatch,
+    transform_objectives_regex,
+)
 from agentic_accelerator_design.optimization import (
-    _ChromaticityMatch,
     apply_parameters,
     build_optimization_problem,
-    derive_bo_objectives,
     evaluate_objectives,
     scalarize_objectives,
 )
@@ -158,25 +160,29 @@ def test_objective_plain_twiss_when_no_chromaticity_target():
     assert "ξ" not in problem.objective_description
 
 
-def test_derive_bo_objectives_emits_chromaticity_match_when_targeted():
-    """`derive_bo_objectives` returns a `_ChromaticityMatch` iff at least one
+def test_transform_objectives_regex_emits_chromaticity_match_when_targeted():
+    """`transform_objectives_regex` returns a `ChromaticityMatch` iff at least one
     ξ target is set (replaces the deleted `_has_chromaticity_target` helper)."""
-    typed = derive_bo_objectives(_reqs(objectives=["correct chromaticity_x = 0.0"]))
-    assert any(isinstance(o, _ChromaticityMatch) for o in typed)
+    typed = transform_objectives_regex(
+        _reqs(objectives=["correct chromaticity_x = 0.0"])
+    )
+    assert any(isinstance(o, ChromaticityMatch) for o in typed)
 
-    typed = derive_bo_objectives(_reqs(objectives=["correct chromaticity_y = -1.5"]))
-    assert any(isinstance(o, _ChromaticityMatch) for o in typed)
+    typed = transform_objectives_regex(
+        _reqs(objectives=["correct chromaticity_y = -1.5"])
+    )
+    assert any(isinstance(o, ChromaticityMatch) for o in typed)
 
-    typed = derive_bo_objectives(
+    typed = transform_objectives_regex(
         _reqs(objectives=["correct chromaticity_x = 0.0 and chromaticity_y = 0.0"])
     )
-    assert any(isinstance(o, _ChromaticityMatch) for o in typed)
+    assert any(isinstance(o, ChromaticityMatch) for o in typed)
 
-    typed = derive_bo_objectives(_reqs(objectives=["match beta_x = 5.0 m"]))
-    assert not any(isinstance(o, _ChromaticityMatch) for o in typed)
+    typed = transform_objectives_regex(_reqs(objectives=["match beta_x = 5.0 m"]))
+    assert not any(isinstance(o, ChromaticityMatch) for o in typed)
 
-    typed = derive_bo_objectives(_reqs())
-    assert not any(isinstance(o, _ChromaticityMatch) for o in typed)
+    typed = transform_objectives_regex(_reqs())
+    assert not any(isinstance(o, ChromaticityMatch) for o in typed)
 
 
 def test_evaluate_objectives_returns_none_when_simulation_failed_regardless_of_chromaticity():
