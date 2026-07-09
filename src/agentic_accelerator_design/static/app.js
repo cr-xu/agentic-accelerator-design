@@ -116,33 +116,30 @@ const STEP_TO_BODY = {
 let _thinkingInterval = null;
 
 function showThinkingFor(step) {
-  const sectionId = STEP_TO_SECTION[step];
-  const bodyId = STEP_TO_BODY[step];
-  if (!sectionId || !bodyId) return;
-  showSection(sectionId);
-  const body = document.getElementById(bodyId);
-  if (!body) return;
-  // Preserve prior attempt's real content (e.g. previous chart) until the next
-  // attempt's data starts streaming in, rather than replacing it with a spinner.
-  const first = body.firstElementChild;
-  const hasRealContent =
-    body.children.length > 0 && !(first && first.classList.contains('thinking-placeholder'));
-  if (hasRealContent) return;
-  body.innerHTML =
-    `<div class="thinking-placeholder"><span class="spinner"></span> <span class="thinking-word">Thinking</span>…</div>`;
-  _cycleThinkingWord();
-  if (!_thinkingInterval) _thinkingInterval = setInterval(_cycleThinkingWord, 2500);
+  // Signal LLM activity on the pipeline pill only. The section itself
+  // stays hidden until real data arrives so the sec-requirements /
+  // sec-results cards don't flash blank before their content populates.
+  const pill = document.getElementById(step);
+  if (pill) pill.classList.add('thinking');
 }
 
 function clearThinkingPlaceholders(step) {
-  // Scoped to one step's body so a thinking-off event from one step doesn't
-  // wipe another step's still-active placeholder. Omit `step` to clear all.
+  // Remove the pill-level thinking mark. Also sweep any legacy in-body
+  // .thinking-placeholder spinners (still injected by older code paths)
+  // so a leftover from before this UX change doesn't linger.
   if (step) {
+    const pill = document.getElementById(step);
+    if (pill) pill.classList.remove('thinking');
     const bodyId = STEP_TO_BODY[step];
     const body = bodyId ? document.getElementById(bodyId) : null;
     if (body) body.querySelectorAll('.thinking-placeholder').forEach(el => el.remove());
   } else {
-    document.querySelectorAll('.thinking-placeholder').forEach(el => el.remove());
+    document
+      .querySelectorAll('.pipe-step.thinking')
+      .forEach(el => el.classList.remove('thinking'));
+    document
+      .querySelectorAll('.thinking-placeholder')
+      .forEach(el => el.remove());
   }
   if (_thinkingInterval && !document.querySelector('.thinking-placeholder')) {
     clearInterval(_thinkingInterval);
@@ -803,13 +800,24 @@ function connectSSE(runId) {
   });
 
   src.addEventListener('section', e => {
-    showSection(JSON.parse(e.data).id);
+    const id = JSON.parse(e.data).id;
+    // sec-requirements and sec-results are populated by dedicated data
+    // events (requirements / report) that show the section AFTER the
+    // form/report content is rendered. Suppress the plain section-show
+    // for those so the card doesn't flash blank while the LLM is still
+    // thinking; other sections open on this event as before.
+    if (id === 'sec-requirements' || id === 'sec-results') return;
+    showSection(id);
   });
 
   src.addEventListener('requirements', e => {
     const reqs = JSON.parse(e.data);
     state.lastRequirements = reqs;
     renderRequirements(reqs);
+    // Reveal the card only after the form has been populated, so the
+    // user sees the parsed content pop in cleanly instead of an empty
+    // section that fills a beat later.
+    showSection('sec-requirements');
     setPromptLocked(false);
     applyMode();
     document.getElementById('btn-edit').classList.add('hidden');
@@ -843,6 +851,10 @@ function connectSSE(runId) {
 
   src.addEventListener('report', e => {
     renderReport(JSON.parse(e.data));
+    // Reveal sec-results only after the report is rendered (the
+    // section event was suppressed above for the same reason as
+    // sec-requirements — no blank flash while the LLM is thinking).
+    showSection('sec-results');
   });
 
   src.addEventListener('report_error', e => {
@@ -850,6 +862,7 @@ function connectSSE(runId) {
     if (body) {
       body.innerHTML = `<div class="sim-error">Report generation failed: ${esc(JSON.parse(e.data).message)}</div>`;
     }
+    showSection('sec-results');
   });
 
   src.addEventListener('budget_pending', e => {
