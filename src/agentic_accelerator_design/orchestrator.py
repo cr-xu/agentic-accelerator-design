@@ -57,7 +57,12 @@ from .objectives_transform import (
     TwissMatch,
     TypedObjective,
 )
-from .optimization import apply_parameters, build_optimization_problem, run_optimization
+from .optimization import (
+    TUNABLE_FIELDS,
+    apply_parameters,
+    build_optimization_problem,
+    run_optimization,
+)
 from .simulation import DEFAULT_NUM_PARTICLES, simulate_design
 
 logger = logging.getLogger(__name__)
@@ -67,10 +72,22 @@ StageEvent = Literal[
 ]
 OnStageEvent = Callable[[dict[str, Any]], None]
 
+# TypedObjective.kind → element.kind that objective naturally tunes. Keyed
+# on the pydantic discriminator string, not class identity, so a future
+# LLM-derived kind can plug in without a runtime import cycle.
+# MinimizeFinalBeta narrows to quadrupole today; when octupole/sextupole
+# focusing becomes a first-class objective the mapping widens here.
+_KIND_TO_ELEMENT_KIND: dict[str, str] = {
+    "twiss_match": "quadrupole",
+    "minimize_final_beta": "quadrupole",
+    "chromaticity_match": "sextupole",
+}
+
 
 def derive_stage_plan(
     requirements: ParsedRequirements,
     typed_objectives: list[TypedObjective],
+    lattice: LatticeDesign | None = None,
 ) -> StagePlan | None:
     """Deterministic one-per-scorable-objective plan derivation.
 
@@ -78,6 +95,13 @@ def derive_stage_plan(
     :class:`ChromaticityMatch` / :class:`MinimizeFinalBeta` in
     ``typed_objectives`` (order preserved), chained so each stage starts
     from the prior stage's tuned lattice.
+
+    When ``lattice`` is provided, each stage's ``variables_include`` is
+    populated from :func:`_variables_for_objective` — e.g. a Twiss/β
+    objective tunes quadrupoles only, a chromaticity objective tunes
+    sextupoles only. Passing ``lattice=None`` keeps includes empty (every
+    stage tunes every derived variable), matching the pre-commit-6
+    behavior for callers that haven't opted in yet.
 
     :class:`FreeTextObjective` entries are skipped with a warning — they
     contribute no scalar loss and using one as a stage's sole objective
@@ -98,11 +122,15 @@ def derive_stage_plan(
             )
             continue
         stage_number = len(stages) + 1
+        include: list[str] = []
+        if lattice is not None:
+            include = _variables_for_objective(lattice, obj)
         stages.append(
             StageSpec(
                 id=f"stage-{stage_number}",
                 description=_describe_typed_objective(obj),
                 objectives=[i],
+                variables_include=include,
                 starting_lattice_from=(
                     f"stage-{stage_number - 1}" if stage_number > 1 else None
                 ),
@@ -111,6 +139,29 @@ def derive_stage_plan(
     if not stages:
         return None
     return StagePlan(derivation="one_per_objective", stages=stages)
+
+
+def _variables_for_objective(lattice: LatticeDesign, obj: TypedObjective) -> list[str]:
+    """Return the variable names (``<element>.<field>``) an objective
+    naturally tunes, filtered to elements actually present on the lattice.
+
+    Uses ``_KIND_TO_ELEMENT_KIND`` — a chromaticity objective returns
+    sextupole knobs only, a Twiss/β objective returns quadrupole knobs
+    only. Returns ``[]`` for objective kinds not in the map (defensive)
+    so a downstream include filter falls open rather than raising.
+    """
+    kind = getattr(obj, "kind", None)
+    element_kind = _KIND_TO_ELEMENT_KIND.get(kind)
+    if element_kind is None:
+        return []
+    tunable = TUNABLE_FIELDS.get(element_kind, ())
+    names: list[str] = []
+    for el in lattice.elements:
+        if el.kind != element_kind:
+            continue
+        for field in tunable:
+            names.append(f"{el.name}.{field.name}")
+    return names
 
 
 def _describe_typed_objective(obj: TypedObjective) -> str:
@@ -190,9 +241,23 @@ def run_stage_plan(
             continue
 
         starting_lattice = _resolve_starting_lattice(stage, lattice, memory)
+        # Seed the starting lattice with frozen values from prior stages so
+        # the current stage's variables optimize against a lattice that
+        # already reflects earlier stages' locked-in tuning, even when
+        # starting_lattice_from resets to base.
+        if memory.frozen:
+            starting_lattice = apply_parameters(starting_lattice, memory.frozen)
         stage_objectives = _select_objectives_for_stage(
             typed_objectives, stage.objectives
         )
+
+        # Exclude frozen variables from this stage's search space so the
+        # optimizer doesn't re-tune them. Frozen values are already baked
+        # into starting_lattice above; the optimizer sees them as fixed.
+        combined_exclude = list(stage.variables_exclude)
+        for name in memory.frozen:
+            if name not in combined_exclude:
+                combined_exclude.append(name)
 
         _emit("stage_started", stage, index, {"spec": stage.model_dump(mode="json")})
 
@@ -203,7 +268,7 @@ def run_stage_plan(
                 user_variables=user_variables,
                 typed_objectives=stage_objectives,
                 include_variables=stage.variables_include or None,
-                exclude_variables=stage.variables_exclude or None,
+                exclude_variables=combined_exclude or None,
             )
         except Exception as exc:
             result = StageResult(stage_id=stage.id, status="failed", error=repr(exc))
@@ -283,6 +348,12 @@ def run_stage_plan(
         )
         results.append(result)
         memory.completed_stages.append(result)
+        # Freeze this stage's tuned variables so later stages don't
+        # re-tune them (and their frozen values seed later starting
+        # lattices via apply_parameters at the top of the loop).
+        for name, value in opt_result.best_params.items():
+            memory.frozen[name] = float(value)
+            memory.frozen_by_stage[name] = stage.id
         _emit("stage_done", stage, index, {"result": result.model_dump(mode="json")})
 
     return results

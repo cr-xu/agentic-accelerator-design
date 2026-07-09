@@ -1630,7 +1630,11 @@ def _stages_step(run: Run) -> None:
     assert run.optimization_problem is not None
     assert run.budget_value is not None
 
-    plan = derive_stage_plan(run.confirmed_requirements, run.typed_objectives)
+    plan = derive_stage_plan(
+        run.confirmed_requirements,
+        run.typed_objectives,
+        lattice=run.lattice_design,
+    )
     if plan is None:
         # No scorable objectives — fall back to the legacy single-stage
         # path. _optimization_step handles the same "MinimizeFinalBeta

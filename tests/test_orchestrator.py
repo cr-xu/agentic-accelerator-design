@@ -292,43 +292,67 @@ def test_run_stage_plan_single_stage_emits_started_iter_done_events(monkeypatch)
 
 
 def test_run_stage_plan_feeds_forward_tuned_lattice_between_stages(monkeypatch):
-    """Stage 2's starting lattice must equal apply_parameters applied to
-    stage 1's tuned params on stage 1's starting lattice. Assert on the
-    lattice actually passed into stage 2's run_optimization call."""
+    """Stage 2's starting lattice must be seeded with stage 1's best_params
+    via apply_parameters. Uses two DIFFERENT objective kinds (Twiss +
+    chromaticity) on a mixed quad+sextupole lattice so stages partition
+    naturally — commit 6 auto-freezes stage 1's quads, so a plan where
+    stage 2 also tuned quads would have nothing left to optimize."""
+    from agentic_accelerator_design.models import Sextupole
+
     captured: list[LatticeDesign] = []
 
     def _fake_run_opt(*, lattice, **kwargs):
         captured.append(lattice)
-        # Return distinct best_params per stage so we can tell them apart.
-        stage_idx = len(captured) - 1
-        return _stub_opt_result(
-            {"QF.k1_1_per_m2": 1.0 + stage_idx, "QD.k1_1_per_m2": -1.0 - stage_idx}
-        )
+        if len(captured) == 1:
+            return _stub_opt_result({"QF.k1_1_per_m2": 1.7, "QD.k1_1_per_m2": -1.9})
+        return _stub_opt_result({"SF.k2_1_per_m3": 250.0})
 
     monkeypatch.setattr(orch_module, "run_optimization", _fake_run_opt)
     monkeypatch.setattr(orch_module, "simulate_design", _stub_simulate)
 
-    typed = [TwissMatch(beta_x_m=3.0), TwissMatch(beta_x_m=1.0)]
-    plan = derive_stage_plan(_reqs(), typed)
-    results = run_stage_plan(plan, _lattice(), _reqs(), typed)
-
-    assert len(results) == 2
-    assert all(r.status == "ok" for r in results)
-    assert len(captured) == 2
-    # Stage 1 saw the base lattice.
-    from agentic_accelerator_design.optimization import apply_parameters
-
-    stage1_expected = _lattice()
-    assert _quad_k1(captured[0], "QF") == _quad_k1(
-        stage1_expected, "QF"
-    ), "stage-1 must start from base lattice"
-    # Stage 2 saw apply_parameters(stage1_lattice, stage1_best_params).
-    stage2_expected = apply_parameters(
-        stage1_expected,
-        {"QF.k1_1_per_m2": 1.0, "QD.k1_1_per_m2": -1.0},
+    mixed = LatticeDesign(
+        name="mix",
+        elements=[
+            Drift(name="D1", length_m=0.5),
+            Quadrupole(
+                name="QF",
+                length_m=0.2,
+                k1_1_per_m2=2.0,
+                k1_1_per_m2_min=-4.0,
+                k1_1_per_m2_max=4.0,
+            ),
+            Sextupole(
+                name="SF",
+                length_m=0.2,
+                k2_1_per_m3=100.0,
+                k2_1_per_m3_min=-500.0,
+                k2_1_per_m3_max=500.0,
+            ),
+            Quadrupole(
+                name="QD",
+                length_m=0.2,
+                k1_1_per_m2=-2.0,
+                k1_1_per_m2_min=-4.0,
+                k1_1_per_m2_max=4.0,
+            ),
+            Drift(name="D2", length_m=0.5),
+        ],
     )
-    assert _quad_k1(captured[1], "QF") == _quad_k1(stage2_expected, "QF")
-    assert _quad_k1(captured[1], "QD") == _quad_k1(stage2_expected, "QD")
+    from agentic_accelerator_design.objectives_transform import ChromaticityMatch
+
+    typed = [TwissMatch(beta_x_m=3.0), ChromaticityMatch(chromaticity_x=0.0)]
+    plan = derive_stage_plan(_reqs(), typed, lattice=mixed)
+    results = run_stage_plan(plan, mixed, _reqs(), typed)
+
+    assert [r.status for r in results] == ["ok", "ok"]
+    assert len(captured) == 2
+    # Stage 1 saw the base lattice untouched (no prior frozen vars).
+    assert _quad_k1(captured[0], "QF") == 2.0
+    assert _quad_k1(captured[0], "QD") == -2.0
+    # Stage 2 saw the frozen-memory feed-forward: QF/QD carry stage 1's
+    # tuned values via apply_parameters.
+    assert _quad_k1(captured[1], "QF") == 1.7
+    assert _quad_k1(captured[1], "QD") == -1.9
 
 
 def _quad_k1(lattice: LatticeDesign, name: str) -> float:
