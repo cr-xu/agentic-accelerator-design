@@ -464,7 +464,41 @@ async def api_run(run_id: str):
         else:
             artifacts[key] = path.read_text()
     result["artifacts"] = artifacts
+    # Dual-emit: return per-stage artifact bundles alongside the flat
+    # ``artifacts`` map. Legacy runs (no ``stage_ids`` key) get a synthetic
+    # ``"legacy"`` stage so the frontend has one code path. Commit 5 does
+    # the JS reshaping; today's frontend ignores the new key silently.
+    result["stages"] = _load_stage_bundles(run_dir, result)
     return result
+
+
+def _load_stage_bundles(run_dir, result_json: dict) -> list[dict]:
+    stage_ids = result_json.get("stage_ids") or []
+    if not stage_ids:
+        # Legacy shape: synthesize one bundle whose artifacts point at the
+        # top-level flat files so the reader has a uniform structure.
+        return [
+            {
+                "id": "legacy",
+                "artifacts": dict(result_json.get("artifacts", {})),
+            }
+        ]
+    bundles: list[dict] = []
+    for sid in stage_ids:
+        stage_dir = run_dir / "stages" / sid
+        if not stage_dir.exists() or not stage_dir.is_dir():
+            continue
+        bundle_artifacts: dict[str, object] = {}
+        for entry in sorted(stage_dir.iterdir()):
+            if not entry.is_file():
+                continue
+            key = entry.stem
+            if entry.suffix == ".json":
+                bundle_artifacts[key] = json.loads(entry.read_text())
+            else:
+                bundle_artifacts[key] = entry.read_text()
+        bundles.append({"id": sid, "artifacts": bundle_artifacts})
+    return bundles
 
 
 def _run_pipeline(run: Run, prefilled: ParsedRequirements | None) -> None:
@@ -640,6 +674,31 @@ def _save_artifact(run: Run, filename: str, payload) -> None:
     run_dir = _runs_dir / run.run_id
     run_dir.mkdir(parents=True, exist_ok=True)
     path = run_dir / filename
+    if isinstance(payload, str):
+        path.write_text(payload)
+    else:
+        path.write_text(json.dumps(payload, indent=2))
+
+
+def _save_stage_artifact(run: Run, stage_id: str, filename: str, payload) -> None:
+    """Write one per-stage artifact under ``runs/<run_id>/stages/<stage_id>/``.
+
+    Rejects ``stage_id`` or ``filename`` containing path-traversal characters
+    (``..``, ``/``, ``\\``) or absolute paths so a mis-formed stage id from
+    an LLM plan (unlikely — StageSpec's validator rules that out — but
+    defensive) can never escape the run directory.
+    """
+    for label, part in (("stage_id", stage_id), ("filename", filename)):
+        if not part:
+            raise ValueError(f"empty {label}")
+        if ".." in part or "/" in part or "\\" in part:
+            raise ValueError(f"{label}={part!r} contains a path-traversal character")
+        if part.startswith((".", "-")) and label == "filename":
+            # Hidden files or option-like names would be surprising here.
+            raise ValueError(f"filename={part!r} may not start with '.' or '-'")
+    stage_dir = _runs_dir / run.run_id / "stages" / stage_id
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    path = stage_dir / filename
     if isinstance(payload, str):
         path.write_text(payload)
     else:
