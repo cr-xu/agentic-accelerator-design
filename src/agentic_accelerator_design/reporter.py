@@ -40,11 +40,21 @@ _V2_SYSTEM_PROMPT = (
     "optimizer was scored against, 'constraints' for the structural rules "
     "the planner had to satisfy, and 'available_elements' for the kinds of "
     "magnets the planner was allowed to use. Return ONLY a JSON object "
-    "with two fields: 'name' — a short label (≤80 chars) for a list of past "
-    "runs (e.g. 'FODO match β=3m, 1 GeV e⁻'); and 'report' — a short "
+    "with these fields: 'name' — a short label (≤80 chars) for a list of "
+    "past runs (e.g. 'FODO match β=3m, 1 GeV e⁻'); 'report' — a short "
     "Markdown body (3-6 paragraphs) summarizing what the user asked for, "
     "the lattice the planner produced, how the optimizer converged, and "
     "what the tuned design achieves. Use ## headings sparingly. "
+    "'stage_reports' — a JSON array, one entry per stage described in the "
+    "user prompt's 'Stages' block, in the SAME ORDER; each entry has "
+    "{'stage_id': str, 'description': str, 'status': 'done'|'skipped'|'error', "
+    "'kind': 'optimizer'|'best-solution'|'custom', 'metrics': [], "
+    "'notes': str (1-2 sentences summarizing what this stage achieved or "
+    "why it didn't), 'initial_loss': float|null, 'best_loss': float|null, "
+    "'iterations': int, 'error': str|null (required when status='error')}. "
+    "Leave 'metrics': [] — the framework fills numeric metrics from the "
+    "stage's simulation result. When the user prompt has no 'Stages' block, "
+    "return 'stage_reports': []. "
     "If a sparse pre-eval verdict says the lattice is infeasible, the report "
     "should explain that the design couldn't reach the goal, summarize the "
     "verdict's reason, and recommend a specific topology change to try next "
@@ -64,6 +74,9 @@ def generate_report(
     completion_client: CompletionClient | None = None,
     sparse_verdict: SparseVerdict | None = None,
     chromaticity: Chromaticity | None = None,
+    stage_results: list[StageResult] | None = None,
+    stage_plan: StagePlan | None = None,
+    typed_objectives: list[TypedObjective] | None = None,
 ) -> ReportOutput:
     client = completion_client or _load_litellm_completion()
     response = client(
@@ -82,6 +95,9 @@ def generate_report(
                     tuned_simulation,
                     sparse_verdict,
                     chromaticity,
+                    stage_results,
+                    stage_plan,
+                    typed_objectives,
                 ),
             },
         ],
@@ -94,7 +110,52 @@ def generate_report(
         text = text.strip()
     if text.endswith("```"):
         text = text.rsplit("```", 1)[0].strip()
-    return ReportOutput.model_validate(json.loads(text))
+    payload = json.loads(text)
+    # Pop stage_reports off the LLM payload so ReportOutput.model_validate
+    # doesn't reject the whole response when the LLM's per-stage entries
+    # fail the StageReport validator (e.g. it used status='ok' instead of
+    # 'done', or forgot 'error' on an error stage). We rebuild that field
+    # from the deterministic reporter as a fallback whenever the LLM's
+    # entries are absent, empty on a multi-stage run, or invalid.
+    llm_stage_reports = payload.pop("stage_reports", None)
+    output = ReportOutput.model_validate(payload)
+    output_stage_reports = _resolve_stage_reports(
+        llm_stage_reports,
+        stage_results,
+        stage_plan,
+        typed_objectives,
+    )
+    return output.model_copy(update={"stage_reports": output_stage_reports})
+
+
+def _resolve_stage_reports(
+    llm_stage_reports: Any,
+    stage_results: list[StageResult] | None,
+    stage_plan: StagePlan | None,
+    typed_objectives: list[TypedObjective] | None,
+) -> list[StageReport]:
+    """Prefer the LLM's stage_reports when they parse cleanly and cover
+    every stage; otherwise fall back to the deterministic per-stage report
+    so the frontend always has something to render."""
+    from pydantic import TypeAdapter, ValidationError
+
+    deterministic = _build_stage_reports(stage_results, stage_plan, typed_objectives)
+    if not stage_results:
+        # 0-stage run: LLM's stage_reports should be [] too. Trust it.
+        if isinstance(llm_stage_reports, list) and not llm_stage_reports:
+            return []
+        return deterministic
+    if not isinstance(llm_stage_reports, list) or not llm_stage_reports:
+        return deterministic
+    try:
+        parsed = TypeAdapter(list[StageReport]).validate_python(llm_stage_reports)
+    except ValidationError:
+        return deterministic
+    # Cross-check: LLM's entries must cover every stage in the plan. If a
+    # stage id is missing, splice the deterministic entry in place so no
+    # stage silently disappears from the report.
+    llm_by_id = {sr.stage_id: sr for sr in parsed}
+    return [llm_by_id.get(det.stage_id, det) for det in deterministic]
 
 
 def _build_v2_prompt(
@@ -105,6 +166,9 @@ def _build_v2_prompt(
     tuned_simulation: SimulationResult | None,
     sparse_verdict: SparseVerdict | None = None,
     chromaticity: Chromaticity | None = None,
+    stage_results: list[StageResult] | None = None,
+    stage_plan: StagePlan | None = None,
+    typed_objectives: list[TypedObjective] | None = None,
 ) -> str:
     parts = [
         "Requirements:\n" + requirements.model_dump_json(indent=2),
@@ -157,6 +221,32 @@ def _build_v2_prompt(
                 "Chromaticity: undefined "
                 "(Twiss propagation failed — lattice is unstable)."
             )
+    if stage_results and stage_plan is not None:
+        specs_by_id = {s.id: s for s in stage_plan.stages}
+        stage_lines = ["Stages (produce one stage_reports entry per stage below):"]
+        for sr in stage_results:
+            spec = specs_by_id.get(sr.stage_id)
+            desc = spec.description if spec is not None else ""
+            obj_summary = ""
+            if spec is not None and typed_objectives:
+                obj_summary = ", ".join(
+                    getattr(typed_objectives[i], "kind", "?")
+                    for i in spec.objectives
+                    if i < len(typed_objectives)
+                )
+            stage_lines.append(
+                f"  - stage_id={sr.stage_id} ({desc}); "
+                f"objectives=[{obj_summary}]; status={sr.status}"
+            )
+            if sr.optimization_result is not None:
+                stage_lines.append(
+                    f"      loss {sr.optimization_result.initial_loss} → "
+                    f"{sr.optimization_result.best_loss} "
+                    f"({sr.optimization_result.total_iterations} iters)"
+                )
+            if sr.error:
+                stage_lines.append(f"      error: {sr.error}")
+        parts.append("\n".join(stage_lines))
     return "\n\n".join(parts)
 
 

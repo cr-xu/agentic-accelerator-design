@@ -681,3 +681,279 @@ def test_build_deterministic_report_two_stages_preserves_plan_order():
     stage_lines = [ln for ln in lines if ln.startswith("- **stage-")]
     assert stage_lines[0].startswith("- **stage-1**")
     assert stage_lines[1].startswith("- **stage-2**")
+
+
+# ---------------------------------------------------------------------------
+# Step 4 commit 3: LLM reporter emits stage_reports + deterministic fallback
+# ---------------------------------------------------------------------------
+
+
+def test_generate_report_uses_llm_stage_reports_when_valid():
+    """LLM returns a well-formed stage_reports array — the reporter passes
+    it through unchanged (falling back to deterministic on missing ids
+    only if the LLM skipped any stage)."""
+    from agentic_accelerator_design.models import StagePlan, StageResult, StageSpec
+    from agentic_accelerator_design.objectives_transform import TwissMatch
+
+    requirements, lattice, sim, opt = _v2_inputs()
+    typed = [TwissMatch(beta_x_m=3.0, beta_y_m=3.0)]
+    plan = StagePlan(
+        stages=[StageSpec(id="stage-1", description="Match Twiss", objectives=[0])]
+    )
+    stage_result = StageResult(
+        stage_id="stage-1",
+        status="ok",
+        optimization_result=_opt_ok(),
+        tuned_lattice=lattice,
+        simulation_result=_tuned_sim(3.0),
+    )
+
+    llm_payload = {
+        "name": "LLM Run",
+        "report": "Long-form report body",
+        "stage_reports": [
+            {
+                "stage_id": "stage-1",
+                "description": "Match Twiss",
+                "status": "done",
+                "kind": "optimizer",
+                "metrics": [],
+                "notes": "LLM's per-stage narrative for stage 1.",
+                "initial_loss": 1.0,
+                "best_loss": 0.05,
+                "iterations": 25,
+                "error": None,
+            }
+        ],
+    }
+
+    def _fake_client(**kwargs):
+        return {"choices": [{"message": {"content": json.dumps(llm_payload)}}]}
+
+    config = LLMRuntimeConfig(
+        model="fake",
+        provider="openai",
+        api_key="sk-fake",
+        api_base="https://fake.example.com/v1",
+    )
+    output = generate_report(
+        requirements=requirements,
+        lattice=lattice,
+        simulation=sim,
+        optimization=opt,
+        tuned_simulation=_tuned_sim(3.0),
+        config=config,
+        completion_client=_fake_client,
+        stage_results=[stage_result],
+        stage_plan=plan,
+        typed_objectives=typed,
+    )
+
+    assert output.name == "LLM Run"
+    assert output.report == "Long-form report body"
+    assert len(output.stage_reports) == 1
+    # LLM's narrative wins when it's valid.
+    assert output.stage_reports[0].notes == "LLM's per-stage narrative for stage 1."
+
+
+def test_generate_report_falls_back_to_deterministic_stage_reports_on_validation_error():
+    """LLM returns an invalid stage_reports payload — the reporter must
+    swap in the deterministic version so the frontend still has cards to
+    render. Top-level name/report from the LLM are preserved."""
+    from agentic_accelerator_design.models import StagePlan, StageResult, StageSpec
+    from agentic_accelerator_design.objectives_transform import MinimizeFinalBeta
+
+    requirements, lattice, sim, opt = _v2_inputs()
+    typed = [MinimizeFinalBeta()]
+    plan = StagePlan(
+        stages=[StageSpec(id="stage-1", description="Focus", objectives=[0])]
+    )
+    stage_result = StageResult(
+        stage_id="stage-1",
+        status="ok",
+        optimization_result=_opt_ok(),
+        tuned_lattice=lattice,
+        simulation_result=_tuned_sim(3.0),
+    )
+
+    bad_payload = {
+        "name": "LLM Run",
+        "report": "Body",
+        # Invalid: skipped stage can't have losses.
+        "stage_reports": [
+            {
+                "stage_id": "stage-1",
+                "status": "skipped",
+                "initial_loss": 1.0,
+            }
+        ],
+    }
+
+    def _fake_client(**kwargs):
+        return {"choices": [{"message": {"content": json.dumps(bad_payload)}}]}
+
+    config = LLMRuntimeConfig(
+        model="fake",
+        provider="openai",
+        api_key="sk-fake",
+        api_base="https://fake.example.com/v1",
+    )
+    output = generate_report(
+        requirements=requirements,
+        lattice=lattice,
+        simulation=sim,
+        optimization=opt,
+        tuned_simulation=_tuned_sim(3.0),
+        config=config,
+        completion_client=_fake_client,
+        stage_results=[stage_result],
+        stage_plan=plan,
+        typed_objectives=typed,
+    )
+
+    assert output.name == "LLM Run"
+    assert output.report == "Body"
+    # Deterministic fallback ran — status is 'done' not 'skipped'.
+    assert output.stage_reports[0].status == "done"
+    assert output.stage_reports[0].best_loss == 0.05
+
+
+def test_generate_report_falls_back_when_llm_omits_stage_reports_on_multi_stage_run():
+    """LLM forgets the stage_reports field entirely on a multi-stage run —
+    the reporter uses the deterministic version so the frontend has
+    something to render."""
+    from agentic_accelerator_design.models import StagePlan, StageResult, StageSpec
+    from agentic_accelerator_design.objectives_transform import MinimizeFinalBeta
+
+    requirements, lattice, sim, opt = _v2_inputs()
+    typed = [MinimizeFinalBeta()]
+    plan = StagePlan(
+        stages=[StageSpec(id="stage-1", description="Focus", objectives=[0])]
+    )
+    stage_result = StageResult(
+        stage_id="stage-1",
+        status="ok",
+        optimization_result=_opt_ok(),
+        tuned_lattice=lattice,
+        simulation_result=_tuned_sim(3.0),
+    )
+
+    payload_no_stages = {"name": "LLM Run", "report": "Body"}
+
+    def _fake_client(**kwargs):
+        return {"choices": [{"message": {"content": json.dumps(payload_no_stages)}}]}
+
+    config = LLMRuntimeConfig(
+        model="fake",
+        provider="openai",
+        api_key="sk-fake",
+        api_base="https://fake.example.com/v1",
+    )
+    output = generate_report(
+        requirements=requirements,
+        lattice=lattice,
+        simulation=sim,
+        optimization=opt,
+        tuned_simulation=_tuned_sim(3.0),
+        config=config,
+        completion_client=_fake_client,
+        stage_results=[stage_result],
+        stage_plan=plan,
+        typed_objectives=typed,
+    )
+
+    assert len(output.stage_reports) == 1
+    assert output.stage_reports[0].stage_id == "stage-1"
+
+
+def test_generate_report_stage_reports_empty_for_zero_stage_call():
+    """No stage_results passed (legacy caller) → stage_reports=[]. The
+    LLM's [] is trusted; anything else would fall back to [] as well
+    since the deterministic reporter returns [] with no stage_results."""
+    requirements, lattice, sim, opt = _v2_inputs()
+
+    def _fake_client(**kwargs):
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "name": "Legacy Run",
+                                "report": "Body",
+                                "stage_reports": [],
+                            }
+                        )
+                    }
+                }
+            ]
+        }
+
+    config = LLMRuntimeConfig(
+        model="fake",
+        provider="openai",
+        api_key="sk-fake",
+        api_base="https://fake.example.com/v1",
+    )
+    output = generate_report(
+        requirements=requirements,
+        lattice=lattice,
+        simulation=sim,
+        optimization=opt,
+        tuned_simulation=None,
+        config=config,
+        completion_client=_fake_client,
+    )
+    assert output.stage_reports == []
+
+
+def test_generate_report_v2_prompt_includes_stages_block_when_stage_results_present():
+    """The LLM prompt should teach the model what stages ran — verify the
+    'Stages' block appears in the user message."""
+    from agentic_accelerator_design.models import StagePlan, StageResult, StageSpec
+    from agentic_accelerator_design.objectives_transform import TwissMatch
+
+    captured: list[dict] = []
+
+    def _capture_client(**kwargs):
+        captured.append(kwargs)
+        return {
+            "choices": [
+                {"message": {"content": json.dumps({"name": "n", "report": "r"})}}
+            ]
+        }
+
+    requirements, lattice, sim, opt = _v2_inputs()
+    typed = [TwissMatch(beta_x_m=3.0)]
+    plan = StagePlan(
+        stages=[StageSpec(id="stage-1", description="Match Twiss", objectives=[0])]
+    )
+    stage_result = StageResult(
+        stage_id="stage-1",
+        status="ok",
+        optimization_result=_opt_ok(),
+        tuned_lattice=lattice,
+        simulation_result=_tuned_sim(3.0),
+    )
+    config = LLMRuntimeConfig(
+        model="fake",
+        provider="openai",
+        api_key="sk-fake",
+        api_base="https://fake.example.com/v1",
+    )
+    generate_report(
+        requirements=requirements,
+        lattice=lattice,
+        simulation=sim,
+        optimization=opt,
+        tuned_simulation=_tuned_sim(3.0),
+        config=config,
+        completion_client=_capture_client,
+        stage_results=[stage_result],
+        stage_plan=plan,
+        typed_objectives=typed,
+    )
+    user_msg = captured[0]["messages"][1]["content"]
+    assert "Stages" in user_msg
+    assert "stage-1" in user_msg
+    assert "twiss_match" in user_msg

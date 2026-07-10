@@ -2394,7 +2394,47 @@ function renderParetoFront(result) {
 
 // ---------------------------------------------------------------------------
 
-function renderReport({ name, report }) {
+function renderReport({ name, report, stage_reports = [] }) {
+  // Also thread per-stage summaries into the accordion (step 4 commit 3).
+  if (Array.isArray(stage_reports) && stage_reports.length > 0) {
+    for (const sr of stage_reports) {
+      const card = document.querySelector(
+        `.stage-card[data-stage-id="${CSS.escape(sr.stage_id)}"] .stage-card-body`
+      );
+      if (!card) continue;
+      // Idempotent: drop any prior report block before re-rendering.
+      card.querySelectorAll('.stage-report').forEach(el => el.remove());
+      const block = document.createElement('div');
+      block.className = 'stage-report';
+      if (sr.notes) {
+        const notes = document.createElement('div');
+        notes.className = 'stage-report-notes';
+        notes.textContent = sr.notes;
+        block.appendChild(notes);
+      }
+      if (Array.isArray(sr.metrics) && sr.metrics.length > 0) {
+        const list = document.createElement('div');
+        list.className = 'stage-report-metrics';
+        for (const m of sr.metrics) {
+          const row = document.createElement('div');
+          row.className = 'stage-metric-row';
+          const l = document.createElement('span');
+          l.textContent = m.label;
+          const v = document.createElement('span');
+          const unit = m.unit ? ' ' + m.unit : '';
+          v.textContent = (typeof m.value === 'number' ? m.value.toPrecision(4) : String(m.value)) + unit;
+          row.append(l, v);
+          list.appendChild(row);
+        }
+        block.appendChild(list);
+      }
+      if (block.children.length > 0) card.appendChild(block);
+    }
+  }
+  _renderReportBody({ name, report });
+}
+
+function _renderReportBody({ name, report }) {
   const body = document.getElementById('results-body');
   const best = state.lastBestSolution;
   const target = state.lastRequirements?.target;
