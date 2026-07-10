@@ -27,6 +27,8 @@ Per-event ``payload``:
 
     stage_started: {"spec": StageSpec.model_dump(mode="json")}
     stage_iter:    <the iter dict run_optimization's on_iteration passes>
+    stage_verdict: {"stage_id": str,
+                    "verdict": StageVerdict.model_dump(mode="json")}
     stage_done:    {"result": StageResult.model_dump(mode="json")}
     stage_failed:  {"result": StageResult.model_dump(mode="json"),
                     "error":  str}
@@ -40,6 +42,7 @@ import threading
 from collections.abc import Callable
 from typing import Any, Literal
 
+from .config import LLMRuntimeConfig
 from .models import (
     LatticeDesign,
     ParsedRequirements,
@@ -47,6 +50,7 @@ from .models import (
     StagePlan,
     StageResult,
     StageSpec,
+    StageVerdict,
     VocsVariable,
     resolved_beam,
 )
@@ -68,7 +72,12 @@ from .simulation import DEFAULT_NUM_PARTICLES, simulate_design
 logger = logging.getLogger(__name__)
 
 StageEvent = Literal[
-    "stage_started", "stage_iter", "stage_done", "stage_failed", "stage_skipped"
+    "stage_started",
+    "stage_iter",
+    "stage_verdict",
+    "stage_done",
+    "stage_failed",
+    "stage_skipped",
 ]
 OnStageEvent = Callable[[dict[str, Any]], None]
 
@@ -181,6 +190,22 @@ def _select_objectives_for_stage(
     return [typed_objectives[i] for i in indices]
 
 
+# Fail-open placeholder verdict emitted when no LLM is configured (fast path)
+# or the judge raises. Kept as a factory so callers get a fresh instance —
+# StageVerdict is a Pydantic model and shared instances would be surprising.
+def _placeholder_verdict(reason: str) -> StageVerdict:
+    return StageVerdict(
+        feasible=True,
+        confidence=0.0,
+        reason=reason,
+        should_reoptimize=False,
+        next_action="accept",
+    )
+
+
+JudgeCallable = Callable[..., StageVerdict]
+
+
 def run_stage_plan(
     plan: StagePlan,
     lattice: LatticeDesign,
@@ -193,6 +218,9 @@ def run_stage_plan(
     seed: int = 42,
     num_particles: int = DEFAULT_NUM_PARTICLES,
     user_variables: dict[str, VocsVariable] | None = None,
+    runtime: LLMRuntimeConfig | None = None,
+    completion_client: Any | None = None,
+    judge: JudgeCallable | None = None,
 ) -> list[StageResult]:
     """Sequentially drive each ``StageSpec``, feeding tuned lattices forward.
 
@@ -348,6 +376,26 @@ def run_stage_plan(
             tuned_lattice=tuned_lattice,
             simulation_result=tuned_sim,
         )
+        # Step-5 judge: annotate the result BEFORE freezing so a future
+        # step-6 abort_plan verdict can veto the freeze without moving the
+        # hook. Runtime=None (fast path) synthesizes a placeholder; a judge
+        # exception fails open — the stage still accepts.
+        result.verdict = _judge_stage_or_fail_open(
+            requirements,
+            stage,
+            stage_objectives,
+            memory.frozen,
+            result,
+            runtime,
+            completion_client,
+            judge,
+        )
+        _emit(
+            "stage_verdict",
+            stage,
+            index,
+            {"stage_id": stage.id, "verdict": result.verdict.model_dump(mode="json")},
+        )
         results.append(result)
         memory.completed_stages.append(result)
         # Freeze this stage's tuned variables so later stages don't
@@ -359,6 +407,48 @@ def run_stage_plan(
         _emit("stage_done", stage, index, {"result": result.model_dump(mode="json")})
 
     return results
+
+
+def _judge_stage_or_fail_open(
+    requirements: ParsedRequirements,
+    stage: StageSpec,
+    stage_objectives: list[TypedObjective],
+    frozen_snapshot: dict[str, float],
+    result: StageResult,
+    runtime: LLMRuntimeConfig | None,
+    completion_client: Any | None,
+    judge: JudgeCallable | None,
+) -> StageVerdict:
+    """Run the step-5 stage judge, or synthesize a placeholder verdict.
+
+    ``runtime is None`` is the fast-path signal: no LLM configured (or
+    lattice+beam supplied without a prompt), so the orchestrator must
+    NOT call the judge. Returns the placeholder verdict inline; the
+    caller pattern (annotation-only) means downstream freeze + skip logic
+    is unaffected by the verdict content in step 5.
+
+    A judge exception (network failure, malformed JSON, validation error)
+    fails open: the stage still accepts, the verdict records the error
+    string so it surfaces in the UI, and the plan keeps running. The same
+    contract sparse-eval's LLM judge uses.
+    """
+    if runtime is None or judge is None:
+        return _placeholder_verdict("no LLM configured; stage judge skipped")
+    try:
+        return judge(
+            requirements=requirements,
+            stage=stage,
+            stage_objectives=stage_objectives,
+            frozen_snapshot=dict(frozen_snapshot),
+            result=result,
+            config=runtime,
+            completion_client=completion_client,
+        )
+    except Exception as exc:  # noqa: BLE001 — fail-open by design
+        detail = repr(exc)
+        if len(detail) > 400:
+            detail = detail[:400] + "..."
+        return _placeholder_verdict(f"stage judge failed: {detail}")
 
 
 def _resolve_starting_lattice(
