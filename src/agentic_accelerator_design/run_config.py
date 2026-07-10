@@ -87,3 +87,19 @@ _MAX_BUDGET_BY_MODE: dict[RunMode, int] = {
 def max_budget(config: RunConfig) -> int:
     """Ceiling on ``optimization_budget`` for the given run mode."""
     return _MAX_BUDGET_BY_MODE[config.mode]
+
+
+# Step-6 per-stage retry cap: how many EXTRA attempts run_stage_plan makes
+# for a stage whose judge votes retry_same_stage. Total attempts = 1 + this.
+# 0 disables retries (test mode — deterministic single-attempt runs so the
+# byte-parity fixtures stay stable); dev/prod default to 2 (up to 3 tries).
+_MAX_STAGE_RETRIES_BY_MODE: dict[RunMode, int] = {
+    "test": 0,
+    "dev": 2,
+    "prod": 2,
+}
+
+
+def max_stage_retries(config: RunConfig) -> int:
+    """Per-stage retry cap for the given run mode. Zero disables retries."""
+    return _MAX_STAGE_RETRIES_BY_MODE[config.mode]

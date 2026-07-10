@@ -323,6 +323,9 @@ def test_stages_step_writes_spec_and_result_per_stage(tmp_path, monkeypatch):
     result = json.loads(result_path.read_text())
     assert result["stage_id"] == "stage-1"
     assert result["status"] == "ok"
+    # Byte-parity guard: single-attempt runs must NOT introduce a
+    # prior_attempts key into result.json (step-6 commit 2 pop rule).
+    assert "prior_attempts" not in result
 
 
 def test_finalize_run_populates_stage_ids_only_when_present(tmp_path, monkeypatch):

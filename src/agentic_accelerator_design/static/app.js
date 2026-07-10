@@ -954,6 +954,16 @@ function connectSSE(runId) {
     renderStages();
   });
 
+  src.addEventListener('stage_aborted', e => {
+    const evt = JSON.parse(e.data);
+    upsertStage(evt.stage_id, {
+      status: 'aborted',
+      result: evt.payload.result,
+      reason: evt.payload.reason,
+    });
+    renderStages();
+  });
+
   src.addEventListener('stage_skipped', e => {
     const evt = JSON.parse(e.data);
     upsertStage(evt.stage_id, {
@@ -966,6 +976,31 @@ function connectSSE(runId) {
   src.addEventListener('stage_verdict', e => {
     const evt = JSON.parse(e.data);
     upsertStage(evt.stage_id, { verdict: evt.payload.verdict });
+    renderStages();
+  });
+
+  src.addEventListener('stage_retry_attempting', e => {
+    // Step-6 retry: freeze the losing attempt's verdict + loss into a
+    // pending pill so the card can show "attempt 2 of 3" even before the
+    // next attempt's stage_verdict arrives. The final list of
+    // prior_attempts arrives with stage_done via result.prior_attempts,
+    // so this only feeds the mid-retry UI.
+    const evt = JSON.parse(e.data);
+    const existing = state.stages[evt.stage_id] || {};
+    const pending = existing.pendingRetries || [];
+    pending.push({
+      attempt_index: pending.length,
+      best_loss: evt.payload.prior_loss,
+      verdict: existing.verdict || null,
+    });
+    upsertStage(evt.stage_id, {
+      pendingRetries: pending,
+      currentAttempt: evt.payload.attempt,
+      maxAttempts: evt.payload.max_attempts,
+      // Reset the per-iter buffer so the next attempt's loss chart
+      // doesn't stack on the losing attempt's trace.
+      latestIter: null,
+    });
     renderStages();
   });
 
@@ -1604,7 +1639,26 @@ function renderStageCard(stageId, stage) {
   descEl.textContent = stage.spec?.description || '';
   const statusEl = document.createElement('div');
   statusEl.className = `stage-card-status ${stage.status || ''}`;
-  statusEl.textContent = stage.status || 'pending';
+  // Step-6 pill wording, in priority order:
+  //  - mid-retry: "attempt N/M" (running, prior attempts recorded)
+  //  - retried + accepted: "done (attempt N of M selected)"
+  //  - retried + aborted:  "aborted after N attempts (judge veto)"
+  //  - single-attempt aborted: "aborted (judge veto)"  [commit 1 wording]
+  //  - otherwise: pre-step-6 status text  [byte-parity]
+  const priorAttempts =
+    stage.result?.prior_attempts?.length ?? stage.pendingRetries?.length ?? 0;
+  const totalAttempts = priorAttempts + 1;
+  if (stage.status === 'running' && stage.currentAttempt) {
+    statusEl.textContent = `attempt ${stage.currentAttempt}/${stage.maxAttempts}`;
+  } else if (stage.status === 'aborted' && priorAttempts > 0) {
+    statusEl.textContent = `aborted after ${totalAttempts} attempts (judge veto)`;
+  } else if (stage.status === 'aborted') {
+    statusEl.textContent = 'aborted (judge veto)';
+  } else if (stage.status === 'done' && priorAttempts > 0) {
+    statusEl.textContent = `done (attempt ${totalAttempts} of ${totalAttempts} selected)`;
+  } else {
+    statusEl.textContent = stage.status || 'pending';
+  }
   header.append(idEl, descEl, statusEl);
 
   const body = document.createElement('div');
@@ -1619,6 +1673,26 @@ function renderStageCard(stageId, stage) {
   if (iters != null) body.appendChild(row('Iterations', String(iters)));
   if (stage.status === 'skipped' && stage.reason) body.appendChild(row('Skipped', stage.reason));
   if (stage.status === 'error' && stage.error) body.appendChild(row('Error', stage.error));
+  if (stage.status === 'aborted' && stage.reason) body.appendChild(row('Aborted', stage.reason));
+
+  // Step-6 attempt history. Prefer the finalized list from the winning
+  // StageResult (arrives via stage_done); fall back to the in-flight
+  // pendingRetries list while a stage is mid-retry. Only render the
+  // block when there's actually history — single-attempt cards stay
+  // byte-identical to pre-step-6 DOM.
+  const attemptList = stage.result?.prior_attempts?.length
+    ? stage.result.prior_attempts
+    : (stage.pendingRetries?.length ? stage.pendingRetries : null);
+  if (attemptList) {
+    const wrap = document.createElement('div');
+    wrap.className = 'stage-attempts';
+    const heading = document.createElement('div');
+    heading.className = 'stage-attempts-heading';
+    heading.textContent = `Retry history (${attemptList.length} prior)`;
+    wrap.appendChild(heading);
+    attemptList.forEach((a, i) => wrap.appendChild(renderAttemptRow(a, i)));
+    body.appendChild(wrap);
+  }
 
   // Step-5 verdict chip. Hydrate from live SSE (stage.verdict) or from
   // persisted result.json (stage.result.verdict). Confidence 0.0 is the
@@ -1659,6 +1733,35 @@ function renderStageCard(stageId, stage) {
   }
 }
 
+function renderAttemptRow(attempt, index) {
+  // Renders one entry in the .stage-attempts list. Accepts the lean
+  // shape emitted by orchestrator._dump_stage_result — {attempt_index,
+  // best_loss, verdict:{next_action, reason}} — plus the mid-retry
+  // pendingRetries shape which has the same three keys.
+  const r = document.createElement('div');
+  r.className = 'stage-attempt-row';
+  const idx = document.createElement('span');
+  idx.className = 'stage-attempt-idx';
+  idx.textContent = `#${index + 1}`;
+  const loss = document.createElement('span');
+  loss.className = 'stage-attempt-loss';
+  loss.textContent = attempt.best_loss != null
+    ? attempt.best_loss.toExponential(3)
+    : '—';
+  const action = document.createElement('span');
+  action.className = 'stage-attempt-action';
+  action.textContent = attempt.verdict?.next_action || '—';
+  const reason = document.createElement('div');
+  reason.className = 'stage-attempt-reason';
+  reason.textContent = attempt.verdict?.reason || '';
+  const top = document.createElement('div');
+  top.className = 'stage-attempt-top';
+  top.append(idx, loss, action);
+  r.append(top);
+  if (reason.textContent) r.appendChild(reason);
+  return r;
+}
+
 function hydrateStagesFromRun(runData) {
   // Called by loadRun/renderPastRun when a past-run's /api/run response
   // includes a non-legacy stages[] bundle. Populates state.stages so
@@ -1670,10 +1773,18 @@ function hydrateStagesFromRun(runData) {
   for (const bundle of stages) {
     const result = bundle.artifacts?.result || {};
     const spec = bundle.artifacts?.spec || {};
+    // Past-run replay: an aborted stage's reason lives on verdict.reason
+    // (persisted inside result.json) rather than on a separate SSE
+    // payload. Thread it through so renderStageCard's 'Aborted' row
+    // matches what live runs show.
+    const reason = result.status === 'aborted'
+      ? (result.verdict?.reason || '')
+      : undefined;
     upsertStage(bundle.id, {
       spec,
       status: result.status || 'done',
       result,
+      ...(reason !== undefined ? { reason } : {}),
     });
   }
   showSection('sec-stages');

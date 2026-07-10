@@ -763,13 +763,26 @@ class StageResult(BaseModel):
     """
 
     stage_id: str
-    status: Literal["ok", "failed", "skipped"]
+    # 'aborted' is the step-6 status for a stage whose optimizer produced a
+    # usable OptimizationResult but whose LLM judge voted next_action=
+    # 'abort_plan'. The tuned artifacts stay populated (unlike 'failed'
+    # where the optimizer itself couldn't produce them), and no 'error'
+    # string is required — the abort reason lives on verdict.reason.
+    status: Literal["ok", "failed", "skipped", "aborted"]
     problem: OptimizationProblem | None = None
     optimization_result: OptimizationResult | None = None
     tuned_lattice: LatticeDesign | None = None
     simulation_result: SimulationResult | None = None
     error: str | None = None
     verdict: StageVerdict | None = None
+    # Step-6 per-stage retry history: earlier attempts whose verdicts said
+    # retry_same_stage, in chronological order. The winning (accepted or
+    # aborted) attempt is THIS StageResult; prior_attempts are the tries
+    # that came before it. Default [] keeps every pre-step-6 legacy result
+    # constructible and validating cleanly; the orchestrator + persistence
+    # layer pop the key when the list is empty so single-attempt runs
+    # produce byte-identical result.json output.
+    prior_attempts: list["StageResult"] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _validate_error_iff_failed(self) -> "StageResult":
@@ -777,6 +790,20 @@ class StageResult(BaseModel):
             raise ValueError("status='failed' requires a non-empty error message")
         if self.status != "failed" and self.error is not None:
             raise ValueError("error may only be set when status='failed'")
+        return self
+
+    @model_validator(mode="after")
+    def _validate_prior_attempts_not_nested(self) -> "StageResult":
+        # Non-nesting invariant: retry history is one level deep. A
+        # prior_attempts element with its OWN prior_attempts would let
+        # the tree branch arbitrarily, which nothing in the pipeline
+        # produces and which no consumer knows how to render.
+        for pa in self.prior_attempts:
+            if pa.prior_attempts:
+                raise ValueError(
+                    "prior_attempts entries must themselves have "
+                    "prior_attempts=[]; retry history is one level deep"
+                )
         return self
 
 
