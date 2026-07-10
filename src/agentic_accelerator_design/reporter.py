@@ -247,6 +247,16 @@ def _build_v2_prompt(
                 )
             if sr.error:
                 stage_lines.append(f"      error: {sr.error}")
+            # Step-5 verdict: advisory context so the reporter LLM can
+            # narrate the stage-level judge's take. Skip zero-confidence
+            # placeholders — those carry no signal.
+            v = sr.verdict
+            if v is not None and v.confidence > 0.0:
+                stage_lines.append(
+                    f"      judge: feasible={v.feasible} "
+                    f"(conf={v.confidence:.2f}, next_action={v.next_action}); "
+                    f"{v.reason}"
+                )
         parts.append("\n".join(stage_lines))
     return "\n\n".join(parts)
 

@@ -1125,3 +1125,23 @@ circle.opt-plot-dot    { fill: var(--text-muted); opacity: .55; }
   line-height: 1.5;
 }
 .stage-report-metrics { display: flex; flex-direction: column; gap: 2px; }
+
+/* Step-5 per-stage judge verdict chip (rendered inside .stage-card-body) */
+.stage-verdict-chip {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  line-height: 1.45;
+  border: 1px solid var(--bg);
+}
+.stage-verdict-chip.pass    { background: rgba(0, 200, 100, 0.08); color: #6ee7a3; }
+.stage-verdict-chip.fail    { background: rgba(220, 60, 60, 0.08); color: #ff8080; }
+.stage-verdict-chip.neutral { color: var(--text-muted); }
+.stage-verdict-chip-label { font-weight: 600; text-transform: uppercase; letter-spacing: 0.4px; }
+.stage-verdict-chip-conf  { color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.stage-verdict-chip-reason {
+  color: var(--text);
+  margin-top: 4px;
+  font-weight: 400;
+}

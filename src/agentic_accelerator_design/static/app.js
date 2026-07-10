@@ -963,6 +963,12 @@ function connectSSE(runId) {
     renderStages();
   });
 
+  src.addEventListener('stage_verdict', e => {
+    const evt = JSON.parse(e.data);
+    upsertStage(evt.stage_id, { verdict: evt.payload.verdict });
+    renderStages();
+  });
+
   src.addEventListener('sparse_eval_iter', e => {
     const iter = JSON.parse(e.data);
     if (state.sparseResetPending || iter.i === 0) {
@@ -1613,6 +1619,29 @@ function renderStageCard(stageId, stage) {
   if (iters != null) body.appendChild(row('Iterations', String(iters)));
   if (stage.status === 'skipped' && stage.reason) body.appendChild(row('Skipped', stage.reason));
   if (stage.status === 'error' && stage.error) body.appendChild(row('Error', stage.error));
+
+  // Step-5 verdict chip. Hydrate from live SSE (stage.verdict) or from
+  // persisted result.json (stage.result.verdict). Confidence 0.0 is the
+  // placeholder emitted when no LLM was configured — render as neutral,
+  // not as a strong feasibility signal.
+  const verdict = stage.verdict || stage.result?.verdict;
+  if (verdict && verdict.reason) {
+    const chip = document.createElement('div');
+    let tone = 'neutral';
+    if (verdict.confidence > 0.0) tone = verdict.feasible ? 'pass' : 'fail';
+    chip.className = `stage-verdict-chip ${tone}`;
+    const label = document.createElement('span');
+    label.className = 'stage-verdict-chip-label';
+    label.textContent = verdict.feasible ? 'feasible' : 'infeasible';
+    const conf = document.createElement('span');
+    conf.className = 'stage-verdict-chip-conf';
+    conf.textContent = ` · ${(verdict.confidence ?? 0).toFixed(2)}`;
+    const reason = document.createElement('div');
+    reason.className = 'stage-verdict-chip-reason';
+    reason.textContent = verdict.reason;
+    chip.append(label, conf, reason);
+    body.appendChild(chip);
+  }
 
   header.addEventListener('click', () => body.classList.toggle('hidden'));
   card.append(header, body);
