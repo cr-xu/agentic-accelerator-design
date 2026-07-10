@@ -1111,3 +1111,17 @@ circle.opt-plot-dot    { fill: var(--text-muted); opacity: .55; }
   font-variant-numeric: tabular-nums;
 }
 .stage-metric-row span:first-child { color: var(--text-muted); }
+
+/* Per-stage report block appended by renderReport (step 4 commit 3) */
+.stage-report {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--bg);
+  font-size: 12px;
+}
+.stage-report-notes {
+  color: var(--text);
+  margin-bottom: 6px;
+  line-height: 1.5;
+}
+.stage-report-metrics { display: flex; flex-direction: column; gap: 2px; }

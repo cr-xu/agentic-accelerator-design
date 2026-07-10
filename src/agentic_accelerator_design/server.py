@@ -2005,6 +2005,9 @@ def _report_step(run: Run) -> None:
                 lattice_file_path=run.lattice_file_path,
                 beam_file_path=run.beam_file_path,
                 chromaticity=run.tuned_chromaticity or run.chromaticity,
+                stage_results=run.stage_results or None,
+                stage_plan=run.stage_plan,
+                typed_objectives=run.typed_objectives,
             )
         except Exception as exc:
             run.push("step", {"step": "step-reporter", "status": "error"})
@@ -2023,6 +2026,9 @@ def _report_step(run: Run) -> None:
                 config=config,
                 sparse_verdict=run.sparse_verdict,
                 chromaticity=run.tuned_chromaticity or run.chromaticity,
+                stage_results=run.stage_results or None,
+                stage_plan=run.stage_plan,
+                typed_objectives=run.typed_objectives,
             )
         except Exception as exc:
             run.push("step", {"step": "step-reporter", "status": "error"})
