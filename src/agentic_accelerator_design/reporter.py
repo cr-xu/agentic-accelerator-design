@@ -21,6 +21,7 @@ from .models import (
     StageReport,
     StageResult,
     StageSpec,
+    StageVerdict,
 )
 from .objectives_transform import (
     ChromaticityMatch,
@@ -246,6 +247,16 @@ def _build_v2_prompt(
                 )
             if sr.error:
                 stage_lines.append(f"      error: {sr.error}")
+            # Step-5 verdict: advisory context so the reporter LLM can
+            # narrate the stage-level judge's take. Skip zero-confidence
+            # placeholders — those carry no signal.
+            v = sr.verdict
+            if v is not None and v.confidence > 0.0:
+                stage_lines.append(
+                    f"      judge: feasible={v.feasible} "
+                    f"(conf={v.confidence:.2f}, next_action={v.next_action}); "
+                    f"{v.reason}"
+                )
         parts.append("\n".join(stage_lines))
     return "\n\n".join(parts)
 
@@ -723,6 +734,120 @@ def _twiss_rows(
             continue
         rows.append(f"| {label} | {init_v:.3g} | {tuned_v:.3g} |")
     return rows
+
+
+_STAGE_JUDGE_SYSTEM_PROMPT = (
+    "You judge a single stage of a multi-stage particle-accelerator "
+    "optimization run. You see the stage's typed objectives, the frozen "
+    "variables carried over from prior stages, the loss trajectory the "
+    "optimizer produced, and the tuned Twiss/beam parameters at the exit "
+    "of the tuned lattice. Return ONLY a JSON object with: "
+    "'feasible' (bool: did this stage's optimizer meaningfully hit its "
+    "own objectives — NOT the whole run's, just this stage's), "
+    "'confidence' (float in [0.0, 1.0] — 0.9+ for clear success or clear "
+    "failure, 0.3-0.7 for ambiguous outcomes, ≤0.2 when signals conflict), "
+    "'reason' (≤600 chars, 1-3 short sentences, physics-informed — cite "
+    "the concrete numbers you saw), 'should_reoptimize' (bool: would a "
+    "rerun of THIS stage with the same objectives realistically do better), "
+    "and 'next_action' ('accept' | 'retry_same_stage' | 'abort_plan'). "
+    "'accept' is the default — the stage's outcome is good enough to freeze "
+    "and move on. 'retry_same_stage' means the stage's objectives are "
+    "reachable but the optimizer under-converged (e.g. loss trace hadn't "
+    "plateaued, or a re-seed would likely help). 'abort_plan' means this "
+    "stage's failure invalidates downstream stages (e.g. β_x diverged so "
+    "the frozen quadrupole values will corrupt every later stage's starting "
+    "lattice). NOTE: the current orchestrator STORES your next_action but "
+    "does not act on it — future work will consume it. Do not include "
+    "markdown fences around the JSON."
+)
+
+
+def judge_stage_result(
+    *,
+    requirements: ParsedRequirements,
+    stage: StageSpec,
+    stage_objectives: list[TypedObjective],
+    frozen_snapshot: dict[str, float],
+    result: StageResult,
+    config: LLMRuntimeConfig,
+    completion_client: CompletionClient | None = None,
+) -> StageVerdict:
+    """LLM judgment of one stage's outcome.
+
+    Mirrors :func:`judge_sparse_eval`'s propagate-on-exception contract —
+    the orchestrator catches, synthesizes a fail-open StageVerdict, and
+    keeps running. Never called on the fast path: the caller must gate on
+    ``runtime is None`` upstream.
+    """
+    client = completion_client or _load_litellm_completion()
+    response = client(
+        model=config.litellm_model,
+        api_key=config.api_key,
+        api_base=str(config.api_base),
+        messages=[
+            {"role": "system", "content": _STAGE_JUDGE_SYSTEM_PROMPT},
+            {
+                "role": "user",
+                "content": _build_stage_judge_prompt(
+                    requirements, stage, stage_objectives, frozen_snapshot, result
+                ),
+            },
+        ],
+    )
+    text = _response_text(response).strip()
+    if text.startswith("```"):
+        text = text.split("```", 2)[1]
+        if text.startswith("json"):
+            text = text[4:]
+        text = text.strip()
+    if text.endswith("```"):
+        text = text.rsplit("```", 1)[0].strip()
+    return StageVerdict.model_validate(json.loads(text))
+
+
+def _build_stage_judge_prompt(
+    requirements: ParsedRequirements,
+    stage: StageSpec,
+    stage_objectives: list[TypedObjective],
+    frozen_snapshot: dict[str, float],
+    result: StageResult,
+) -> str:
+    parts = [
+        "Requirements:\n" + requirements.model_dump_json(indent=2),
+        "Stage under judgment:\n" + stage.model_dump_json(indent=2),
+        "Stage objectives (typed):\n"
+        + json.dumps([o.model_dump(mode="json") for o in stage_objectives], indent=2),
+        "Frozen variables carried in from prior stages (name → value):\n"
+        + json.dumps(frozen_snapshot, indent=2, sort_keys=True),
+    ]
+    opt = result.optimization_result
+    if opt is not None:
+        loss_trace = [it.loss for it in opt.iterations]
+        parts.append(
+            f"Optimizer trace — {len(loss_trace)} evaluations.\n"
+            f"Loss trace: {loss_trace}\n"
+            f"Initial loss: {opt.initial_loss}\n"
+            f"Best loss: {opt.best_loss}\n"
+            f"Best params: {opt.best_params}"
+        )
+    else:
+        parts.append("Optimizer produced no result (stage failed before running).")
+    sim = result.simulation_result
+    if sim is not None and sim.status == "ok":
+        out = sim.outgoing
+        parts.append(
+            "Tuned lattice exit Twiss/beam:\n"
+            f"β_x={out.beta_x_m:.4g} m, α_x={out.alpha_x:.4g}, "
+            f"β_y={out.beta_y_m:.4g} m, α_y={out.alpha_y:.4g}, "
+            f"σ_x={out.sigma_x_m:.4g} m, σ_y={out.sigma_y_m:.4g} m."
+        )
+    elif sim is not None:
+        parts.append(
+            f"Tuned simulation status={sim.status} — {sim.error or 'no detail'}."
+        )
+    if result.status == "failed" and result.error:
+        parts.append(f"Stage terminated with error: {result.error}")
+    return "\n\n".join(parts)
 
 
 def _load_litellm_completion() -> CompletionClient:

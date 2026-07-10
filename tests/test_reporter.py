@@ -957,3 +957,135 @@ def test_generate_report_v2_prompt_includes_stages_block_when_stage_results_pres
     assert "Stages" in user_msg
     assert "stage-1" in user_msg
     assert "twiss_match" in user_msg
+
+
+# ---------------------------------------------------------------------------
+# Step 5 commit 3: stage verdict threaded into the reporter LLM prompt
+# ---------------------------------------------------------------------------
+
+
+def test_generate_report_v2_prompt_includes_stage_verdict_reason():
+    """A populated StageVerdict (confidence > 0) should surface in the
+    'Stages' block so the reporter LLM narrates the judge's take."""
+    from agentic_accelerator_design.models import (
+        StagePlan,
+        StageResult,
+        StageSpec,
+        StageVerdict,
+    )
+    from agentic_accelerator_design.objectives_transform import TwissMatch
+
+    captured: list[dict] = []
+
+    def _capture_client(**kwargs):
+        captured.append(kwargs)
+        return {
+            "choices": [
+                {"message": {"content": json.dumps({"name": "n", "report": "r"})}}
+            ]
+        }
+
+    requirements, lattice, sim, opt = _v2_inputs()
+    typed = [TwissMatch(beta_x_m=3.0)]
+    plan = StagePlan(
+        stages=[StageSpec(id="stage-1", description="Match Twiss", objectives=[0])]
+    )
+    stage_result = StageResult(
+        stage_id="stage-1",
+        status="ok",
+        optimization_result=_opt_ok(),
+        tuned_lattice=lattice,
+        simulation_result=_tuned_sim(3.0),
+        verdict=StageVerdict(
+            feasible=True,
+            confidence=0.85,
+            reason="β_x match within 2% of target; α_x closed to 0.03.",
+            next_action="accept",
+        ),
+    )
+    config = LLMRuntimeConfig(
+        model="fake",
+        provider="openai",
+        api_key="sk-fake",
+        api_base="https://fake.example.com/v1",
+    )
+    generate_report(
+        requirements=requirements,
+        lattice=lattice,
+        simulation=sim,
+        optimization=opt,
+        tuned_simulation=_tuned_sim(3.0),
+        config=config,
+        completion_client=_capture_client,
+        stage_results=[stage_result],
+        stage_plan=plan,
+        typed_objectives=typed,
+    )
+    user_msg = captured[0]["messages"][1]["content"]
+    assert "judge:" in user_msg
+    assert "feasible=True" in user_msg
+    assert "next_action=accept" in user_msg
+    assert "β_x match within 2%" in user_msg
+
+
+def test_generate_report_v2_prompt_omits_placeholder_verdict():
+    """A zero-confidence placeholder verdict (fast path / judge exception)
+    carries no signal — it should NOT be threaded into the prompt so the
+    reporter LLM doesn't hallucinate a judge that never really ran."""
+    from agentic_accelerator_design.models import (
+        StagePlan,
+        StageResult,
+        StageSpec,
+        StageVerdict,
+    )
+    from agentic_accelerator_design.objectives_transform import TwissMatch
+
+    captured: list[dict] = []
+
+    def _capture_client(**kwargs):
+        captured.append(kwargs)
+        return {
+            "choices": [
+                {"message": {"content": json.dumps({"name": "n", "report": "r"})}}
+            ]
+        }
+
+    requirements, lattice, sim, opt = _v2_inputs()
+    typed = [TwissMatch(beta_x_m=3.0)]
+    plan = StagePlan(
+        stages=[StageSpec(id="stage-1", description="Match Twiss", objectives=[0])]
+    )
+    stage_result = StageResult(
+        stage_id="stage-1",
+        status="ok",
+        optimization_result=_opt_ok(),
+        tuned_lattice=lattice,
+        simulation_result=_tuned_sim(3.0),
+        verdict=StageVerdict(
+            feasible=True,
+            confidence=0.0,
+            reason="no LLM configured; stage judge skipped",
+            next_action="accept",
+        ),
+    )
+    config = LLMRuntimeConfig(
+        model="fake",
+        provider="openai",
+        api_key="sk-fake",
+        api_base="https://fake.example.com/v1",
+    )
+    generate_report(
+        requirements=requirements,
+        lattice=lattice,
+        simulation=sim,
+        optimization=opt,
+        tuned_simulation=_tuned_sim(3.0),
+        config=config,
+        completion_client=_capture_client,
+        stage_results=[stage_result],
+        stage_plan=plan,
+        typed_objectives=typed,
+    )
+    user_msg = captured[0]["messages"][1]["content"]
+    assert "judge:" not in user_msg
+    assert "no LLM configured" not in user_msg

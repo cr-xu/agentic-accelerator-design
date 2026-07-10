@@ -279,7 +279,16 @@ def test_run_stage_plan_single_stage_emits_started_iter_done_events(monkeypatch)
     }
 
     kinds = [e["event"] for e in events]
-    assert kinds == ["stage_started", "stage_iter", "stage_iter", "stage_done"]
+    # stage_verdict lands between stage_iter and stage_done when the
+    # runtime is None: the orchestrator synthesizes a placeholder
+    # StageVerdict without any LLM call and emits the same event.
+    assert kinds == [
+        "stage_started",
+        "stage_iter",
+        "stage_iter",
+        "stage_verdict",
+        "stage_done",
+    ]
     for e in events:
         assert e["stage_id"] == "stage-1"
         assert e["stage_index"] == 0

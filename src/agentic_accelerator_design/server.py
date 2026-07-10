@@ -66,7 +66,12 @@ from .optimization import (
 from .orchestrator import derive_stage_plan, run_stage_plan
 from .parser import parse_requirements
 from .planner import design_lattice_with_constraint_retry
-from .reporter import build_deterministic_report, generate_report, judge_sparse_eval
+from .reporter import (
+    build_deterministic_report,
+    generate_report,
+    judge_sparse_eval,
+    judge_stage_result,
+)
 from .run_config import RunConfig, load_run_config_from_env, max_budget
 from .simulation import augment_lattice_units, simulate_design
 from .simulation_backends import get_backend
@@ -386,9 +391,7 @@ async def api_set_budget(req: BudgetRequest):
     if not (1 <= req.budget <= cap):
         raise HTTPException(
             status_code=400,
-            detail=(
-                f"Budget must be between 1 and {cap} in " f"{run.config.mode!r} mode."
-            ),
+            detail=(f"Budget must be between 1 and {cap} in {run.config.mode!r} mode."),
         )
     run.budget_value = req.budget
     run.budget_event.set()
@@ -1727,6 +1730,27 @@ def _stages_step(run: Run) -> None:
                 },
             )
             run.push("stage_skipped", event)
+        elif kind == "stage_verdict":
+            # Judge annotation; the verdict rides on StageResult into
+            # result.json via stage_done, so no separate artifact is
+            # written. Forward the event only.
+            run.push("stage_verdict", event)
+
+    # Step-5 gate: skip the LLM judge on the fast path (both lattice and
+    # beam files supplied — invariant "fast path never calls LLM"). Off
+    # the fast path, resolve the reporter LLM config; if the resolver
+    # itself fails, degrade to the placeholder path rather than aborting
+    # the run.
+    fast_path = run.lattice_file_path is not None and run.beam_file_path is not None
+    stage_runtime = None
+    stage_judge_fn = None
+    if not fast_path:
+        try:
+            stage_runtime = resolve_report_llm_config()
+            stage_judge_fn = judge_stage_result
+        except Exception:
+            stage_runtime = None
+            stage_judge_fn = None
 
     stage_results = run_stage_plan(
         plan=plan,
@@ -1739,6 +1763,8 @@ def _stages_step(run: Run) -> None:
         bayes_evaluations=bayes_n,
         seed=run.seed,
         user_variables=run.user_variables,
+        runtime=stage_runtime,
+        judge=stage_judge_fn,
     )
     run.stage_results = stage_results
 

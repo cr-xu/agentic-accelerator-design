@@ -19,6 +19,7 @@ from agentic_accelerator_design.models import (
     StagePlan,
     StageResult,
     StageSpec,
+    StageVerdict,
     TwissPoint,
 )
 
@@ -361,3 +362,160 @@ def test_json_roundtrip_stage_memory_with_frozen_and_history():
     )
     roundtripped = StageMemory.model_validate_json(memory.model_dump_json())
     assert roundtripped.model_dump() == memory.model_dump()
+
+
+# ---------------------------------------------------------------------------
+# StageVerdict: step-5 per-stage LLM judgment schema
+# ---------------------------------------------------------------------------
+
+
+def test_stage_verdict_minimal_construction_uses_defaults():
+    v = StageVerdict(feasible=True, confidence=0.75, reason="β_x match within 2%")
+    assert v.feasible is True
+    assert v.confidence == 0.75
+    assert v.should_reoptimize is False
+    assert v.next_action == "accept"
+
+
+def test_stage_verdict_rejects_confidence_below_zero():
+    with pytest.raises(ValidationError):
+        StageVerdict(feasible=True, confidence=-0.01, reason="x")
+
+
+def test_stage_verdict_rejects_confidence_above_one():
+    with pytest.raises(ValidationError):
+        StageVerdict(feasible=True, confidence=1.01, reason="x")
+
+
+def test_stage_verdict_confidence_zero_and_one_are_valid_bounds():
+    StageVerdict(feasible=True, confidence=0.0, reason="no signal")
+    StageVerdict(feasible=True, confidence=1.0, reason="perfect match")
+
+
+def test_stage_verdict_rejects_empty_reason():
+    with pytest.raises(ValidationError):
+        StageVerdict(feasible=True, confidence=0.5, reason="")
+
+
+def test_stage_verdict_rejects_reason_above_600_chars():
+    with pytest.raises(ValidationError):
+        StageVerdict(feasible=True, confidence=0.5, reason="x" * 601)
+
+
+def test_stage_verdict_accepts_reason_at_600_char_boundary():
+    v = StageVerdict(feasible=True, confidence=0.5, reason="x" * 600)
+    assert len(v.reason) == 600
+
+
+@pytest.mark.parametrize("action", ["accept", "retry_same_stage", "abort_plan"])
+def test_stage_verdict_next_action_accepts_all_enum_values(action):
+    v = StageVerdict(feasible=False, confidence=0.3, reason="ξ off", next_action=action)
+    assert v.next_action == action
+
+
+def test_stage_verdict_next_action_rejects_unknown_value():
+    with pytest.raises(ValidationError):
+        StageVerdict(
+            feasible=False, confidence=0.3, reason="ξ off", next_action="replan"
+        )
+
+
+def test_stage_verdict_should_reoptimize_defaults_false_and_accepts_true():
+    default = StageVerdict(feasible=False, confidence=0.4, reason="miss")
+    assert default.should_reoptimize is False
+    on = StageVerdict(
+        feasible=False,
+        confidence=0.4,
+        reason="miss",
+        should_reoptimize=True,
+        next_action="retry_same_stage",
+    )
+    assert on.should_reoptimize is True
+
+
+def test_stage_verdict_json_roundtrip_preserves_every_field():
+    v = StageVerdict(
+        feasible=False,
+        confidence=0.9,
+        reason="sextupoles saturated at bounds",
+        should_reoptimize=True,
+        next_action="abort_plan",
+    )
+    round_tripped = StageVerdict.model_validate_json(v.model_dump_json())
+    assert round_tripped.model_dump() == v.model_dump()
+
+
+# ---------------------------------------------------------------------------
+# StageResult.verdict: optional slot for the step-5 judgment
+# ---------------------------------------------------------------------------
+
+
+def test_stage_result_verdict_defaults_to_none():
+    r = StageResult(
+        stage_id="stage-1",
+        status="ok",
+        optimization_result=_opt(),
+        tuned_lattice=_lattice(),
+        simulation_result=_sim(),
+    )
+    assert r.verdict is None
+
+
+def test_stage_result_accepts_populated_verdict_on_ok_status():
+    r = StageResult(
+        stage_id="stage-1",
+        status="ok",
+        optimization_result=_opt(),
+        tuned_lattice=_lattice(),
+        simulation_result=_sim(),
+        verdict=StageVerdict(
+            feasible=True, confidence=0.8, reason="β within tolerance"
+        ),
+    )
+    assert r.verdict is not None
+    assert r.verdict.feasible is True
+
+
+def test_stage_result_accepts_populated_verdict_on_failed_status():
+    r = StageResult(
+        stage_id="stage-1",
+        status="failed",
+        error="opt diverged",
+        verdict=StageVerdict(
+            feasible=False,
+            confidence=0.95,
+            reason="optimizer failed; verdict recorded for step-6 abort",
+            next_action="abort_plan",
+        ),
+    )
+    assert r.verdict is not None
+    assert r.verdict.next_action == "abort_plan"
+
+
+def test_stage_result_json_roundtrip_with_verdict_preserves_field():
+    r = StageResult(
+        stage_id="stage-1",
+        status="ok",
+        optimization_result=_opt(),
+        tuned_lattice=_lattice(),
+        simulation_result=_sim(),
+        verdict=StageVerdict(
+            feasible=True,
+            confidence=0.6,
+            reason="acceptable but retryable",
+            should_reoptimize=True,
+            next_action="retry_same_stage",
+        ),
+    )
+    round_tripped = StageResult.model_validate_json(r.model_dump_json())
+    assert round_tripped.model_dump() == r.model_dump()
+    assert round_tripped.verdict is not None
+    assert round_tripped.verdict.should_reoptimize is True
+
+
+def test_stage_result_json_without_verdict_key_parses_as_none():
+    """Byte-parity guard: legacy pre-step-5 result.json bytes on disk have
+    no 'verdict' key. They must still validate with verdict=None."""
+    legacy = {"stage_id": "stage-1", "status": "skipped"}
+    r = StageResult.model_validate(legacy)
+    assert r.verdict is None
