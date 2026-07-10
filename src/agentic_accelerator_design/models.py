@@ -7,6 +7,7 @@ from pydantic import (
     ConfigDict,
     Field,
     PositiveFloat,
+    computed_field,
     field_validator,
     model_validator,
 )
@@ -449,9 +450,69 @@ class OptimizationResult(BaseModel):
     error: str | None = None
 
 
+class MetricValue(BaseModel):
+    """One named number in a StageReport — β_x at exit, ξ_x, initial vs
+    best loss, etc. ``initial`` is optional so a metric that only reports
+    the final value (e.g. Twiss at exit for a MinimizeFinalBeta stage)
+    doesn't need to synthesize a start. ``delta`` is computed on the fly
+    as ``value - initial`` when both are set; sense drives whether the
+    frontend renders green/red for a positive vs negative delta."""
+
+    name: str = Field(min_length=1, max_length=80)
+    label: str = Field(min_length=1, max_length=120)
+    value: float
+    unit: str = Field(default="", max_length=32)
+    initial: float | None = None
+    sense: Literal["lower_better", "higher_better"] = "lower_better"
+
+    @computed_field
+    @property
+    def delta(self) -> float | None:
+        if self.initial is None:
+            return None
+        return self.value - self.initial
+
+
+class StageReport(BaseModel):
+    """One entry in ReportOutput.stage_reports: what one stage produced,
+    in a shape the reporter, the LLM prompt, and the frontend all read
+    uniformly. status mirrors the SSE step enum ('done', 'skipped',
+    'error'); the map from StageResult.status is StageResult.status='ok'
+    → StageReport.status='done'."""
+
+    stage_id: str = Field(min_length=1, max_length=64)
+    description: str = Field(default="", max_length=400)
+    status: Literal["done", "skipped", "error"]
+    kind: Literal["optimizer", "best-solution", "custom"] = "optimizer"
+    metrics: list[MetricValue] = Field(default_factory=list)
+    notes: str = Field(default="", max_length=800)
+    initial_loss: float | None = None
+    best_loss: float | None = None
+    iterations: int = 0
+    error: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_status_invariants(self) -> "StageReport":
+        if self.status == "skipped" and (
+            self.initial_loss is not None or self.best_loss is not None
+        ):
+            raise ValueError(
+                "status='skipped' forbids initial_loss/best_loss "
+                "(a skipped stage never ran an optimizer)"
+            )
+        if self.status == "error" and not self.error:
+            raise ValueError("status='error' requires a non-empty error message")
+        return self
+
+
 class ReportOutput(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     report: str
+    # Per-stage summaries produced by the multi-stage orchestrator.
+    # Default [] keeps every pre-step-4 legacy call byte-identical: an
+    # empty list serialises to `"stage_reports": []` and existing readers
+    # (which never referenced this key) ignore it.
+    stage_reports: list[StageReport] = Field(default_factory=list)
 
 
 class SparseVerdict(BaseModel):
