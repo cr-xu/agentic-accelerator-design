@@ -763,7 +763,12 @@ class StageResult(BaseModel):
     """
 
     stage_id: str
-    status: Literal["ok", "failed", "skipped"]
+    # 'aborted' is the step-6 status for a stage whose optimizer produced a
+    # usable OptimizationResult but whose LLM judge voted next_action=
+    # 'abort_plan'. The tuned artifacts stay populated (unlike 'failed'
+    # where the optimizer itself couldn't produce them), and no 'error'
+    # string is required — the abort reason lives on verdict.reason.
+    status: Literal["ok", "failed", "skipped", "aborted"]
     problem: OptimizationProblem | None = None
     optimization_result: OptimizationResult | None = None
     tuned_lattice: LatticeDesign | None = None

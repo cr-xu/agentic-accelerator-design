@@ -756,9 +756,9 @@ _STAGE_JUDGE_SYSTEM_PROMPT = (
     "plateaued, or a re-seed would likely help). 'abort_plan' means this "
     "stage's failure invalidates downstream stages (e.g. β_x diverged so "
     "the frozen quadrupole values will corrupt every later stage's starting "
-    "lattice). NOTE: the current orchestrator STORES your next_action but "
-    "does not act on it — future work will consume it. Do not include "
-    "markdown fences around the JSON."
+    "lattice). NOTE: the orchestrator honors 'accept' and 'abort_plan'; "
+    "'retry_same_stage' is not yet honored and is currently treated as "
+    "'accept'. Do not include markdown fences around the JSON."
 )
 
 

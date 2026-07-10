@@ -32,6 +32,8 @@ Per-event ``payload``:
     stage_done:    {"result": StageResult.model_dump(mode="json")}
     stage_failed:  {"result": StageResult.model_dump(mode="json"),
                     "error":  str}
+    stage_aborted: {"result": StageResult.model_dump(mode="json"),
+                    "reason": str}
     stage_skipped: {"reason": str}
 """
 
@@ -77,6 +79,7 @@ StageEvent = Literal[
     "stage_verdict",
     "stage_done",
     "stage_failed",
+    "stage_aborted",
     "stage_skipped",
 ]
 OnStageEvent = Callable[[dict[str, Any]], None]
@@ -396,6 +399,38 @@ def run_stage_plan(
             index,
             {"stage_id": stage.id, "verdict": result.verdict.model_dump(mode="json")},
         )
+        # Step-6 abort branch: when the judge votes abort_plan, mark this
+        # stage aborted, skip every remaining stage with an abort reason,
+        # and DON'T freeze this stage's tuned params — a plan the judge
+        # thinks is broken shouldn't corrupt memory.frozen for downstream
+        # work. The tuned lattice/simulation stay populated on the aborted
+        # StageResult so the reporter has real artifacts to render.
+        # retry_same_stage lands in commit 2; it's currently treated as
+        # accept here so a step-5 test suite that emits retry_same_stage
+        # verdicts (there are none today) would not silently regress.
+        if result.verdict is not None and result.verdict.next_action == "abort_plan":
+            aborted = result.model_copy(update={"status": "aborted"})
+            results.append(aborted)
+            memory.completed_stages.append(aborted)
+            _emit(
+                "stage_aborted",
+                stage,
+                index,
+                {
+                    "result": aborted.model_dump(mode="json"),
+                    "reason": result.verdict.reason,
+                },
+            )
+            _skip_remaining(
+                plan.stages,
+                index + 1,
+                stage.id,
+                results,
+                memory,
+                _emit,
+                reason=f"aborted by judge (stage {stage.id})",
+            )
+            return results
         results.append(result)
         memory.completed_stages.append(result)
         # Freeze this stage's tuned variables so later stages don't
@@ -506,7 +541,15 @@ def _skip_remaining(
     results: list[StageResult],
     memory: StageMemory,
     emit: Callable[[StageEvent, StageSpec, int, dict], None],
+    reason: str | None = None,
 ) -> None:
+    # Default reason preserves the pre-step-6 wording for the failed-path
+    # callers so their SSE payloads stay byte-identical; the abort branch
+    # passes its own reason so users see "aborted by judge" instead of
+    # "failed".
+    resolved_reason = (
+        reason if reason is not None else f"prior stage {failed_stage_id} failed"
+    )
     for j, later in enumerate(stages[start_index:], start=start_index):
         skipped = StageResult(stage_id=later.id, status="skipped")
         results.append(skipped)
@@ -515,5 +558,5 @@ def _skip_remaining(
             "stage_skipped",
             later,
             j,
-            {"reason": f"prior stage {failed_stage_id} failed"},
+            {"reason": resolved_reason},
         )

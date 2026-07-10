@@ -1097,6 +1097,9 @@ circle.opt-plot-dot    { fill: var(--text-muted); opacity: .55; }
 .stage-card-status.running { background: var(--yellow-lt); color: var(--yellow); }
 .stage-card-status.done    { background: rgba(0, 200, 100, 0.15); color: #6ee7a3; }
 .stage-card-status.error   { background: rgba(220, 60, 60, 0.15); color: #ff8080; }
+/* Step-6 abort: distinct from 'error' — the optimizer succeeded but the
+   judge vetoed. Uses the yellow/warning palette rather than red. */
+.stage-card-status.aborted { background: var(--yellow-lt); color: var(--yellow); border: 1px dashed var(--yellow); }
 .stage-card-status.skipped { color: var(--text-muted); border: 1px dashed var(--text-muted); }
 .stage-card-body {
   padding: 12px;

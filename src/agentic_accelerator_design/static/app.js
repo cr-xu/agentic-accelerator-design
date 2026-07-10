@@ -954,6 +954,16 @@ function connectSSE(runId) {
     renderStages();
   });
 
+  src.addEventListener('stage_aborted', e => {
+    const evt = JSON.parse(e.data);
+    upsertStage(evt.stage_id, {
+      status: 'aborted',
+      result: evt.payload.result,
+      reason: evt.payload.reason,
+    });
+    renderStages();
+  });
+
   src.addEventListener('stage_skipped', e => {
     const evt = JSON.parse(e.data);
     upsertStage(evt.stage_id, {
@@ -1604,7 +1614,11 @@ function renderStageCard(stageId, stage) {
   descEl.textContent = stage.spec?.description || '';
   const statusEl = document.createElement('div');
   statusEl.className = `stage-card-status ${stage.status || ''}`;
-  statusEl.textContent = stage.status || 'pending';
+  // Aborted stages read "aborted (judge veto)" so the pill is
+  // distinguishable from an optimizer 'error' at a glance.
+  statusEl.textContent = stage.status === 'aborted'
+    ? 'aborted (judge veto)'
+    : (stage.status || 'pending');
   header.append(idEl, descEl, statusEl);
 
   const body = document.createElement('div');
@@ -1619,6 +1633,7 @@ function renderStageCard(stageId, stage) {
   if (iters != null) body.appendChild(row('Iterations', String(iters)));
   if (stage.status === 'skipped' && stage.reason) body.appendChild(row('Skipped', stage.reason));
   if (stage.status === 'error' && stage.error) body.appendChild(row('Error', stage.error));
+  if (stage.status === 'aborted' && stage.reason) body.appendChild(row('Aborted', stage.reason));
 
   // Step-5 verdict chip. Hydrate from live SSE (stage.verdict) or from
   // persisted result.json (stage.result.verdict). Confidence 0.0 is the
@@ -1670,10 +1685,18 @@ function hydrateStagesFromRun(runData) {
   for (const bundle of stages) {
     const result = bundle.artifacts?.result || {};
     const spec = bundle.artifacts?.spec || {};
+    // Past-run replay: an aborted stage's reason lives on verdict.reason
+    // (persisted inside result.json) rather than on a separate SSE
+    // payload. Thread it through so renderStageCard's 'Aborted' row
+    // matches what live runs show.
+    const reason = result.status === 'aborted'
+      ? (result.verdict?.reason || '')
+      : undefined;
     upsertStage(bundle.id, {
       spec,
       status: result.status || 'done',
       result,
+      ...(reason !== undefined ? { reason } : {}),
     });
   }
   showSection('sec-stages');

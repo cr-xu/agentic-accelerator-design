@@ -1707,6 +1707,23 @@ def _stages_step(run: Run) -> None:
                 },
             )
             run.push("stage_failed", event)
+        elif kind == "stage_aborted":
+            # Judge-vetoed stage: optimizer succeeded but the LLM judge
+            # voted abort_plan. Persist the full StageResult (status=
+            # 'aborted', tuned artifacts populated, verdict attached) and
+            # emit a step frame with status='aborted' so the frontend pill
+            # reads distinctly from an optimizer failure.
+            _save_stage_artifact(run, stage_id, "result.json", payload["result"])
+            run.push(
+                "step",
+                {
+                    "step": f"step-stage-{stage_index + 1}",
+                    "status": "aborted",
+                    "stage_id": stage_id,
+                    "reason": event["payload"].get("reason", ""),
+                },
+            )
+            run.push("stage_aborted", event)
         elif kind == "stage_skipped":
             # Skipped stages still land a result.json so the frontend has
             # something to render in the accordion instead of a hole.
