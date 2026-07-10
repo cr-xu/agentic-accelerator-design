@@ -391,7 +391,7 @@ class OptimizationProblem(BaseModel):
         missing = set(self.objectives) - set(self.reference_point)
         if missing:
             raise ValueError(
-                "reference_point missing entries for objectives: " f"{sorted(missing)}"
+                f"reference_point missing entries for objectives: {sorted(missing)}"
             )
         extra = set(self.reference_point) - set(self.objectives)
         if extra:
@@ -725,6 +725,26 @@ class StagePlan(BaseModel):
         return self
 
 
+class StageVerdict(BaseModel):
+    """Per-stage LLM judgment attached to a StageResult by the step-5 judge.
+
+    Annotation-only in step 5: the orchestrator stores and emits the verdict
+    but never reads ``next_action`` or ``should_reoptimize`` for control
+    flow. Step 6 will consume those fields to drive retries and plan-level
+    aborts without moving the hook — it flips a switch, not a location.
+
+    ``confidence`` is a numeric ``[0, 1]`` on purpose (not the sparse
+    verdict's low/med/high enum): the step-6 selection function will
+    weight retries by it, and starting numeric avoids a later migration.
+    """
+
+    feasible: bool
+    confidence: float = Field(ge=0.0, le=1.0)
+    reason: str = Field(min_length=1, max_length=600)
+    should_reoptimize: bool = False
+    next_action: Literal["accept", "retry_same_stage", "abort_plan"] = "accept"
+
+
 class StageResult(BaseModel):
     """What one stage produced. ``error`` is required iff ``status='failed'``.
 
@@ -733,6 +753,13 @@ class StageResult(BaseModel):
     :func:`build_optimization_problem` returns. The reporter needs it to
     resolve variable metadata (bounds, names) and objective identity per
     stage, which ``optimization_result`` alone doesn't carry.
+
+    ``verdict`` is the step-5 per-stage LLM judgment. Default ``None`` so
+    every pre-step-5 caller (test fixtures, the fast path when no LLM is
+    configured, and any legacy on-disk ``result.json`` written before step
+    5) still constructs and validates cleanly. When populated, multi-stage
+    ``result.json`` gains a ``"verdict": {...}`` object — 0-stage legacy
+    runs never construct a StageResult, so their byte parity is unaffected.
     """
 
     stage_id: str
@@ -742,6 +769,7 @@ class StageResult(BaseModel):
     tuned_lattice: LatticeDesign | None = None
     simulation_result: SimulationResult | None = None
     error: str | None = None
+    verdict: StageVerdict | None = None
 
     @model_validator(mode="after")
     def _validate_error_iff_failed(self) -> "StageResult":
