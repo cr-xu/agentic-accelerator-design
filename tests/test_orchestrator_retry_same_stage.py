@@ -521,3 +521,108 @@ def test_max_stage_retries_dev_and_prod_default_to_two():
 
     assert max_stage_retries(RunConfig(mode="dev")) == 2
     assert max_stage_retries(RunConfig(mode="prod")) == 2
+
+
+# ---------------------------------------------------------------------------
+# SSE payload shape for the retry event (consumed by the frontend in commit 3)
+# ---------------------------------------------------------------------------
+
+
+def test_stage_done_result_carries_lean_prior_attempts_on_wire(monkeypatch):
+    """The stage_done SSE frame's result.prior_attempts must be the
+    pruned shape (attempt_index, best_loss, verdict summary) — NOT the
+    full nested StageResult tree. Frontend renderAttemptRow reads exactly
+    those three keys."""
+    events: list[dict] = []
+    judge_i = 0
+
+    def _fake_run_opt(**_kwargs):
+        return _stub_opt_result({"QF.k1_1_per_m2": 1.4}, best_loss=0.5)
+
+    def _judge(**_kwargs):
+        nonlocal judge_i
+        judge_i += 1
+        if judge_i == 1:
+            return StageVerdict(
+                feasible=True,
+                confidence=0.5,
+                reason="under-converged",
+                next_action="retry_same_stage",
+            )
+        return StageVerdict(feasible=True, confidence=0.9, reason="ok")
+
+    monkeypatch.setattr(orch_module, "run_optimization", _fake_run_opt)
+    monkeypatch.setattr(orch_module, "simulate_design", _stub_simulate)
+
+    typed = [TwissMatch(beta_x_m=3.0)]
+    plan = derive_stage_plan(_reqs(), typed, lattice=_lattice())
+    run_stage_plan(
+        plan,
+        _lattice(),
+        _reqs(),
+        typed,
+        on_event=events.append,
+        runtime=_stub_runtime(),
+        judge=_judge,
+        max_stage_retries=2,
+    )
+    done_evt = next(e for e in events if e["event"] == "stage_done")
+    result = done_evt["payload"]["result"]
+    assert isinstance(result["prior_attempts"], list)
+    assert len(result["prior_attempts"]) == 1
+    lean = result["prior_attempts"][0]
+    assert set(lean.keys()) == {"attempt_index", "best_loss", "verdict"}
+    # Full nested StageResult fields must NOT leak through — that would
+    # bloat SSE and disagree with the lean-shape contract the frontend
+    # relies on.
+    assert "tuned_lattice" not in lean
+    assert "optimization_result" not in lean
+
+
+def test_stage_retry_attempting_event_payload_shape(monkeypatch):
+    events: list[dict] = []
+
+    def _fake_run_opt(**_kwargs):
+        return _stub_opt_result({"QF.k1_1_per_m2": 1.4}, best_loss=0.87)
+
+    judge_i = 0
+
+    def _judge(**_kwargs):
+        nonlocal judge_i
+        judge_i += 1
+        if judge_i == 1:
+            return StageVerdict(
+                feasible=True,
+                confidence=0.5,
+                reason="retry",
+                next_action="retry_same_stage",
+            )
+        return StageVerdict(feasible=True, confidence=0.9, reason="ok")
+
+    monkeypatch.setattr(orch_module, "run_optimization", _fake_run_opt)
+    monkeypatch.setattr(orch_module, "simulate_design", _stub_simulate)
+
+    typed = [TwissMatch(beta_x_m=3.0)]
+    plan = derive_stage_plan(_reqs(), typed, lattice=_lattice())
+    run_stage_plan(
+        plan,
+        _lattice(),
+        _reqs(),
+        typed,
+        on_event=events.append,
+        runtime=_stub_runtime(),
+        judge=_judge,
+        max_stage_retries=2,
+    )
+    retry_evt = next(e for e in events if e["event"] == "stage_retry_attempting")
+    # Frontend consumes exactly these three fields (stage_id lives on the
+    # envelope, not the payload).
+    assert set(retry_evt["payload"].keys()) == {
+        "stage_id",
+        "attempt",
+        "max_attempts",
+        "prior_loss",
+    }
+    assert retry_evt["payload"]["attempt"] == 2
+    assert retry_evt["payload"]["max_attempts"] == 3
+    assert retry_evt["payload"]["prior_loss"] == 0.87
