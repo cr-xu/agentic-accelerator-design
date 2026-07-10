@@ -224,6 +224,7 @@ def run_stage_plan(
     runtime: LLMRuntimeConfig | None = None,
     completion_client: Any | None = None,
     judge: JudgeCallable | None = None,
+    max_stage_retries: int = 0,
 ) -> list[StageResult]:
     """Sequentially drive each ``StageSpec``, feeding tuned lattices forward.
 
@@ -331,117 +332,215 @@ def run_stage_plan(
                 }
             )
 
-        opt_result = run_optimization(
-            problem=problem,
-            beam=beam,
-            lattice=starting_lattice,
-            requirements=requirements,
-            on_iteration=_on_iter,
-            random_evaluations=random_evaluations,
-            bayes_evaluations=bayes_evaluations,
-            seed=seed,
-            stop_event=stop_event,
-            num_particles=num_particles,
-            typed_objectives=stage_objectives,
-        )
+        # Step-6 same-stage retry loop. Attempts 0..max_stage_retries are
+        # possible (total = 1 + max_stage_retries). Each attempt reuses
+        # the SAME problem and starting_lattice — only the seed changes —
+        # so memory.frozen and plan_hash stay immutable. Prior attempts
+        # accumulate in a local list; the winning attempt (accept or
+        # abort) is what gets appended to results/memory.completed_stages
+        # and what freezes into memory.frozen. Retry history is one level
+        # deep — enforced by StageResult._validate_prior_attempts_not_nested.
+        prior_attempts: list[StageResult] = []
+        for attempt_index in range(max_stage_retries + 1):
+            attempt_seed = seed + 1000 * attempt_index
+            opt_result = run_optimization(
+                problem=problem,
+                beam=beam,
+                lattice=starting_lattice,
+                requirements=requirements,
+                on_iteration=_on_iter,
+                random_evaluations=random_evaluations,
+                bayes_evaluations=bayes_evaluations,
+                seed=attempt_seed,
+                stop_event=stop_event,
+                num_particles=num_particles,
+                typed_objectives=stage_objectives,
+            )
 
-        if opt_result.status == "failed":
-            result = StageResult(
+            if opt_result.status == "failed":
+                # Hard optimizer crash: don't retry — this is not what the
+                # judge is for. Preserve pre-step-6 fail-fast behavior;
+                # retry only applies to ok-path stages the judge can
+                # reason about.
+                result = StageResult(
+                    stage_id=stage.id,
+                    status="failed",
+                    problem=problem,
+                    optimization_result=opt_result,
+                    error=opt_result.error or "optimization returned status='failed'",
+                    prior_attempts=prior_attempts,
+                )
+                results.append(result)
+                memory.completed_stages.append(result)
+                _emit(
+                    "stage_failed",
+                    stage,
+                    index,
+                    {
+                        "result": _dump_stage_result(result),
+                        "error": result.error,
+                    },
+                )
+                _skip_remaining(
+                    plan.stages, index + 1, stage.id, results, memory, _emit
+                )
+                return results
+
+            tuned_lattice = apply_parameters(starting_lattice, opt_result.best_params)
+            tuned_sim = simulate_design(
+                beam, tuned_lattice, seed=attempt_seed, num_particles=num_particles
+            )
+            candidate = StageResult(
                 stage_id=stage.id,
-                status="failed",
+                status="ok",
                 problem=problem,
                 optimization_result=opt_result,
-                error=opt_result.error or "optimization returned status='failed'",
+                tuned_lattice=tuned_lattice,
+                simulation_result=tuned_sim,
             )
-            results.append(result)
-            memory.completed_stages.append(result)
+            # Step-5 judge annotates BEFORE the freeze/retry decision so
+            # abort_plan can veto and retry_same_stage can loop without
+            # moving the hook. Runtime=None (fast path) synthesizes a
+            # placeholder verdict (next_action="accept"); a judge
+            # exception fails open the same way.
+            candidate.verdict = _judge_stage_or_fail_open(
+                requirements,
+                stage,
+                stage_objectives,
+                memory.frozen,
+                candidate,
+                runtime,
+                completion_client,
+                judge,
+            )
             _emit(
-                "stage_failed",
+                "stage_verdict",
                 stage,
                 index,
                 {
-                    "result": result.model_dump(mode="json"),
-                    "error": result.error,
+                    "stage_id": stage.id,
+                    "attempt_index": attempt_index,
+                    "verdict": candidate.verdict.model_dump(mode="json"),
                 },
             )
-            _skip_remaining(plan.stages, index + 1, stage.id, results, memory, _emit)
-            return results
 
-        tuned_lattice = apply_parameters(starting_lattice, opt_result.best_params)
-        tuned_sim = simulate_design(
-            beam, tuned_lattice, seed=seed, num_particles=num_particles
-        )
-        result = StageResult(
-            stage_id=stage.id,
-            status="ok",
-            problem=problem,
-            optimization_result=opt_result,
-            tuned_lattice=tuned_lattice,
-            simulation_result=tuned_sim,
-        )
-        # Step-5 judge: annotate the result BEFORE freezing so a future
-        # step-6 abort_plan verdict can veto the freeze without moving the
-        # hook. Runtime=None (fast path) synthesizes a placeholder; a judge
-        # exception fails open — the stage still accepts.
-        result.verdict = _judge_stage_or_fail_open(
-            requirements,
-            stage,
-            stage_objectives,
-            memory.frozen,
-            result,
-            runtime,
-            completion_client,
-            judge,
-        )
-        _emit(
-            "stage_verdict",
-            stage,
-            index,
-            {"stage_id": stage.id, "verdict": result.verdict.model_dump(mode="json")},
-        )
-        # Step-6 abort branch: when the judge votes abort_plan, mark this
-        # stage aborted, skip every remaining stage with an abort reason,
-        # and DON'T freeze this stage's tuned params — a plan the judge
-        # thinks is broken shouldn't corrupt memory.frozen for downstream
-        # work. The tuned lattice/simulation stay populated on the aborted
-        # StageResult so the reporter has real artifacts to render.
-        # retry_same_stage lands in commit 2; it's currently treated as
-        # accept here so a step-5 test suite that emits retry_same_stage
-        # verdicts (there are none today) would not silently regress.
-        if result.verdict is not None and result.verdict.next_action == "abort_plan":
-            aborted = result.model_copy(update={"status": "aborted"})
-            results.append(aborted)
-            memory.completed_stages.append(aborted)
+            # abort_plan: mark aborted (with prior attempts attached),
+            # skip remaining stages, do NOT freeze this stage's params.
+            if (
+                candidate.verdict is not None
+                and candidate.verdict.next_action == "abort_plan"
+            ):
+                aborted = candidate.model_copy(
+                    update={"status": "aborted", "prior_attempts": prior_attempts}
+                )
+                results.append(aborted)
+                memory.completed_stages.append(aborted)
+                _emit(
+                    "stage_aborted",
+                    stage,
+                    index,
+                    {
+                        "result": _dump_stage_result(aborted),
+                        "reason": candidate.verdict.reason,
+                    },
+                )
+                _skip_remaining(
+                    plan.stages,
+                    index + 1,
+                    stage.id,
+                    results,
+                    memory,
+                    _emit,
+                    reason=f"aborted by judge (stage {stage.id})",
+                )
+                return results
+
+            # retry_same_stage: loop again if we have budget, otherwise
+            # fall through to accept-this-attempt. Logging the cap-hit at
+            # INFO makes it visible without failing the run.
+            if (
+                candidate.verdict is not None
+                and candidate.verdict.next_action == "retry_same_stage"
+                and attempt_index < max_stage_retries
+            ):
+                prior_attempts.append(candidate)
+                _emit(
+                    "stage_retry_attempting",
+                    stage,
+                    index,
+                    {
+                        "stage_id": stage.id,
+                        "attempt": attempt_index + 2,  # 1-based next attempt
+                        "max_attempts": max_stage_retries + 1,
+                        "prior_loss": opt_result.best_loss,
+                    },
+                )
+                continue
+            if (
+                candidate.verdict is not None
+                and candidate.verdict.next_action == "retry_same_stage"
+                and attempt_index >= max_stage_retries
+            ):
+                logger.info(
+                    "stage %s hit retry cap (%d attempts); accepting last attempt",
+                    stage.id,
+                    max_stage_retries + 1,
+                )
+
+            # accept: this attempt is the winner. Attach prior_attempts,
+            # freeze, emit stage_done, exit the attempt loop.
+            winner = candidate.model_copy(update={"prior_attempts": prior_attempts})
+            results.append(winner)
+            memory.completed_stages.append(winner)
+            for name, value in opt_result.best_params.items():
+                memory.frozen[name] = float(value)
+                memory.frozen_by_stage[name] = stage.id
             _emit(
-                "stage_aborted",
+                "stage_done",
                 stage,
                 index,
-                {
-                    "result": aborted.model_dump(mode="json"),
-                    "reason": result.verdict.reason,
-                },
+                {"result": _dump_stage_result(winner)},
             )
-            _skip_remaining(
-                plan.stages,
-                index + 1,
-                stage.id,
-                results,
-                memory,
-                _emit,
-                reason=f"aborted by judge (stage {stage.id})",
-            )
-            return results
-        results.append(result)
-        memory.completed_stages.append(result)
-        # Freeze this stage's tuned variables so later stages don't
-        # re-tune them (and their frozen values seed later starting
-        # lattices via apply_parameters at the top of the loop).
-        for name, value in opt_result.best_params.items():
-            memory.frozen[name] = float(value)
-            memory.frozen_by_stage[name] = stage.id
-        _emit("stage_done", stage, index, {"result": result.model_dump(mode="json")})
+            break
 
     return results
+
+
+def _dump_stage_result(result: StageResult) -> dict:
+    """Serialize a StageResult for on-disk artifacts and SSE payloads
+    with two step-6-specific rules:
+
+    1. When prior_attempts is empty, drop the key entirely so single-
+       attempt runs produce byte-identical result.json to pre-step-6.
+       Scoped pop (only this key) — NOT exclude_defaults, which would
+       strip every other None-defaulted field and break past-run replay.
+
+    2. When prior_attempts is populated, replace each entry with a lean
+       summary (attempt_index, seed_used, best_loss, verdict.next_action,
+       verdict.reason) instead of the full nested StageResult. The full
+       tree stays reachable by re-reading result.json off disk if a
+       future feature needs it, but the SSE + on-disk payload stay under
+       ~3× the pre-step-6 size.
+    """
+    payload = result.model_dump(mode="json")
+    prior = payload.get("prior_attempts") or []
+    if not prior:
+        payload.pop("prior_attempts", None)
+        return payload
+    payload["prior_attempts"] = [
+        {
+            "attempt_index": i,
+            "best_loss": (pa.get("optimization_result") or {}).get("best_loss"),
+            "verdict": {
+                "next_action": (pa.get("verdict") or {}).get("next_action"),
+                "reason": (pa.get("verdict") or {}).get("reason"),
+            }
+            if pa.get("verdict") is not None
+            else None,
+        }
+        for i, pa in enumerate(prior)
+    ]
+    return payload
 
 
 def _judge_stage_or_fail_open(

@@ -72,7 +72,12 @@ from .reporter import (
     judge_sparse_eval,
     judge_stage_result,
 )
-from .run_config import RunConfig, load_run_config_from_env, max_budget
+from .run_config import (
+    RunConfig,
+    load_run_config_from_env,
+    max_budget,
+    max_stage_retries,
+)
 from .simulation import augment_lattice_units, simulate_design
 from .simulation_backends import get_backend
 from .verification import compute_verification, plan_verification
@@ -1750,8 +1755,18 @@ def _stages_step(run: Run) -> None:
         elif kind == "stage_verdict":
             # Judge annotation; the verdict rides on StageResult into
             # result.json via stage_done, so no separate artifact is
-            # written. Forward the event only.
+            # written. Forward the event only. Step 6 adds an
+            # attempt_index field so per-attempt verdicts stay
+            # distinguishable in the accordion.
             run.push("stage_verdict", event)
+        elif kind == "stage_retry_attempting":
+            # Step 6: judge voted retry_same_stage and the orchestrator
+            # is about to loop. No artifact written — the previous
+            # attempt's data lives in the winning StageResult's
+            # prior_attempts once the loop exits. Frontend uses this
+            # event to update the accordion pill and reset per-iter
+            # buffers.
+            run.push("stage_retry_attempting", event)
 
     # Step-5 gate: skip the LLM judge on the fast path (both lattice and
     # beam files supplied — invariant "fast path never calls LLM"). Off
@@ -1782,6 +1797,7 @@ def _stages_step(run: Run) -> None:
         user_variables=run.user_variables,
         runtime=stage_runtime,
         judge=stage_judge_fn,
+        max_stage_retries=max_stage_retries(run.config),
     )
     run.stage_results = stage_results
 
