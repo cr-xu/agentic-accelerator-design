@@ -726,10 +726,18 @@ class StagePlan(BaseModel):
 
 
 class StageResult(BaseModel):
-    """What one stage produced. ``error`` is required iff ``status='failed'``."""
+    """What one stage produced. ``error`` is required iff ``status='failed'``.
+
+    ``problem`` is the ``OptimizationProblem`` the stage's optimizer ran
+    against — populated by the orchestrator right after
+    :func:`build_optimization_problem` returns. The reporter needs it to
+    resolve variable metadata (bounds, names) and objective identity per
+    stage, which ``optimization_result`` alone doesn't carry.
+    """
 
     stage_id: str
     status: Literal["ok", "failed", "skipped"]
+    problem: OptimizationProblem | None = None
     optimization_result: OptimizationResult | None = None
     tuned_lattice: LatticeDesign | None = None
     simulation_result: SimulationResult | None = None

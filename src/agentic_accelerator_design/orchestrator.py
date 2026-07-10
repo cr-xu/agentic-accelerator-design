@@ -318,6 +318,7 @@ def run_stage_plan(
             result = StageResult(
                 stage_id=stage.id,
                 status="failed",
+                problem=problem,
                 optimization_result=opt_result,
                 error=opt_result.error or "optimization returned status='failed'",
             )
@@ -342,6 +343,7 @@ def run_stage_plan(
         result = StageResult(
             stage_id=stage.id,
             status="ok",
+            problem=problem,
             optimization_result=opt_result,
             tuned_lattice=tuned_lattice,
             simulation_result=tuned_sim,

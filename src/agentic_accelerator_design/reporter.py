@@ -11,11 +11,23 @@ from .chromaticity import Chromaticity
 from .config import LLMRuntimeConfig
 from .models import (
     LatticeDesign,
+    MetricValue,
     OptimizationResult,
     ParsedRequirements,
     ReportOutput,
     SimulationResult,
     SparseVerdict,
+    StagePlan,
+    StageReport,
+    StageResult,
+    StageSpec,
+)
+from .objectives_transform import (
+    ChromaticityMatch,
+    FreeTextObjective,
+    MinimizeFinalBeta,
+    TwissMatch,
+    TypedObjective,
 )
 from .simulation import MissingDependencyError
 
@@ -268,17 +280,23 @@ def build_deterministic_report(
     lattice_file_path: str | None,
     beam_file_path: str | None,
     chromaticity: Chromaticity | None = None,
+    stage_results: list[StageResult] | None = None,
+    stage_plan: StagePlan | None = None,
+    typed_objectives: list[TypedObjective] | None = None,
 ) -> ReportOutput:
     """Assemble a ReportOutput from run state without invoking an LLM.
 
     Used by the optimization-only fast path (both lattice and beam files
-    supplied): the natural-language framing that generate_report produces
-    is not available, so we render the facts — what was optimized, initial
-    vs tuned Twiss, per-objective residuals, chromaticity if computed — as
-    stable markdown. Same ReportOutput shape as the LLM path so report.json
-    / the frontend 'report' SSE handler / past-runs replay all keep working.
+    supplied) and by the LLM path as a fallback when the LLM omits or
+    malforms ``stage_reports``. ``stage_results``/``stage_plan``/
+    ``typed_objectives`` are optional — when provided the reporter also
+    populates ``ReportOutput.stage_reports`` (one entry per stage) and
+    appends a per-stage summary block to the markdown body. When absent
+    (legacy 0-stage callers), the return matches the pre-step-4 shape
+    byte-for-byte except that ``stage_reports`` defaults to ``[]``.
     """
     name = _deterministic_report_name(lattice_file_path, beam_file_path)
+    stage_reports = _build_stage_reports(stage_results, stage_plan, typed_objectives)
     body = _deterministic_report_body(
         requirements,
         lattice,
@@ -288,8 +306,165 @@ def build_deterministic_report(
         lattice_file_path,
         beam_file_path,
         chromaticity,
+        stage_results,
     )
-    return ReportOutput(name=name, report=body)
+    return ReportOutput(name=name, report=body, stage_reports=stage_reports)
+
+
+def _build_stage_reports(
+    stage_results: list[StageResult] | None,
+    stage_plan: StagePlan | None,
+    typed_objectives: list[TypedObjective] | None,
+) -> list[StageReport]:
+    """Map each StageResult to a StageReport. Empty list when the
+    orchestrator wasn't used (0-stage byte-parity case)."""
+    if not stage_results:
+        return []
+    specs_by_id: dict[str, StageSpec] = {}
+    if stage_plan is not None:
+        specs_by_id = {s.id: s for s in stage_plan.stages}
+    reports: list[StageReport] = []
+    for sr in stage_results:
+        spec = specs_by_id.get(sr.stage_id)
+        reports.append(_build_stage_report(sr, spec, typed_objectives or []))
+    return reports
+
+
+def _build_stage_report(
+    sr: StageResult,
+    spec: StageSpec | None,
+    typed_objectives: list[TypedObjective],
+) -> StageReport:
+    description = spec.description if spec is not None else ""
+    if sr.status == "skipped":
+        return StageReport(
+            stage_id=sr.stage_id,
+            description=description,
+            status="skipped",
+            notes="stage did not run",
+        )
+    if sr.status == "failed":
+        return StageReport(
+            stage_id=sr.stage_id,
+            description=description,
+            status="error",
+            error=sr.error or "stage failed",
+        )
+    # status == "ok": pull loss + iterations from the opt result and
+    # populate objective-specific metrics from the tuned simulation.
+    opt = sr.optimization_result
+    metrics = _stage_metrics(sr, spec, typed_objectives)
+    return StageReport(
+        stage_id=sr.stage_id,
+        description=description,
+        status="done",
+        kind="optimizer",
+        metrics=metrics,
+        initial_loss=opt.initial_loss if opt is not None else None,
+        best_loss=opt.best_loss if opt is not None else None,
+        iterations=opt.total_iterations if opt is not None else 0,
+    )
+
+
+def _stage_metrics(
+    sr: StageResult,
+    spec: StageSpec | None,
+    typed_objectives: list[TypedObjective],
+) -> list[MetricValue]:
+    """Objective-kind-specific per-stage metrics. Uses the tuned
+    SimulationResult's outgoing Twiss for beta/alpha objectives. Returns
+    an empty list when the stage spec, typed objectives, or tuned
+    simulation aren't available — the reporter degrades to loss-only."""
+    if spec is None or not typed_objectives or sr.simulation_result is None:
+        return []
+    metrics: list[MetricValue] = []
+    tuned_out = sr.simulation_result.outgoing
+    for idx in spec.objectives:
+        if idx >= len(typed_objectives):
+            continue
+        obj = typed_objectives[idx]
+        if isinstance(obj, TwissMatch):
+            if obj.beta_x_m is not None:
+                metrics.append(
+                    MetricValue(
+                        name="beta_x_out",
+                        label="β_x at exit",
+                        value=float(tuned_out.beta_x_m),
+                        unit="m",
+                        initial=float(obj.beta_x_m),
+                    )
+                )
+            if obj.beta_y_m is not None:
+                metrics.append(
+                    MetricValue(
+                        name="beta_y_out",
+                        label="β_y at exit",
+                        value=float(tuned_out.beta_y_m),
+                        unit="m",
+                        initial=float(obj.beta_y_m),
+                    )
+                )
+            if obj.alpha_x is not None:
+                metrics.append(
+                    MetricValue(
+                        name="alpha_x_out",
+                        label="α_x at exit",
+                        value=float(tuned_out.alpha_x),
+                        initial=float(obj.alpha_x),
+                    )
+                )
+            if obj.alpha_y is not None:
+                metrics.append(
+                    MetricValue(
+                        name="alpha_y_out",
+                        label="α_y at exit",
+                        value=float(tuned_out.alpha_y),
+                        initial=float(obj.alpha_y),
+                    )
+                )
+        elif isinstance(obj, ChromaticityMatch):
+            # ξ values live on the tuned_chromaticity — not on the stage
+            # result today. Reporter surfaces the target only so the
+            # frontend has SOMETHING to render; a follow-up commit that
+            # threads Chromaticity per stage will populate `value`.
+            if obj.chromaticity_x is not None:
+                metrics.append(
+                    MetricValue(
+                        name="chrom_x_target",
+                        label="ξ_x target",
+                        value=float(obj.chromaticity_x),
+                    )
+                )
+            if obj.chromaticity_y is not None:
+                metrics.append(
+                    MetricValue(
+                        name="chrom_y_target",
+                        label="ξ_y target",
+                        value=float(obj.chromaticity_y),
+                    )
+                )
+        elif isinstance(obj, MinimizeFinalBeta):
+            metrics.append(
+                MetricValue(
+                    name="beta_x_out",
+                    label="β_x at exit",
+                    value=float(tuned_out.beta_x_m),
+                    unit="m",
+                )
+            )
+            metrics.append(
+                MetricValue(
+                    name="beta_y_out",
+                    label="β_y at exit",
+                    value=float(tuned_out.beta_y_m),
+                    unit="m",
+                )
+            )
+        elif isinstance(obj, FreeTextObjective):
+            # No numeric metric — the free-text objective's intent lives in
+            # the report body, not in a MetricValue.
+            pass
+    return metrics
 
 
 def _deterministic_report_name(
@@ -333,6 +508,7 @@ def _deterministic_report_body(
     lattice_file_path: str | None,
     beam_file_path: str | None,
     chromaticity: Chromaticity | None,
+    stage_results: list[StageResult] | None = None,
 ) -> str:
     lines: list[str] = []
     lat = os.path.basename(lattice_file_path) if lattice_file_path else "user lattice"
@@ -389,6 +565,23 @@ def _deterministic_report_body(
             )
         else:
             lines.append("Undefined — Twiss propagation failed (lattice unstable).")
+
+    if stage_results:
+        lines.append("")
+        lines.append("## Stages")
+        for sr in stage_results:
+            if sr.status == "ok" and sr.optimization_result is not None:
+                init_v = _fmt_float(sr.optimization_result.initial_loss)
+                best_v = _fmt_float(sr.optimization_result.best_loss)
+                iters = sr.optimization_result.total_iterations
+                lines.append(
+                    f"- **{sr.stage_id}** — done — {init_v} → {best_v} ({iters} iters)"
+                )
+            elif sr.status == "skipped":
+                lines.append(f"- **{sr.stage_id}** — skipped")
+            else:
+                err = sr.error or "unknown error"
+                lines.append(f"- **{sr.stage_id}** — error — {err}")
 
     return "\n".join(lines).strip() + "\n"
 

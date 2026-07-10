@@ -113,6 +113,12 @@ def test_full_fast_path_never_calls_llm_and_produces_tuned_lattice(
     payload = report_events[0]["data"]
     assert payload["deterministic"] is True
     assert payload["report"].strip()
+    # Fast path has a real 1-stage orchestrator plan; stage_reports should
+    # be populated for it. A 0-stage legacy path would return [] instead.
+    assert isinstance(payload.get("stage_reports"), list)
+    assert len(payload["stage_reports"]) == 1
+    assert payload["stage_reports"][0]["stage_id"] == "stage-1"
+    assert payload["stage_reports"][0]["status"] == "done"
     assert run.report_name and "Optimized" in run.report_name
 
     # Wire protocol tells the truth: the parser and planner steps were
