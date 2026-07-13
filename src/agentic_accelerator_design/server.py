@@ -1523,13 +1523,35 @@ def _sparse_eval_step(run: Run) -> bool:
     return True
 
 
+_AUTONOMOUS_MODES: frozenset[str] = frozenset({"hpc", "prod"})
+
+
+def _mode_is_autonomous(config: RunConfig) -> bool:
+    """True when the pipeline should skip human-in-the-loop gates.
+
+    ``prod`` is kept alongside ``hpc`` so this returns the right thing
+    both before and after the mode-rename in a later commit.
+    """
+    return config.mode in _AUTONOMOUS_MODES
+
+
 def _mark_downstream_skipped(run: Run) -> None:
     for step in ("step-budget", "step-optimizer", "step-best"):
         run.push("step", {"step": step, "status": "skipped"})
 
 
 def _budget_step(run: Run) -> bool:
-    """Block until the user sets an optimization budget; True to continue."""
+    """Set the optimization budget for the run.
+
+    In ``dev`` / ``test`` mode this blocks on ``/api/set_budget`` so a
+    human at the terminal can review the AI's suggestion. In ``hpc`` /
+    ``prod`` mode the pipeline is unattended (no browser is watching a
+    days-long cluster run), so we auto-adopt the suggested value and
+    emit the same events with ``autonomous: True`` so the frontend can
+    render a read-only "AI chose N" instead of an input field.
+    ``/api/set_budget`` is retained for CLI/API callers that want to
+    override the value in either mode.
+    """
     assert run.confirmed_requirements is not None
     assert run.lattice_design is not None
     if run.simulation_result is None or run.simulation_result.status != "ok":
@@ -1557,10 +1579,11 @@ def _budget_step(run: Run) -> bool:
     cap = max_budget(run.config)
     parsed = run.confirmed_requirements.optimization_budget
     suggested = parsed if parsed is not None else suggest_budget(problem)
-    # Clamp so the UI's default value can't exceed the mode cap — an LLM
-    # that recommends 5000 evaluations in test mode would otherwise
-    # immediately fail /api/set_budget.
+    # Clamp so the suggestion can't exceed the mode cap — an LLM that
+    # recommends 5000 evaluations in test mode would otherwise
+    # immediately fail /api/set_budget or blow past the test budget.
     suggested = min(suggested, cap)
+    autonomous = _mode_is_autonomous(run.config)
     run.push("step", {"step": "step-budget", "status": "running"})
     run.push("section", {"id": "sec-opt-budget"})
     run.push(
@@ -1572,14 +1595,16 @@ def _budget_step(run: Run) -> bool:
             "objective_description": problem.objective_description,
             "max_budget": cap,
             "run_mode": run.config.mode,
+            "autonomous": autonomous,
         },
     )
-    while not run.stop_event.is_set():
-        if run.budget_event.wait(timeout=0.5):
-            break
-    if run.stop_event.is_set():
-        run.push("step", {"step": "step-budget", "status": "error"})
-        return False
+    if not autonomous:
+        while not run.stop_event.is_set():
+            if run.budget_event.wait(timeout=0.5):
+                break
+        if run.stop_event.is_set():
+            run.push("step", {"step": "step-budget", "status": "error"})
+            return False
     if run.budget_value is None:
         run.budget_value = suggested
     run.push("step", {"step": "step-budget", "status": "done"})

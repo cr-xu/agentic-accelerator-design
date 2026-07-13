@@ -233,6 +233,55 @@ def test_budget_step_skips_when_no_tunable_quads():
     assert _budget_step(run) is False
 
 
+def test_budget_step_is_autonomous_in_hpc_mode():
+    """HPC runs have no human at the terminal, so _budget_step must not
+    block on budget_event — it adopts the suggested value and continues."""
+    run = _make_run()
+    run.config = server_module.RunConfig(mode="prod")  # pre-rename alias
+
+    # Runs synchronously (no thread needed) — a block would hang the test.
+    assert _budget_step(run) is True
+    assert run.budget_value == 20  # suggested for 2-variable problem
+
+
+def test_budget_step_respects_preset_budget_value_in_hpc_mode():
+    """CLI callers can preset budget_value in either mode; hpc mode's
+    autonomous branch must not overwrite it."""
+    run = _make_run()
+    run.config = server_module.RunConfig(mode="prod")
+    run.budget_value = 42
+
+    assert _budget_step(run) is True
+    assert run.budget_value == 42
+
+
+def test_budget_pending_payload_carries_autonomous_flag():
+    """Frontend needs to know whether to render the budget card as a
+    read-only display (hpc) or an input the user must submit (dev/test)."""
+    dev_run = _make_run()  # default dev mode
+    dev_events: list[dict] = []
+    dev_run.push = lambda e, p: dev_events.append({"event": e, "payload": p})
+
+    def dev_worker():
+        _budget_step(dev_run)
+
+    t = threading.Thread(target=dev_worker)
+    t.start()
+    dev_run.budget_event.set()  # unblock the dev-mode gate
+    t.join(timeout=2.0)
+    pending = next(e for e in dev_events if e["event"] == "budget_pending")
+    assert pending["payload"]["autonomous"] is False
+
+    hpc_run = _make_run()
+    hpc_run.config = server_module.RunConfig(mode="prod")
+    hpc_events: list[dict] = []
+    hpc_run.push = lambda e, p: hpc_events.append({"event": e, "payload": p})
+
+    _budget_step(hpc_run)  # no blocking, no thread
+    pending = next(e for e in hpc_events if e["event"] == "budget_pending")
+    assert pending["payload"]["autonomous"] is True
+
+
 def test_evaluate_run_quality_returns_partial_when_bo_did_not_improve():
     """The exact V2 ship-blocker: BO converges but improvement is 0% so the
     seed wins. Old logic said 'ok'; honest logic says 'partial'."""
