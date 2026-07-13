@@ -215,18 +215,30 @@ function _resetReconnectState() {
 
 function _armHeartbeatStallWatcher() {
   // A stalled socket doesn't always trigger onerror — the server keeps
-  // sending heartbeats every 15s, so a >45s gap means the connection is
-  // wedged even if the browser hasn't noticed. Force a reconnect.
+  // sending heartbeats every 15s IFF the SSE queue is idle. During a
+  // busy optimization phase, optimization_iter events fire so fast that
+  // the server-side heartbeat comment never gets a slot, so the client
+  // sees no heartbeat for the whole optimization. To avoid a false
+  // positive here, EVERY incoming event bumps this watcher via
+  // _bumpAlive() below, not just heartbeats. If nothing at all comes
+  // in for >45s, the socket really is wedged and we force-reconnect.
   if (_heartbeatStallTimer) clearTimeout(_heartbeatStallTimer);
   _heartbeatStallTimer = setTimeout(() => {
     if (!state.runId) return;
-    pushActivity({ level: 'warn', text: 'Heartbeat stalled — forcing reconnect.' });
+    pushActivity({ level: 'warn', text: 'Connection stalled — forcing reconnect.' });
     if (state.sseSource) {
       state.sseSource.close();
       state.sseSource = null;
     }
     _scheduleReconnect(state.runId);
   }, HEARTBEAT_STALL_MS);
+}
+
+// Cheap alias — called from every high-frequency handler so a run that
+// emits events every 100 ms doesn't accidentally look stalled.
+function _bumpAlive() {
+  setConnectionPill('connected');
+  _armHeartbeatStallWatcher();
 }
 
 function _scheduleReconnect(runId) {
@@ -383,7 +395,10 @@ function renderRunHeaderStrip() {
   const meta = state.runMeta;
   if (!strip || !meta) return;
   strip.hidden = false;
-  if (meta.autonomous) _showPill('run-pill-autonomy');
+  // Autonomy is per-run — actively HIDE the pill when the current run
+  // isn't autonomous, otherwise a prior hpc run leaves it stuck on.
+  const autonomyPill = document.getElementById('run-pill-autonomy');
+  if (autonomyPill) autonomyPill.hidden = !meta.autonomous;
   _setPillText('run-pill-mode-value', meta.mode || '—');
   _showPill('run-pill-mode');
   const backendText = meta.primary_backend
@@ -1541,6 +1556,7 @@ function connectSSE(runId) {
   });
 
   src.addEventListener('step', e => {
+    _bumpAlive();
     const payload = JSON.parse(e.data);
     const { step, status } = payload;
     if (status === 'running') stepRunning(step);
@@ -1671,6 +1687,7 @@ function connectSSE(runId) {
   });
 
   src.addEventListener('optimization_iter', e => {
+    _bumpAlive();
     state.optimizationIterations.push(JSON.parse(e.data));
     // Bound memory for very long runs — a 30-day HPC job with 1 Hz iters
     // is 2.6M points; decimate every time we cross the cap.
@@ -1711,6 +1728,7 @@ function connectSSE(runId) {
   });
 
   src.addEventListener('stage_iter', e => {
+    _bumpAlive();
     const evt = JSON.parse(e.data);
     upsertStage(evt.stage_id, { latestIter: evt.payload });
     renderStages();
@@ -1831,6 +1849,7 @@ function connectSSE(runId) {
   });
 
   src.addEventListener('sparse_eval_iter', e => {
+    _bumpAlive();
     const iter = JSON.parse(e.data);
     if (state.sparseResetPending || iter.i === 0) {
       state.sparseIterations = [];
