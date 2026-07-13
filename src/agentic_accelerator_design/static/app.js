@@ -1,6 +1,7 @@
 const state = {
   runId: null,
   runMeta: null,     // {mode, autonomous, primary_backend, ...} — first event of every run
+  runStartedAt: null, // wall-clock ms at connect time — feeds the activity time chip + run header elapsed
   sseSource: null,
   lastPrompt: '',
   lastLattice: null,
@@ -165,6 +166,93 @@ function showError(msg) {
 
 function clearError() {
   document.getElementById('error-banner').classList.add('hidden');
+}
+
+// -----------------------------------------------------------------------
+// Right-rail activity feed
+// -----------------------------------------------------------------------
+// Every SSE handler that produces user-visible activity calls pushActivity
+// with a short human sentence in agent voice ("Judge decided to retry
+// stage-2 — β_x still 4.2 m"). The feed is capped at ACTIVITY_MAX rows
+// with FIFO eviction so a week-long run doesn't grow the DOM without
+// bound; full history stays queryable via /api/run/{id}.
+const ACTIVITY_MAX = 200;
+const ACTIVITY_LEVEL_ICON = {
+  agent:    '🤖',
+  thinking: '💭',
+  ok:       '✓',
+  warn:     '!',
+  error:    '✕',
+  info:     '·',
+};
+
+function _fmtActivityTime(elapsedMs) {
+  if (elapsedMs == null || !Number.isFinite(elapsedMs)) return '';
+  const s = Math.floor(elapsedMs / 1000);
+  if (s < 60)  return `${s}s`;
+  const m = Math.floor(s / 60);
+  const rs = s % 60;
+  if (m < 60)  return `${m}m ${rs.toString().padStart(2, '0')}s`;
+  const h = Math.floor(m / 60);
+  const rm = m % 60;
+  if (h < 24)  return `${h}h ${rm.toString().padStart(2, '0')}m`;
+  const d = Math.floor(h / 24);
+  const rh = h % 24;
+  return `${d}d ${rh}h`;
+}
+
+function pushActivity({ level, text, sectionId, stageId, title }) {
+  const feed = document.getElementById('activity-feed');
+  if (!feed) return;
+  const empty = document.getElementById('activity-empty');
+  if (empty) empty.classList.add('hidden');
+  const startedAt = state.runStartedAt || Date.now();
+  const elapsed = Date.now() - startedAt;
+  const li = document.createElement('li');
+  li.className = `activity-row activity-level-${level || 'info'}`;
+  if (title) li.title = title;
+  const time = document.createElement('span');
+  time.className = 'activity-time';
+  time.textContent = _fmtActivityTime(elapsed);
+  const icon = document.createElement('span');
+  icon.className = 'activity-icon';
+  icon.textContent = ACTIVITY_LEVEL_ICON[level] || ACTIVITY_LEVEL_ICON.info;
+  const msg = document.createElement('span');
+  msg.className = 'activity-text';
+  msg.textContent = text;
+  li.appendChild(time);
+  li.appendChild(icon);
+  li.appendChild(msg);
+  const targetId = stageId
+    ? `stage:${stageId}`
+    : sectionId;
+  if (sectionId || stageId) {
+    li.tabIndex = 0;
+    li.style.cursor = 'pointer';
+    const jump = () => {
+      if (stageId) scrollToStage(stageId);
+      else if (sectionId) {
+        const sec = document.getElementById(sectionId);
+        if (sec && sec.classList.contains('visible')) sec.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    };
+    li.addEventListener('click', jump);
+    li.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); jump(); }
+    });
+    li.dataset.target = targetId;
+  }
+  feed.insertBefore(li, feed.firstChild);
+  while (feed.childElementCount > ACTIVITY_MAX) {
+    feed.removeChild(feed.lastElementChild);
+  }
+}
+
+function resetActivityFeed() {
+  const feed = document.getElementById('activity-feed');
+  if (feed) feed.innerHTML = '';
+  const empty = document.getElementById('activity-empty');
+  if (empty) empty.classList.remove('hidden');
 }
 
 function showRetryBanner(attempt, max, prior) {
@@ -807,6 +895,8 @@ function resetUI() {
   }
   state.runId = null;
   state.runMeta = null;
+  state.runStartedAt = null;
+  resetActivityFeed();
   setRunning(false);
   setPromptLocked(false);
   clearError();
@@ -871,6 +961,7 @@ function connectSSE(runId) {
   if (state.sseSource) state.sseSource.close();
   const src = new EventSource(`/api/events?run_id=${encodeURIComponent(runId)}`);
   state.sseSource = src;
+  if (!state.runStartedAt) state.runStartedAt = Date.now();
 
   // Fires first on every run — carries {mode, autonomous, backends,
   // caps, seed, fast_path}. applyMode() reads state.runMeta.autonomous
@@ -878,6 +969,13 @@ function connectSSE(runId) {
   src.addEventListener('run_meta', e => {
     state.runMeta = JSON.parse(e.data);
     applyMode();
+    const modeLabel = state.runMeta.autonomous
+      ? `${state.runMeta.mode} (autonomous)`
+      : state.runMeta.mode;
+    pushActivity({
+      level: 'agent',
+      text: `Run started in ${modeLabel} mode. Backend: ${state.runMeta.primary_backend} → ${state.runMeta.verifier_backend}.`,
+    });
   });
 
   src.addEventListener('step', e => {
@@ -887,7 +985,14 @@ function connectSSE(runId) {
     else if (status === 'done') stepDone(step);
     else if (status === 'error') stepError(step);
     else if (status === 'warning') _stepClass(step, 'warning');
-    else if (status === 'skipped') markStepSkipped(step, payload);
+    else if (status === 'skipped') {
+      markStepSkipped(step, payload);
+      pushActivity({
+        level: 'info',
+        text: `${STEP_LABELS[step] || step} skipped — ${payload.reason || 'not applicable'}.`,
+        sectionId: STEP_TO_SECTION[step],
+      });
+    }
   });
 
   src.addEventListener('thinking', e => {
@@ -918,12 +1023,24 @@ function connectSSE(runId) {
     setPromptLocked(false);
     applyMode();
     document.getElementById('btn-edit').classList.add('hidden');
+    const goal = (reqs && reqs.goal) ? reqs.goal.slice(0, 80) : 'the request';
+    pushActivity({
+      level: 'agent',
+      text: `Parsed requirements: "${goal}${reqs && reqs.goal && reqs.goal.length > 80 ? '…' : ''}".`,
+      sectionId: 'sec-requirements',
+    });
   });
 
   src.addEventListener('lattice', e => {
     const design = JSON.parse(e.data);
     state.lastLattice = design;
     renderLattice(design);
+    const n = design && design.elements ? design.elements.length : 0;
+    pushActivity({
+      level: 'agent',
+      text: `Lattice proposed: ${design.name || 'design'} (${n} element${n === 1 ? '' : 's'}).`,
+      sectionId: 'sec-lattice',
+    });
   });
 
   src.addEventListener('simulation', e => {
@@ -947,19 +1064,29 @@ function connectSSE(runId) {
   });
 
   src.addEventListener('report', e => {
-    renderReport(JSON.parse(e.data));
+    const payload = JSON.parse(e.data);
+    renderReport(payload);
     // Reveal sec-results only after the report is rendered (the
     // section event was suppressed above for the same reason as
     // sec-requirements — no blank flash while the LLM is thinking).
     showSection('sec-results');
+    pushActivity({
+      level: 'ok',
+      text: payload.deterministic
+        ? 'Report ready (deterministic — no LLM needed).'
+        : 'Report ready.',
+      sectionId: 'sec-results',
+    });
   });
 
   src.addEventListener('report_error', e => {
+    const message = JSON.parse(e.data).message;
     const body = document.getElementById('results-body');
     if (body) {
-      body.innerHTML = `<div class="sim-error">Report generation failed: ${esc(JSON.parse(e.data).message)}</div>`;
+      body.innerHTML = `<div class="sim-error">Report generation failed: ${esc(message)}</div>`;
     }
     showSection('sec-results');
+    pushActivity({ level: 'error', text: `Report failed — ${(message || '').slice(0, 140)}.`, sectionId: 'sec-results', title: message });
   });
 
   src.addEventListener('budget_pending', e => {
@@ -1008,6 +1135,12 @@ function connectSSE(runId) {
     });
     showSection('sec-stages');
     renderStages();
+    const desc = (evt.payload.spec && evt.payload.spec.description) || evt.stage_id;
+    pushActivity({
+      level: 'agent',
+      text: `Starting stage ${evt.stage_index + 1} of ${evt.total_stages}: ${desc}.`,
+      stageId: evt.stage_id,
+    });
   });
 
   src.addEventListener('stage_iter', e => {
@@ -1023,6 +1156,14 @@ function connectSSE(runId) {
       result: evt.payload.result,
     });
     renderStages();
+    const r = evt.payload.result || {};
+    const loss = r.optimization_result && r.optimization_result.best_loss;
+    const lossText = Number.isFinite(loss) ? ` best loss ${fmtLoss(loss)}` : '';
+    pushActivity({
+      level: 'ok',
+      text: `Stage ${evt.stage_id} done.${lossText}`,
+      stageId: evt.stage_id,
+    });
   });
 
   src.addEventListener('stage_failed', e => {
@@ -1033,6 +1174,12 @@ function connectSSE(runId) {
       error: evt.payload.error,
     });
     renderStages();
+    pushActivity({
+      level: 'error',
+      text: `Stage ${evt.stage_id} failed — ${(evt.payload.error || 'unknown').slice(0, 140)}.`,
+      stageId: evt.stage_id,
+      title: evt.payload.error,
+    });
   });
 
   src.addEventListener('stage_aborted', e => {
@@ -1043,6 +1190,12 @@ function connectSSE(runId) {
       reason: evt.payload.reason,
     });
     renderStages();
+    pushActivity({
+      level: 'warn',
+      text: `Judge vetoed stage ${evt.stage_id} — ${(evt.payload.reason || '').slice(0, 140) || 'no reason given'}.`,
+      stageId: evt.stage_id,
+      title: evt.payload.reason,
+    });
   });
 
   src.addEventListener('stage_skipped', e => {
@@ -1052,12 +1205,28 @@ function connectSSE(runId) {
       reason: evt.payload.reason,
     });
     renderStages();
+    pushActivity({
+      level: 'info',
+      text: `Stage ${evt.stage_id} skipped — ${(evt.payload.reason || 'not applicable').slice(0, 140)}.`,
+      stageId: evt.stage_id,
+    });
   });
 
   src.addEventListener('stage_verdict', e => {
     const evt = JSON.parse(e.data);
     upsertStage(evt.stage_id, { verdict: evt.payload.verdict });
     renderStages();
+    const v = evt.payload.verdict || {};
+    // Placeholder verdicts (fast-path, no LLM) carry confidence=0 — skip
+    // those in the activity feed; they're not a real judgement.
+    if (!Number.isFinite(v.confidence) || v.confidence <= 0) return;
+    const conf = v.confidence.toFixed(2);
+    pushActivity({
+      level: v.feasible ? 'ok' : 'warn',
+      text: `Judge on ${evt.stage_id}: ${v.feasible ? 'feasible' : 'infeasible'} (conf ${conf}) — ${(v.reason || '').slice(0, 140)}.`,
+      stageId: evt.stage_id,
+      title: v.reason,
+    });
   });
 
   src.addEventListener('stage_retry_attempting', e => {
@@ -1083,6 +1252,11 @@ function connectSSE(runId) {
       latestIter: null,
     });
     renderStages();
+    pushActivity({
+      level: 'warn',
+      text: `Retrying ${evt.payload.stage_id} — attempt ${evt.payload.attempt} of ${evt.payload.max_attempts} (prior loss ${fmtLoss(evt.payload.prior_loss)}).`,
+      stageId: evt.payload.stage_id,
+    });
   });
 
   src.addEventListener('sparse_eval_iter', e => {
@@ -1102,6 +1276,14 @@ function connectSSE(runId) {
     state.sparseResult = data.sparse_result;
     state.sparseVerdict = data.verdict;
     renderSparseEval({ status: 'final' });
+    const v = data.verdict || {};
+    const feasible = v.feasible === true;
+    pushActivity({
+      level: feasible ? 'ok' : 'warn',
+      text: `Pre-eval verdict: ${feasible ? 'feasible' : 'infeasible'} — ${(v.reason || '').slice(0, 120) || 'no reason given'}.`,
+      sectionId: 'sec-preeval',
+      title: v.reason || undefined,
+    });
   });
 
   src.addEventListener('preeval_skipped', e => {
@@ -1150,7 +1332,9 @@ function connectSSE(runId) {
   });
 
   src.addEventListener('error_msg', e => {
-    showError(JSON.parse(e.data).message || 'An error occurred.');
+    const message = JSON.parse(e.data).message || 'An error occurred.';
+    showError(message);
+    pushActivity({ level: 'error', text: message, title: message });
     onPipelineEnd();
   });
 
@@ -1159,6 +1343,7 @@ function connectSSE(runId) {
       state.mode = 'done';
       applyMode();
     }
+    pushActivity({ level: 'ok', text: 'Pipeline complete.' });
     onPipelineEnd({ unlockPrompt: false });
   });
 

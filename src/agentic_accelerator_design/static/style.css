@@ -349,6 +349,73 @@ header {
   .rail:empty { display: block; }  /* keep dashed outline even without content */
 }
 
+/* Right-rail live activity feed. Every SSE handler that produces
+   user-visible activity calls pushActivity(), which prepends a compact
+   row here. FIFO-capped at 200 rows in app.js so long-running (hpc)
+   sessions can't grow the DOM without bound. */
+.rail-activity { display: block; }
+.activity-feed {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.activity-empty {
+  margin: 0;
+  padding: var(--space-3) 0;
+  color: var(--text-subtle);
+  font-size: var(--fs-xs);
+  font-style: italic;
+}
+.activity-empty.hidden { display: none; }
+.activity-row {
+  display: grid;
+  grid-template-columns: auto auto 1fr;
+  align-items: baseline;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-xs);
+  line-height: 1.35;
+  color: var(--text);
+  outline: none;
+}
+.activity-row:hover { background: var(--bg); }
+.activity-row:focus-visible { box-shadow: 0 0 0 2px var(--blue); }
+.activity-time {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-subtle);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.activity-icon {
+  width: 14px;
+  text-align: center;
+  color: var(--text-subtle);
+}
+.activity-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+}
+.activity-level-agent    > .activity-icon { color: var(--blue); }
+.activity-level-thinking > .activity-icon { color: var(--blue); }
+.activity-level-ok       > .activity-icon { color: var(--green); }
+.activity-level-warn     > .activity-icon { color: var(--yellow); }
+.activity-level-error    > .activity-icon { color: var(--red); }
+.activity-level-error {
+  background: var(--red-lt);
+}
+.activity-level-warn {
+  background: var(--yellow-lt);
+}
+
 .card {
   background: var(--surface);
   border: 1px solid var(--border);
