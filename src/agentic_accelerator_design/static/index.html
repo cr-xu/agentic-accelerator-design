@@ -75,6 +75,23 @@
       <div class="card-title">Lattice Design Request</div>
       <p class="card-subtitle">Describe the accelerator lattice you want to design. The pipeline will parse your requirements, design the lattice, and run Bayesian optimisation.</p>
       <textarea id="prompt-input" placeholder="e.g. I need a FODO lattice to transport a 100 MeV proton beam with final beta functions matched to 3 m in both planes."></textarea>
+
+      <div class="upload-row">
+        <label class="upload-field">
+          <span class="upload-field-label">Lattice (.lte, optional)</span>
+          <input type="file" id="upload-lattice" accept=".lte">
+          <span class="upload-field-status" id="upload-lattice-status" hidden></span>
+          <button type="button" class="upload-clear" id="upload-lattice-clear" hidden aria-label="Clear lattice">✕</button>
+        </label>
+        <label class="upload-field">
+          <span class="upload-field-label">Beam (.pkl, optional)</span>
+          <input type="file" id="upload-beam">
+          <span class="upload-field-status" id="upload-beam-status" hidden></span>
+          <button type="button" class="upload-clear" id="upload-beam-clear" hidden aria-label="Clear beam">✕</button>
+        </label>
+        <p class="upload-hint">Uploading a lattice or beam skips the LLM planner/parser for that input (fast path).</p>
+      </div>
+
       <div class="prompt-actions">
         <button class="btn btn-primary" id="btn-run">▶ Run Design Pipeline</button>
         <span class="prompt-example" id="btn-example">Use example prompt</span>

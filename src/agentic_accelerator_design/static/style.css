@@ -223,6 +223,60 @@ textarea#prompt-input:read-only { background: var(--bg); cursor: not-allowed; }
   gap: var(--space-3);
   margin-top: var(--space-3);
 }
+
+/* Upload rows in the prompt card. Users drop a .lte + beam.pkl to trigger
+   the LLM-free fast path; both are optional (a prompt-only run still
+   works when neither is set). */
+.upload-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  margin-top: var(--space-3);
+  padding-top: var(--space-3);
+  border-top: 1px dashed var(--border);
+}
+.upload-field {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--fs-sm);
+  color: var(--text);
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  cursor: pointer;
+}
+.upload-field:hover { background: var(--bg); }
+.upload-field input[type="file"] {
+  font-size: var(--fs-sm);
+  max-width: 220px;
+  color: var(--text-muted);
+}
+.upload-field-label {
+  font-weight: var(--fw-medium);
+  color: var(--text-muted);
+}
+.upload-field-status {
+  font-size: var(--fs-xs);
+  color: var(--green);
+  font-variant-numeric: tabular-nums;
+}
+.upload-clear {
+  background: transparent;
+  border: none;
+  color: var(--text-muted);
+  font-size: var(--fs-sm);
+  cursor: pointer;
+  padding: 0 var(--space-1);
+}
+.upload-clear:hover { color: var(--red); }
+.upload-hint {
+  flex: 1 1 100%;
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+  margin: 0;
+}
 .prompt-example {
   font-size: var(--fs-xs);
   color: var(--text-muted);

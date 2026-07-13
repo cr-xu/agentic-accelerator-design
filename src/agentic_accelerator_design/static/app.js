@@ -20,6 +20,10 @@ const state = {
   // (no stage_ids) leave this empty and sec-stages stays hidden.
   stages: {},
   stageOrder: [],
+  // Fast-path upload paths — set by wireUploadInput handlers after
+  // /api/upload returns; threaded into StartRequest by startRun.
+  uploadedLatticePath: null,
+  uploadedBeamPath: null,
 };
 
 const STEPS = [
@@ -586,18 +590,26 @@ function hydrateFromRun(data) {
 
 async function startRun() {
   const prompt = document.getElementById('prompt-input').value.trim();
-  if (!prompt) return;
+  // A prompt is only required when no fast-path files are supplied.
+  // With both files uploaded the pipeline can proceed prompt-less.
+  const lattice = state.uploadedLatticePath;
+  const beam = state.uploadedBeamPath;
+  if (!prompt && !lattice && !beam) return;
   state.lastPrompt = prompt;
   clearError();
   setRunning(true);
   setPromptLocked(true);
   stepRunning('step-prompt');
 
+  const body = { prompt };
+  if (lattice) body.lattice_file_path = lattice;
+  if (beam) body.beam_file_path = beam;
+
   try {
     const res = await fetch('/api/start', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ prompt }),
+      body: JSON.stringify(body),
     });
     if (!res.ok) throw new Error(await res.text());
     state.runId = (await res.json()).run_id;
@@ -607,6 +619,53 @@ async function startRun() {
     onPipelineEnd();
   }
 }
+
+// Upload helpers. Uploads happen on file-input change and stash the
+// server-returned path in state.uploaded{Lattice,Beam}Path; startRun
+// threads those paths into the StartRequest so the backend hits the
+// same fast-path code the CLI/API tests exercise.
+async function uploadFile(kind, file) {
+  const form = new FormData();
+  form.append('file', file);
+  const res = await fetch(`/api/upload?kind=${encodeURIComponent(kind)}`, {
+    method: 'POST',
+    body: form,
+  });
+  if (!res.ok) throw new Error(await res.text());
+  return (await res.json()).path;
+}
+
+function wireUploadInput(kind, inputId, statusId, clearId, stateKey) {
+  const input = document.getElementById(inputId);
+  const status = document.getElementById(statusId);
+  const clear = document.getElementById(clearId);
+  if (!input || !status || !clear) return;
+  input.addEventListener('change', async () => {
+    const file = input.files?.[0];
+    if (!file) return;
+    status.textContent = `uploading ${file.name}…`;
+    status.hidden = false;
+    clear.hidden = true;
+    try {
+      const path = await uploadFile(kind, file);
+      state[stateKey] = path;
+      status.textContent = `✓ ${file.name}`;
+      clear.hidden = false;
+    } catch (e) {
+      state[stateKey] = null;
+      status.textContent = `✗ upload failed: ${e.message || 'unknown error'}`;
+    }
+  });
+  clear.addEventListener('click', () => {
+    state[stateKey] = null;
+    input.value = '';
+    status.hidden = true;
+    clear.hidden = true;
+  });
+}
+
+wireUploadInput('lattice', 'upload-lattice', 'upload-lattice-status', 'upload-lattice-clear', 'uploadedLatticePath');
+wireUploadInput('beam', 'upload-beam', 'upload-beam-status', 'upload-beam-clear', 'uploadedBeamPath');
 
 async function stopRun() {
   if (!state.runId) return;
@@ -730,6 +789,16 @@ function resetUI() {
   state.lastRequirements = null;
   state.stages = {};
   state.stageOrder = [];
+  state.uploadedLatticePath = null;
+  state.uploadedBeamPath = null;
+  ['upload-lattice', 'upload-beam'].forEach(id => {
+    const input = document.getElementById(id);
+    if (input) input.value = '';
+    const status = document.getElementById(`${id}-status`);
+    if (status) status.hidden = true;
+    const clear = document.getElementById(`${id}-clear`);
+    if (clear) clear.hidden = true;
+  });
   applyMode();
   STEPS.forEach(stepReset);
   SECTIONS.forEach(s => s === 'sec-prompt' ? showSection(s) : hideSection(s));

@@ -6,6 +6,7 @@ import asyncio
 import datetime as _dt
 import hashlib
 import json
+import os
 import re
 import shutil
 import threading
@@ -14,7 +15,7 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 
 import uvicorn
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ValidationError
@@ -306,6 +307,35 @@ async def api_events(run_id: str):
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+@app.post("/api/upload")
+async def api_upload(kind: str, file: UploadFile = File(...)) -> dict[str, str]:
+    """Persist an uploaded file for a subsequent /api/start fast-path call.
+
+    Client posts the raw multipart; server writes it under
+    ``runs/uploads/<random>/<safe-basename>`` and returns the absolute path
+    the client should thread into ``StartRequest.lattice_file_path`` or
+    ``.beam_file_path``. Kept separate from ``/api/start`` because the
+    upload and the run are naturally independent — a user may upload once
+    and start several runs against the same lattice/beam.
+
+    ``kind`` must be ``"lattice"`` or ``"beam"`` and gates the file
+    extension: lattice uploads must end in ``.lte``, beam uploads accept
+    any extension (the beam reader dispatches by content sniff).
+    """
+    if kind not in {"lattice", "beam"}:
+        raise HTTPException(status_code=400, detail=f"unknown kind {kind!r}")
+    raw_name = os.path.basename(file.filename or "").strip() or "upload"
+    safe_name = "".join(c for c in raw_name if c.isalnum() or c in "._-") or "upload"
+    if kind == "lattice" and not safe_name.lower().endswith(".lte"):
+        raise HTTPException(status_code=400, detail="lattice uploads must end in .lte")
+    dest_dir = _runs_dir / "uploads" / uuid.uuid4().hex[:12]
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_path = dest_dir / safe_name
+    contents = await file.read()
+    dest_path.write_bytes(contents)
+    return {"path": str(dest_path.resolve()), "size": str(len(contents))}
 
 
 @app.post("/api/start")
