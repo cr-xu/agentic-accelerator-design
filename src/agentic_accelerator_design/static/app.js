@@ -1452,38 +1452,6 @@ function renderBetaPlot(points, elements) {
   `;
 }
 
-function renderComparison(incoming, outgoing) {
-  const rows = [
-    { label: 's',           unit: 'm',  get: p => p.s_m,       fmt: v => fmtNum(v, 3) },
-    { label: 'β<sub>x</sub>', unit: 'm',  get: p => p.beta_x_m,  fmt: v => fmtNum(v, 3), title: TT.betaX },
-    { label: 'α<sub>x</sub>', unit: '',   get: p => p.alpha_x,   fmt: v => fmtNum(v, 3), title: TT.alphaX },
-    { label: 'β<sub>y</sub>', unit: 'm',  get: p => p.beta_y_m,  fmt: v => fmtNum(v, 3), title: TT.betaY },
-    { label: 'α<sub>y</sub>', unit: '',   get: p => p.alpha_y,   fmt: v => fmtNum(v, 3), title: TT.alphaY },
-    { label: 'σ<sub>x</sub>', unit: 'mm', get: p => p.sigma_x_m, fmt: v => fmtMm(v, 3),  title: TT.sigX },
-    { label: 'σ<sub>y</sub>', unit: 'mm', get: p => p.sigma_y_m, fmt: v => fmtMm(v, 3),  title: TT.sigY },
-  ];
-  const body = rows.map(r => {
-    const a = r.get(incoming), b = r.get(outgoing);
-    const dv = Number.isFinite(a) && Number.isFinite(b) ? b - a : NaN;
-    const dStr = !Number.isFinite(dv) ? '—' : (dv >= 0 ? '+' : '') + r.fmt(dv);
-    const titleAttr = r.title ? ` title="${esc(r.title)}"` : '';
-    const unitCell = r.unit ? `<td class="sim-cmp-unit">${r.unit}</td>` : '<td></td>';
-    return `<tr>
-      <td class="sim-cmp-label"${titleAttr}>${r.label}</td>
-      ${unitCell}
-      <td>${r.fmt(a)}</td>
-      <td>${r.fmt(b)}</td>
-      <td class="sim-cmp-delta">${dStr}</td>
-    </tr>`;
-  }).join('');
-  return `
-    <table class="sim-compare">
-      <thead><tr><th></th><th></th><th>In</th><th>Out</th><th>Δ</th></tr></thead>
-      <tbody>${body}</tbody>
-    </table>
-  `;
-}
-
 function renderPerElementTable(points, elements) {
   const labelForRow = (i) => {
     if (i === 0) return '<span class="sim-row-label-muted">Entrance</span>';
@@ -2763,21 +2731,6 @@ function setByPath(obj, path, value) {
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c =>
     ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
-}
-
-function fmtEnergy(eV) {
-  if (eV == null) return null;
-  if (eV >= 1e9) return (eV / 1e9).toFixed(2) + ' GeV';
-  if (eV >= 1e6) return (eV / 1e6).toFixed(2) + ' MeV';
-  if (eV >= 1e3) return (eV / 1e3).toFixed(2) + ' keV';
-  return eV + ' eV';
-}
-
-function fmtEmittance(e) {
-  if (e == null) return null;
-  if (e < 1e-6) return (e * 1e9).toFixed(2) + ' nm·rad';
-  if (e < 1e-3) return (e * 1e6).toFixed(2) + ' μm·rad';
-  return e + ' m·rad';
 }
 
 const EXAMPLE_PROMPTS = [

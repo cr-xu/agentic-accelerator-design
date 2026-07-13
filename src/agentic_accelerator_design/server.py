@@ -514,7 +514,6 @@ def _load_stage_bundles(run_dir, result_json: dict) -> list[dict]:
 def _run_pipeline(run: Run, prefilled: ParsedRequirements | None) -> None:
     error: str | None = None
     try:
-        run.push("started", {"run_id": run.run_id, "prompt": run.prompt})
         _save_artifact(run, "prompt.txt", run.prompt)
         # Beam-file fast path: build ParsedRequirements from the file
         # instead of the LLM parser. When the caller also passed
@@ -667,10 +666,6 @@ def _requirements_from_beam_file(run: Run) -> ParsedRequirements | None:
             {"message": f"failed to ingest beam file {run.beam_file_path!r}: {exc}"},
         )
         return None
-    run.push(
-        "file_ingested",
-        {"kind": "beam", "path": run.beam_file_path, "warnings": []},
-    )
     return ParsedRequirements(
         goal=f"beam ingested from {Path(run.beam_file_path).name}",
         incoming=BeamDescription(beam=beam),
@@ -925,7 +920,6 @@ def _finalize_run(run: Run, error: str | None) -> None:
     if run.stage_ids:
         summary["stage_ids"] = list(run.stage_ids)
     _save_artifact(run, "result.json", summary)
-    run.push("result_quality", {"status": status, "reason": quality_reason})
 
 
 def _parse_step(run: Run) -> None:
@@ -959,11 +953,6 @@ def _design_step(run: Run) -> None:
     design = augment_lattice_units(resolved_beam(run.confirmed_requirements), design)
     run.lattice_design = design
     _save_artifact(run, "lattice.json", design.model_dump(mode="json"))
-    if remaining_violations:
-        run.push(
-            "constraint_warning",
-            {"violations": remaining_violations},
-        )
     run.push("step", {"step": "step-planner", "status": "done"})
 
 
@@ -993,16 +982,6 @@ def _design_from_lattice_file(run: Run) -> bool:
     )
     run.lattice_design = design
     _save_artifact(run, "lattice.json", design.model_dump(mode="json"))
-    run.push(
-        "file_ingested",
-        {
-            "kind": "lattice",
-            "path": run.lattice_file_path,
-            "warnings": parsed.warnings,
-        },
-    )
-    if parsed.warnings:
-        run.push("constraint_warning", {"violations": parsed.warnings})
     # No LLM planner call at all on this path — emit `skipped` (not
     # `running` → `done`) so consumers can grey the section out truthfully.
     run.push(
@@ -1934,10 +1913,6 @@ def _verification_step(run: Run) -> None:
         )
         run.verification_summary = skipped
         _save_artifact(run, "verification.json", skipped.model_dump(mode="json"))
-        run.push(
-            "verification",
-            {"summary": skipped.model_dump(mode="json"), "plan": plan.model_dump()},
-        )
         return
 
     run.push("step", {"step": "step-verification", "status": "running"})
@@ -1949,10 +1924,6 @@ def _verification_step(run: Run) -> None:
     )
     run.verification_summary = summary
     _save_artifact(run, "verification.json", summary.model_dump(mode="json"))
-    run.push(
-        "verification",
-        {"summary": summary.model_dump(mode="json"), "plan": plan.model_dump()},
-    )
     step_status = "done" if summary.status == "ok" else summary.status
     run.push("step", {"step": "step-verification", "status": step_status})
 
@@ -2009,10 +1980,10 @@ def _emit_best_solution(
     # Hook for V3's autonomous loop: when BO didn't actually improve from the
     # planner seed, mark the run as a candidate for re-planning so the next
     # iteration can either try a topologically different design or widen the
-    # search. V2 surfaces the signal; the indefinite-loop wrapper in V3 acts on it.
+    # search. best_payload.replan_recommended rides on the best_solution SSE
+    # event; the indefinite-loop wrapper in V3 reads it from there.
     if quality_status == "partial":
         best_payload["replan_recommended"] = True
-        run.push("bo_replan_recommended", {"reason": quality_reason})
     _save_artifact(run, "best_solution.json", best_payload)
     run.push("section", {"id": "sec-best-solution"})
     run.push("best_solution", best_payload)

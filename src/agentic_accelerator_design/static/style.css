@@ -1153,8 +1153,7 @@ circle.opt-plot-dot    { fill: var(--text-muted); opacity: .55; }
    Original rules used a dark-theme palette (#1a1d24 background, #6ee7a3
    / #ff8080 status colors) that never matched the rest of the light UI.
    Redesign commit 1 swaps to shared tokens so cards look native to the
-   surrounding cards. No selectors added or removed. */
-.stage-accordion { display: flex; flex-direction: column; gap: var(--space-2); }
+   surrounding cards. */
 .stage-card {
   border: 1px solid var(--border);
   border-radius: var(--radius);
