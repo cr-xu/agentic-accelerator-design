@@ -114,6 +114,12 @@ header {
   background: var(--surface);
   border-bottom: 1px solid var(--border);
   padding: 0 var(--space-5);
+  /* Stick right under the header so the pipeline stays visible while
+     scrolling long report/lattice sections. z-index below the header so
+     the header shadow reads correctly on top. */
+  position: sticky;
+  top: var(--header-h);
+  z-index: 99;
 }
 .pipeline-inner {
   max-width: var(--content-max);
