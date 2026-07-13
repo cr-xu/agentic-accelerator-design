@@ -95,6 +95,32 @@ def test_read_beam_file_sdds_header_routes_to_sdds_reader(tmp_path):
         read_beam_file(sdds_ish)
 
 
+@pytest.mark.parametrize("version", [b"1", b"2", b"3", b"4", b"5", b"9"])
+def test_read_beam_file_sdds_sniffer_accepts_any_version_digit(tmp_path, version):
+    """Regression: modern soliday.sdds writes SDDS5 headers ("SDDS5\\n&descripti…").
+    The pre-fix sniffer only knew SDDS1/SDDS2 and rejected everything newer
+    as an unrecognized format, which killed any real elegant beam file
+    dropped into the UI. The sniffer now accepts SDDS + any single digit."""
+    path = tmp_path / f"beam_v{version.decode()}.sdds"
+    path.write_bytes(b"SDDS" + version + b"\n&description text=\"placeholder\"\n")
+    # Sniffer routes to the SDDS reader; the reader then errors on the
+    # garbage body — the important assertion is it did NOT raise
+    # "unrecognized beam file".
+    with pytest.raises(BeamFormatError) as exc_info:
+        read_beam_file(path)
+    assert "unrecognized beam file" not in str(exc_info.value)
+
+
+def test_read_beam_file_rejects_sdds_prefix_without_digit(tmp_path):
+    """`SDDS` (bare) or `SDDSX` (non-digit) should still be rejected as
+    unrecognized so a coincidental prefix doesn't route to the SDDS reader."""
+    for bad_header in [b"SDDS", b"SDDSX\n", b"SDDS_foo"]:
+        path = tmp_path / "beam.junk"
+        path.write_bytes(bad_header)
+        with pytest.raises(BeamFormatError, match="unrecognized beam file"):
+            read_beam_file(path)
+
+
 def test_read_beam_file_empty_file(tmp_path):
     empty = tmp_path / "empty.dat"
     empty.write_bytes(b"")

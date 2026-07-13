@@ -10,7 +10,9 @@ ship with arbitrary extensions, and users shouldn't have to rename
 their files. The first 16 bytes tell us which reader to call:
 
     - openPMD HDF5:   ``\x89HDF\r\n\x1a\n`` (HDF5 standard magic)
-    - Elegant SDDS:   ASCII ``SDDS1`` / ``SDDS2`` on the first line
+    - Elegant SDDS:   ASCII ``SDDS`` followed by a version digit (SDDS1
+      through the current SDDS5, with room for future bumps) — soliday.sdds
+      writes newer version headers than the pre-2020 tools expected.
     - Cheetah pickle: ``\x80`` (pickle protocol marker) + protocol byte
 
 If the header matches none of those we raise BeamFormatError with a
@@ -26,10 +28,12 @@ from typing import Any
 # HDF5 files always start with these 8 bytes (spec: "HDF5 Format
 # Specification § File Signature").
 _HDF5_MAGIC = b"\x89HDF\r\n\x1a\n"
-# SDDS uses an ASCII header line: "SDDS1" for v1, "SDDS2" for v2. The
-# rest of the file may be ASCII or binary; the header prefix is always
-# ASCII.
-_SDDS_MAGICS = (b"SDDS1", b"SDDS2")
+# SDDS uses an ASCII header line: ``SDDS`` followed by a version digit
+# (1..9 today; version currently ranges up to 5 in soliday.sdds
+# 5.7.6). The rest of the file may be ASCII or binary; the header
+# prefix is always ASCII. We accept any 1-digit version so a future
+# writer bumping to SDDS6+ doesn't silently break the sniffer.
+_SDDS_PREFIX = b"SDDS"
 # Python pickle protocols 2-5 all start with the PROTO opcode 0x80
 # followed by a single byte in {0x02..0x05}. Protocol 0/1 pickles are
 # essentially unused today, so we don't sniff for them.
@@ -58,7 +62,11 @@ def read_beam_file(path: str | Path) -> Any:
 
     if header.startswith(_HDF5_MAGIC):
         return _read_openpmd_hdf5(p)
-    if any(header.startswith(m) for m in _SDDS_MAGICS):
+    if (
+        header.startswith(_SDDS_PREFIX)
+        and len(header) > len(_SDDS_PREFIX)
+        and chr(header[len(_SDDS_PREFIX)]).isdigit()
+    ):
         return _read_sdds_beam(p)
     if len(header) >= 2 and header[0] == _PICKLE_PROTO and 2 <= header[1] <= 5:
         return _read_cheetah_pickle(p)
