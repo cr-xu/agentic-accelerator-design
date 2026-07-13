@@ -294,7 +294,12 @@ async def api_events(run_id: str):
                 try:
                     item = await asyncio.wait_for(queue.get(), timeout=15.0)
                 except asyncio.TimeoutError:
-                    yield ": keepalive\n\n"
+                    # Real event (not a comment) so EventSource-side handlers
+                    # can observe it — needed to visualize a beating pulse
+                    # in the run header on long-running (hpc) sessions and
+                    # to detect a stalled socket that hasn't triggered
+                    # onerror yet (>45 s gap → client force-reconnects).
+                    yield "event: heartbeat\ndata: {}\n\n"
                     continue
                 if item is None:
                     return
@@ -509,6 +514,18 @@ async def api_run(run_id: str):
     # ``"legacy"`` stage so the frontend has one code path. Commit 5 does
     # the JS reshaping; today's frontend ignores the new key silently.
     result["stages"] = _load_stage_bundles(run_dir, result)
+    # Surface the persisted run_meta so past-run rehydrate can render the
+    # same mode/backend pills the live SSE handler renders. Older runs
+    # written before C6 won't have it — returning None keeps the client
+    # code path uniform (`if data.run_meta`) rather than 404-branching.
+    run_meta_path = run_dir / "run_meta.json"
+    if run_meta_path.exists():
+        try:
+            result["run_meta"] = json.loads(run_meta_path.read_text())
+        except json.JSONDecodeError:
+            result["run_meta"] = None
+    else:
+        result["run_meta"] = None
     return result
 
 
@@ -543,28 +560,30 @@ def _load_stage_bundles(run_dir, result_json: dict) -> list[dict]:
 
 def _emit_run_meta(run: Run) -> None:
     """Push a run_meta event with the mode + backend info the UI needs to
-    render a mode-aware layout (autonomous vs gated). Fired once per run,
-    right at the top of _run_pipeline so every SSE consumer knows the mode
-    before any other event lands.
+    render a mode-aware layout (autonomous vs gated), then persist the
+    same payload as run_meta.json so past-run rehydrate can render the
+    matching pills without inventing a synthesis path. Fired once per
+    run, right at the top of _run_pipeline so every SSE consumer knows
+    the mode before any other event lands.
     """
     plan = plan_verification(run.config)
-    run.push(
-        "run_meta",
-        {
-            "run_id": run.run_id,
-            "mode": run.config.mode,
-            "autonomous": _mode_is_autonomous(run.config),
-            "primary_backend": plan.primary_backend,
-            "verifier_backend": plan.verifier_backend,
-            "max_budget": max_budget(run.config),
-            "max_stage_retries": max_stage_retries(run.config),
-            "seed": run.seed,
-            "fast_path": {
-                "lattice": run.lattice_file_path is not None,
-                "beam": run.beam_file_path is not None,
-            },
+    payload = {
+        "run_id": run.run_id,
+        "mode": run.config.mode,
+        "autonomous": _mode_is_autonomous(run.config),
+        "primary_backend": plan.primary_backend,
+        "verifier_backend": plan.verifier_backend,
+        "max_budget": max_budget(run.config),
+        "max_stage_retries": max_stage_retries(run.config),
+        "seed": run.seed,
+        "fast_path": {
+            "lattice": run.lattice_file_path is not None,
+            "beam": run.beam_file_path is not None,
         },
-    )
+        "started_at": _dt.datetime.now(_dt.timezone.utc).isoformat(),
+    }
+    run.push("run_meta", payload)
+    _save_artifact(run, "run_meta.json", payload)
 
 
 def _run_post_confirm(run: Run) -> None:
