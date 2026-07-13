@@ -1749,11 +1749,19 @@ function pickUnit(valueSI, units) {
 
 function renderRequirements(reqs) {
   const body = document.getElementById('requirements-body');
-  const beam = reqs.beam || {};
+  // Loose schema (post-#133 / #139): the source of truth is `goal`,
+  // `incoming` (1-of-3 union: described / file / periodic),
+  // `objectives[]`, `constraints[]`, `available_elements[]`, `notes`.
+  // Legacy top-level `beam` / `target` are gone; the beam form now
+  // hangs off `incoming.beam.*` when the discriminator is 'described'.
+  const incoming = reqs.incoming || {};
+  const beam = (incoming.kind === 'described' && incoming.beam) ? incoming.beam : {};
   const tx = beam.twiss_x || {};
   const ty = beam.twiss_y || {};
-  const target = reqs.target || {};
   const notes = reqs.notes || {};
+  const objectives = Array.isArray(reqs.objectives) ? reqs.objectives : [];
+  const constraints = Array.isArray(reqs.constraints) ? reqs.constraints : [];
+  const availableElements = Array.isArray(reqs.available_elements) ? reqs.available_elements : [];
 
   const num = (path, value, opt = false) => {
     const preset = FIELD_UNITS[path] ? UNIT_PRESETS[FIELD_UNITS[path]] : null;
@@ -1780,48 +1788,84 @@ function renderRequirements(reqs) {
     </section>
   `;
 
+  const chipRow = (items, label, empty) => {
+    if (!items.length) {
+      return `
+        <section class="req-chip-section">
+          <h5>${label}</h5>
+          <p class="req-chip-empty">${esc(empty)}</p>
+        </section>`;
+    }
+    const chips = items.map(s => `<span class="req-chip">${esc(s)}</span>`).join('');
+    return `
+      <section class="req-chip-section">
+        <h5>${label} <span class="req-chip-count">${items.length}</span></h5>
+        <div class="req-chips">${chips}</div>
+      </section>`;
+  };
+
+  let incomingBlock = '';
+  if (incoming.kind === 'file') {
+    incomingBlock = `
+      <section class="req-incoming req-incoming-file">
+        <h4>Incoming beam <span class="req-incoming-tag">from file</span></h4>
+        <p class="req-incoming-path"><code>${esc(incoming.path || '')}</code></p>
+      </section>`;
+  } else if (incoming.kind === 'periodic') {
+    incomingBlock = `
+      <section class="req-incoming req-incoming-periodic">
+        <h4>Incoming beam <span class="req-incoming-tag req-incoming-tag-warn">periodic solution</span></h4>
+        <p class="req-incoming-note">Match-condition solver — not yet implemented in this build.</p>
+      </section>`;
+  } else {
+    // 'described' or missing: render the editable beam form. Paths use
+    // the loose-schema shape (incoming.beam.*) so a Confirm round-trip
+    // rebuilds a valid ParsedRequirements from collectEdits().
+    incomingBlock = `
+      <section class="req-incoming req-incoming-described">
+        <h4>Incoming beam <span class="req-incoming-tag">described</span></h4>
+        <div class="req-grid">
+          <section>
+            <h5>Beam</h5>
+            <dl>
+              <dt>Particle</dt><dd>${sel('incoming.beam.particle', beam.particle || 'proton', ['proton', 'electron', 'positron'])}</dd>
+              <dt>Energy${REQ}</dt><dd>${num('incoming.beam.energy_eV', beam.energy_eV)}</dd>
+              <dt>σ_E / E</dt><dd>${num('incoming.beam.energy_spread', beam.energy_spread, true)}</dd>
+              <dt>Bunch charge</dt><dd>${num('incoming.beam.bunch_charge_C', beam.bunch_charge_C, true)}</dd>
+              <dt>σ_z</dt><dd>${num('incoming.beam.bunch_length_m', beam.bunch_length_m, true)}</dd>
+              <dt>ε_x norm${REQ}</dt><dd>${num('incoming.beam.emittance_x_normalized_m_rad', beam.emittance_x_normalized_m_rad)}</dd>
+              <dt>ε_y norm${REQ}</dt><dd>${num('incoming.beam.emittance_y_normalized_m_rad', beam.emittance_y_normalized_m_rad)}</dd>
+            </dl>
+          </section>
+          <section>
+            <h5>Twiss (incoming)</h5>
+            <dl>
+              <dt>β_x${REQ}</dt><dd>${num('incoming.beam.twiss_x.beta_m', tx.beta_m)}</dd>
+              <dt>α_x</dt><dd>${num('incoming.beam.twiss_x.alpha', tx.alpha)}</dd>
+              <dt>β_y${REQ}</dt><dd>${num('incoming.beam.twiss_y.beta_m', ty.beta_m)}</dd>
+              <dt>α_y</dt><dd>${num('incoming.beam.twiss_y.alpha', ty.alpha)}</dd>
+              <dt>η_x</dt><dd>${num('incoming.beam.twiss_x.dispersion_m', tx.dispersion_m, true)}</dd>
+              <dt>η_y</dt><dd>${num('incoming.beam.twiss_y.dispersion_m', ty.dispersion_m, true)}</dd>
+            </dl>
+          </section>
+        </div>
+      </section>`;
+  }
+
   body.innerHTML = `
-    <input data-path="summary" data-type="text" class="req-summary-input" value="${esc(reqs.summary ?? '')}">
-    <div class="req-grid">
-      <section>
-        <h4>Beam</h4>
-        <dl>
-          <dt>Particle</dt><dd>${sel('beam.particle', beam.particle || 'proton', ['proton', 'electron', 'positron'])}</dd>
-          <dt>Energy${REQ}</dt><dd>${num('beam.energy_eV', beam.energy_eV)}</dd>
-          <dt>σ_E / E</dt><dd>${num('beam.energy_spread', beam.energy_spread, true)}</dd>
-          <dt>Bunch charge</dt><dd>${num('beam.bunch_charge_C', beam.bunch_charge_C, true)}</dd>
-          <dt>σ_z</dt><dd>${num('beam.bunch_length_m', beam.bunch_length_m, true)}</dd>
-          <dt>ε_x norm${REQ}</dt><dd>${num('beam.emittance_x_normalized_m_rad', beam.emittance_x_normalized_m_rad)}</dd>
-          <dt>ε_y norm${REQ}</dt><dd>${num('beam.emittance_y_normalized_m_rad', beam.emittance_y_normalized_m_rad)}</dd>
-        </dl>
-      </section>
-      <section>
-        <h4>Twiss (incoming)</h4>
-        <dl>
-          <dt>β_x${REQ}</dt><dd>${num('beam.twiss_x.beta_m', tx.beta_m)}</dd>
-          <dt>α_x</dt><dd>${num('beam.twiss_x.alpha', tx.alpha)}</dd>
-          <dt>β_y${REQ}</dt><dd>${num('beam.twiss_y.beta_m', ty.beta_m)}</dd>
-          <dt>α_y</dt><dd>${num('beam.twiss_y.alpha', ty.alpha)}</dd>
-          <dt>η_x</dt><dd>${num('beam.twiss_x.dispersion_m', tx.dispersion_m, true)}</dd>
-          <dt>η_y</dt><dd>${num('beam.twiss_y.dispersion_m', ty.dispersion_m, true)}</dd>
-        </dl>
-      </section>
-      <section>
-        <h4>Target</h4>
-        <dl>
-          <dt>β_x</dt><dd>${num('target.beta_x_m', target.beta_x_m, true)}</dd>
-          <dt>α_x</dt><dd>${num('target.alpha_x', target.alpha_x, true)}</dd>
-          <dt>β_y</dt><dd>${num('target.beta_y_m', target.beta_y_m, true)}</dd>
-          <dt>α_y</dt><dd>${num('target.alpha_y', target.alpha_y, true)}</dd>
-          <dt>η_x</dt><dd>${num('target.dispersion_x_m', target.dispersion_x_m, true)}</dd>
-          <dt>η_y</dt><dd>${num('target.dispersion_y_m', target.dispersion_y_m, true)}</dd>
-        </dl>
-      </section>
+    <div class="req-header">
+      <h3 class="req-goal"><span class="req-goal-label">Goal</span> ${esc(reqs.goal || '—')}</h3>
+      <div class="req-chip-grid">
+        ${chipRow(objectives, 'Objectives', 'No structured objectives — the AI will minimize final β by default.')}
+        ${chipRow(constraints, 'Constraints', 'No structural constraints declared.')}
+        ${chipRow(availableElements, 'Available elements', 'No inventory declared — the AI can pick any element.')}
+      </div>
     </div>
+    ${incomingBlock}
     <div class="req-notes">
-      ${notesBox('notes.beam', notes.beam, 'Beam', 'Anything about the incoming beam that did not fit above — source, jitter, halo, etc.')}
-      ${notesBox('notes.lattice', notes.lattice, 'Lattice', 'Topology hints, available space, magnet inventory, mechanical constraints.')}
-      ${notesBox('notes.goal', notes.goal, 'Goal', 'What success looks like — e.g. "minimize ε_x growth" or "match β_x = 3 m". Leave Target empty if the goal is not a specific Twiss value.')}
+      ${notesBox('notes.beam', notes.beam, 'Beam notes', 'Anything about the incoming beam that did not fit above — source, jitter, halo, etc.')}
+      ${notesBox('notes.lattice', notes.lattice, 'Lattice notes', 'Topology hints, available space, magnet inventory, mechanical constraints.')}
+      ${notesBox('notes.goal', notes.goal, 'Goal notes', "Success criterion in the user's own words.")}
     </div>
   `;
   setupUnitDropdowns();
