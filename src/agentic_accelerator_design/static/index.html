@@ -129,9 +129,9 @@
 
   <section id="sec-prompt" class="section visible">
     <div class="card">
-      <div class="card-title">Lattice Design Request</div>
-      <p class="card-subtitle">Describe the accelerator lattice you want to design. The pipeline will parse your requirements, design the lattice, and run Bayesian optimisation.</p>
-      <textarea id="prompt-input" placeholder="e.g. I need a FODO lattice to transport a 100 MeV proton beam with final beta functions matched to 3 m in both planes."></textarea>
+      <div class="card-title">The AI designs your accelerator</div>
+      <p class="card-subtitle">Describe the goal — the AI parses it, proposes a lattice, optimizes across stages, judges its own work, and iterates. In <strong>hpc</strong> mode it can run unattended for hours, days, or weeks. Fast path: drop in a <code>.lte</code> or beam file to skip the LLM planner.</p>
+      <textarea id="prompt-input" placeholder="e.g. 100 MeV proton beam, match β = 3 m in both planes at exit, quadrupoles only, keep the total length under 5 m."></textarea>
 
       <div class="upload-row">
         <label class="upload-field">

@@ -619,6 +619,83 @@ function renderFastPathPreview() {
   el.hidden = false;
 }
 
+// -----------------------------------------------------------------------
+// Long-run polish (C14)
+// -----------------------------------------------------------------------
+// The user can walk away for hours or days; these helpers keep the tab
+// useful when hidden and legible when returned to.
+
+const DEFAULT_TITLE = 'Agentic Accelerator Design';
+const ITERATION_HARD_CAP = 5000;
+
+function updateTabTitle() {
+  if (state.runId && state.runStartedAt) {
+    const elapsed = formatElapsed(Date.now() - state.runStartedAt);
+    document.title = `⏱ ${elapsed} · ${DEFAULT_TITLE}`;
+  } else if (document.title.startsWith('✓') || document.title.startsWith('!')) {
+    // Leave the terminal marker until the user starts a new run.
+  } else {
+    document.title = DEFAULT_TITLE;
+  }
+}
+
+function markTabTitleTerminal(status /* 'done' | 'error' */) {
+  const label = status === 'done' ? '✓ Done' : '! Error';
+  document.title = `${label} · ${DEFAULT_TITLE}`;
+}
+
+function _requestNotifyPermission() {
+  if (typeof Notification === 'undefined') return;
+  if (Notification.permission === 'default') {
+    try { Notification.requestPermission(); } catch { /* Safari sync-throw */ }
+  }
+}
+
+function notifyIfHidden(title, body) {
+  if (typeof Notification === 'undefined') return;
+  if (document.visibilityState === 'visible') return;
+  if (Notification.permission !== 'granted') return;
+  try { new Notification(title, { body }); } catch { /* platform */ }
+}
+
+// Cap the in-memory iteration arrays so a 30-day HPC run can't OOM the
+// tab. Past the cap we decimate — keep every (N/cap)th entry — which
+// preserves the shape of the loss curve while bounding memory.
+function _capIterations(arr, cap = ITERATION_HARD_CAP) {
+  if (arr.length <= cap) return arr;
+  const stride = Math.ceil(arr.length / cap);
+  const out = [];
+  for (let i = 0; i < arr.length; i += stride) out.push(arr[i]);
+  // Always keep the most recent point so the tail of the curve is real.
+  if (out[out.length - 1] !== arr[arr.length - 1]) out.push(arr[arr.length - 1]);
+  return out;
+}
+
+// Wall-clock ticker for the tab title.
+let _tabTitleInterval = null;
+function startTabTitleTicker() {
+  if (_tabTitleInterval) clearInterval(_tabTitleInterval);
+  _tabTitleInterval = setInterval(updateTabTitle, 1000);
+}
+function stopTabTitleTicker() {
+  if (_tabTitleInterval) { clearInterval(_tabTitleInterval); _tabTitleInterval = null; }
+}
+
+// Idle-tab throttling: while the tab is hidden, stop the once-a-second
+// elapsed timer (the user can't see it anyway); on visibility restore,
+// update once immediately so the pill isn't stale for a beat.
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') {
+    stopElapsedTicker();
+    stopTabTitleTicker();
+  } else if (state.runId) {
+    updateElapsedNow();
+    updateTabTitle();
+    startElapsedTicker();
+    startTabTitleTicker();
+  }
+});
+
 async function selectMode(mode) {
   if (!mode || mode === _currentMode) {
     // Close the popover on repeated click anyway.
@@ -1174,6 +1251,8 @@ async function startRun() {
     state.runId = (await res.json()).run_id;
     _rememberActiveRun(state.runId);
     _resetReconnectState();
+    _requestNotifyPermission();
+    startTabTitleTicker();
     connectSSE(state.runId);
   } catch (e) {
     showError(e.message || 'Failed to start run.');
@@ -1355,6 +1434,8 @@ function resetUI() {
   state.runStartedAt = null;
   hideRunHeaderStrip();
   resetActivityFeed();
+  stopTabTitleTicker();
+  document.title = DEFAULT_TITLE;
   setRunning(false);
   setPromptLocked(false);
   clearError();
@@ -1589,6 +1670,11 @@ function connectSSE(runId) {
 
   src.addEventListener('optimization_iter', e => {
     state.optimizationIterations.push(JSON.parse(e.data));
+    // Bound memory for very long runs — a 30-day HPC job with 1 Hz iters
+    // is 2.6M points; decimate every time we cross the cap.
+    if (state.optimizationIterations.length > ITERATION_HARD_CAP) {
+      state.optimizationIterations = _capIterations(state.optimizationIterations);
+    }
     renderOptimization({ status: 'running' });
   });
 
@@ -1675,6 +1761,10 @@ function connectSSE(runId) {
       stageId: evt.stage_id,
       title: evt.payload.reason,
     });
+    notifyIfHidden(
+      `Stage ${evt.stage_id} aborted by judge`,
+      (evt.payload.reason || '').slice(0, 140),
+    );
   });
 
   src.addEventListener('stage_skipped', e => {
@@ -1747,6 +1837,9 @@ function connectSSE(runId) {
       state.sparseResetPending = false;
     }
     state.sparseIterations.push(iter);
+    if (state.sparseIterations.length > ITERATION_HARD_CAP) {
+      state.sparseIterations = _capIterations(state.sparseIterations);
+    }
     renderSparseEval({ status: 'running' });
   });
 
@@ -1814,6 +1907,8 @@ function connectSSE(runId) {
     const message = JSON.parse(e.data).message || 'An error occurred.';
     showError(message);
     pushActivity({ level: 'error', text: message, title: message });
+    notifyIfHidden('Accelerator run failed', message.slice(0, 140));
+    markTabTitleTerminal('error');
     onPipelineEnd();
   });
 
@@ -1823,6 +1918,12 @@ function connectSSE(runId) {
       applyMode();
     }
     pushActivity({ level: 'ok', text: 'Pipeline complete.' });
+    const bestLoss = state.lastBestSolution && state.lastBestSolution.best_loss;
+    const summary = Number.isFinite(bestLoss)
+      ? `Best loss: ${fmtLoss(bestLoss)}`
+      : 'Run finished — check the report.';
+    notifyIfHidden('Accelerator run finished', summary);
+    markTabTitleTerminal('done');
     onPipelineEnd({ unlockPrompt: false });
   });
 
