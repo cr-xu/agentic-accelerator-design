@@ -255,6 +255,132 @@ function resetActivityFeed() {
   if (empty) empty.classList.remove('hidden');
 }
 
+// -----------------------------------------------------------------------
+// Run header pill strip
+// -----------------------------------------------------------------------
+// The strip appears under the pipeline bar once run_meta lands, showing
+// mode + backend + elapsed time + heartbeat + SSE connection state. The
+// elapsed timer scales from mm:ss up to weeks and months so HPC runs
+// that go for days remain legible instead of overflowing an mm:ss field.
+
+let _elapsedInterval = null;
+let _heartbeatTimeout = null;
+const HEARTBEAT_AMBER_MS = 25_000;
+
+function formatElapsed(ms) {
+  if (ms == null || !Number.isFinite(ms)) return '00:00';
+  const s = Math.max(0, Math.floor(ms / 1000));
+  if (s < 3600) {
+    const m = Math.floor(s / 60);
+    const rs = s % 60;
+    return `${m.toString().padStart(2, '0')}:${rs.toString().padStart(2, '0')}`;
+  }
+  if (s < 86_400) {
+    const h = Math.floor(s / 3600);
+    const rm = Math.floor((s % 3600) / 60);
+    return `${h.toString().padStart(2, '0')}:${rm.toString().padStart(2, '0')}`;
+  }
+  const d = Math.floor(s / 86_400);
+  if (d < 7) {
+    const rh = Math.floor((s % 86_400) / 3600);
+    return `${d}d ${rh}h`;
+  }
+  const w = Math.floor(d / 7);
+  if (d < 30) {
+    const rd = d % 7;
+    return `${w}w ${rd}d`;
+  }
+  const mo = Math.floor(d / 30);
+  return `${mo}mo`;
+}
+
+function _setPillText(id, text) {
+  const el = document.getElementById(id);
+  if (el) el.textContent = text;
+}
+
+function _showPill(id) {
+  const el = document.getElementById(id);
+  if (el) el.hidden = false;
+}
+
+function renderRunHeaderStrip() {
+  const strip = document.getElementById('run-header-strip');
+  const meta = state.runMeta;
+  if (!strip || !meta) return;
+  strip.hidden = false;
+  if (meta.autonomous) _showPill('run-pill-autonomy');
+  _setPillText('run-pill-mode-value', meta.mode || '—');
+  _showPill('run-pill-mode');
+  const backendText = meta.primary_backend
+    ? (meta.verifier_backend && meta.verifier_backend !== meta.primary_backend
+        ? `${meta.primary_backend} → ${meta.verifier_backend}`
+        : meta.primary_backend)
+    : '—';
+  _setPillText('run-pill-backend-value', backendText);
+  _showPill('run-pill-backend');
+  _showPill('run-pill-elapsed');
+  _showPill('run-pill-heartbeat');
+  _showPill('run-pill-connection');
+  updateElapsedNow();
+  startElapsedTicker();
+  setConnectionPill('connecting');
+}
+
+function updateElapsedNow() {
+  if (!state.runStartedAt) return;
+  const startedAt = state.runMeta && state.runMeta.started_at
+    ? Date.parse(state.runMeta.started_at)
+    : state.runStartedAt;
+  const anchor = Number.isFinite(startedAt) ? startedAt : state.runStartedAt;
+  _setPillText('run-pill-elapsed-value', formatElapsed(Date.now() - anchor));
+}
+
+function startElapsedTicker() {
+  stopElapsedTicker();
+  _elapsedInterval = setInterval(updateElapsedNow, 1000);
+}
+
+function stopElapsedTicker() {
+  if (_elapsedInterval) {
+    clearInterval(_elapsedInterval);
+    _elapsedInterval = null;
+  }
+}
+
+function setConnectionPill(stateName) {
+  // stateName ∈ {'connecting', 'connected', 'reconnecting', 'disconnected'}
+  const pill = document.getElementById('run-pill-connection');
+  const value = document.getElementById('run-pill-connection-value');
+  if (!pill || !value) return;
+  pill.dataset.state = stateName;
+  value.textContent = stateName;
+}
+
+function pulseHeartbeatPill() {
+  const pill = document.getElementById('run-pill-heartbeat');
+  if (!pill) return;
+  pill.classList.remove('is-amber');
+  pill.classList.add('pulse');
+  // The animation is short — remove the class after one cycle so the
+  // NEXT heartbeat re-triggers it cleanly instead of leaving the pill
+  // in a permanently-pulsing state.
+  setTimeout(() => pill.classList.remove('pulse'), 500);
+  if (_heartbeatTimeout) clearTimeout(_heartbeatTimeout);
+  _heartbeatTimeout = setTimeout(() => {
+    pill.classList.add('is-amber');
+  }, HEARTBEAT_AMBER_MS);
+}
+
+function hideRunHeaderStrip() {
+  const strip = document.getElementById('run-header-strip');
+  if (strip) strip.hidden = true;
+  ['run-pill-autonomy','run-pill-mode','run-pill-backend','run-pill-elapsed','run-pill-heartbeat','run-pill-connection']
+    .forEach(id => { const el = document.getElementById(id); if (el) el.hidden = true; });
+  stopElapsedTicker();
+  if (_heartbeatTimeout) { clearTimeout(_heartbeatTimeout); _heartbeatTimeout = null; }
+}
+
 function showRetryBanner(attempt, max, prior) {
   const reason = prior?.verdict_reason || '';
   const wasFeasible = prior?.was_feasible === true;
@@ -622,6 +748,20 @@ function hydrateFromRun(data) {
   showSection('sec-prompt');
   stepDone('step-prompt');
 
+  // If this past run has a persisted run_meta, render the header pills
+  // so the mode/backend info is visible on replay too. The elapsed timer
+  // won't tick (the run is over) — we replace it with a static "loaded"
+  // marker; heartbeat/connection pills are hidden since neither is live.
+  if (data.run_meta) {
+    state.runMeta = data.run_meta;
+    applyMode();
+    renderRunHeaderStrip();
+    stopElapsedTicker();
+    _setPillText('run-pill-elapsed-value', 'loaded');
+    const hb = document.getElementById('run-pill-heartbeat'); if (hb) hb.hidden = true;
+    const conn = document.getElementById('run-pill-connection'); if (conn) conn.hidden = true;
+  }
+
   state.lastRequirements = a.requirements;
   renderRequirements(a.requirements);
   showSection('sec-requirements');
@@ -896,6 +1036,7 @@ function resetUI() {
   state.runId = null;
   state.runMeta = null;
   state.runStartedAt = null;
+  hideRunHeaderStrip();
   resetActivityFeed();
   setRunning(false);
   setPromptLocked(false);
@@ -940,6 +1081,10 @@ function onPipelineEnd({ unlockPrompt = true } = {}) {
   state.runId = null;
   clearThinkingPlaceholders();
   hideRetryBanner();
+  stopElapsedTicker();
+  if (_heartbeatTimeout) { clearTimeout(_heartbeatTimeout); _heartbeatTimeout = null; }
+  const hbPill = document.getElementById('run-pill-heartbeat');
+  if (hbPill) hbPill.classList.remove('pulse', 'is-amber');
   if (unlockPrompt) {
     setRunning(false);
     setPromptLocked(false);
@@ -969,6 +1114,8 @@ function connectSSE(runId) {
   src.addEventListener('run_meta', e => {
     state.runMeta = JSON.parse(e.data);
     applyMode();
+    renderRunHeaderStrip();
+    setConnectionPill('connected');
     const modeLabel = state.runMeta.autonomous
       ? `${state.runMeta.mode} (autonomous)`
       : state.runMeta.mode;
@@ -976,6 +1123,11 @@ function connectSSE(runId) {
       level: 'agent',
       text: `Run started in ${modeLabel} mode. Backend: ${state.runMeta.primary_backend} → ${state.runMeta.verifier_backend}.`,
     });
+  });
+
+  src.addEventListener('heartbeat', () => {
+    pulseHeartbeatPill();
+    setConnectionPill('connected');
   });
 
   src.addEventListener('step', e => {
@@ -1348,6 +1500,7 @@ function connectSSE(runId) {
   });
 
   src.onerror = () => {
+    setConnectionPill('disconnected');
     if (state.runId) showError('Connection to server lost.');
     onPipelineEnd();
   };

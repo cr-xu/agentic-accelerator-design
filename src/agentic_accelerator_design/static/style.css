@@ -416,6 +416,103 @@ header {
   background: var(--yellow-lt);
 }
 
+/* Run header pill strip — sticks under the pipeline area, always visible
+   while a run is active. Autonomy is the emotional anchor: the AI is in
+   the driver's seat, running for days/weeks, and this strip tells you
+   what mode + backend it's using and how long it's been at it. */
+.run-header-strip {
+  position: sticky;
+  top: var(--header-h);
+  z-index: 90;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  padding: var(--space-2) var(--space-5);
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  font-size: var(--fs-xs);
+}
+.run-header-strip[hidden] { display: none; }
+.run-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  line-height: 1.4;
+  white-space: nowrap;
+}
+.run-pill-label {
+  color: var(--text-subtle);
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  font-size: 10px;
+}
+.run-pill-value {
+  color: var(--text);
+  font-weight: var(--fw-semibold);
+  font-variant-numeric: tabular-nums;
+}
+.run-pill-icon {
+  font-size: 12px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+}
+/* Autonomy is the marquee pill — filled blue so it reads as the primary
+   status: the AI is running, unattended. */
+.run-pill-autonomy {
+  background: var(--blue);
+  color: #fff;
+  border-color: var(--blue);
+}
+.run-pill-autonomy .run-pill-text {
+  font-weight: var(--fw-semibold);
+  letter-spacing: 0.3px;
+}
+.run-pill-elapsed .run-pill-value {
+  font-family: var(--font-mono);
+}
+.run-pill-heartbeat-dot,
+.run-pill-conn-dot {
+  color: var(--text-subtle);
+  transition: color 0.2s;
+  font-size: 10px;
+}
+.run-pill-heartbeat.pulse .run-pill-heartbeat-dot {
+  color: var(--green);
+  animation: hb-pulse 0.5s ease-out;
+}
+.run-pill-heartbeat.is-amber .run-pill-heartbeat-dot {
+  color: var(--yellow);
+}
+@keyframes hb-pulse {
+  0%   { transform: scale(1);   color: var(--green); }
+  50%  { transform: scale(1.6); color: var(--green); }
+  100% { transform: scale(1);   color: var(--green); }
+}
+.run-pill-connection[data-state="connected"]     .run-pill-conn-dot { color: var(--green); }
+.run-pill-connection[data-state="connecting"]    .run-pill-conn-dot { color: var(--yellow); }
+.run-pill-connection[data-state="reconnecting"]  .run-pill-conn-dot { color: var(--yellow); }
+.run-pill-connection[data-state="disconnected"]  .run-pill-conn-dot { color: var(--red); }
+.run-pill-connection .run-pill-value {
+  color: var(--text-muted);
+  font-weight: var(--fw-normal);
+  font-size: 11px;
+}
+
+/* Rails offset extra so the sticky pill strip doesn't overlap them. */
+@media (min-width: 961px) {
+  body:has(.run-header-strip:not([hidden])) .rail {
+    top: calc(var(--header-h) + 34px);
+    max-height: calc(100vh - var(--header-h) - 34px - var(--space-4));
+  }
+}
+
 .card {
   background: var(--surface);
   border: 1px solid var(--border);
