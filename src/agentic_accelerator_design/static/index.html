@@ -149,6 +149,34 @@
         <p class="upload-hint">Uploading a lattice or beam skips the LLM planner/parser for that input (fast path).</p>
       </div>
 
+      <div class="fast-path-preview" id="fast-path-preview" hidden></div>
+
+      <details class="vocs-override" id="vocs-override">
+        <summary>Advanced: VOCS override</summary>
+        <p class="vocs-help">Pin the exact variables and objectives the optimizer tunes, skipping the planner's auto-derivation. Variable names use <code>element.field</code> form (e.g. <code>QF.k1_1_per_m2</code>).</p>
+        <div class="vocs-block">
+          <div class="vocs-block-head">
+            <h5>Variables</h5>
+            <button type="button" class="btn btn-outline btn-sm" id="vocs-add-var">＋ Add variable</button>
+          </div>
+          <table class="vocs-var-table" id="vocs-var-table">
+            <thead>
+              <tr><th>Name</th><th>Lower</th><th>Upper</th><th>Initial</th><th></th></tr>
+            </thead>
+            <tbody id="vocs-var-tbody"></tbody>
+          </table>
+          <p class="vocs-empty" id="vocs-var-empty">No variables declared — the AI will derive them from the lattice.</p>
+        </div>
+        <div class="vocs-block">
+          <div class="vocs-block-head">
+            <h5>Objectives</h5>
+            <button type="button" class="btn btn-outline btn-sm" id="vocs-add-obj">＋ Add objective</button>
+          </div>
+          <ul class="vocs-obj-list" id="vocs-obj-list"></ul>
+          <p class="vocs-empty" id="vocs-obj-empty">No objectives override — the AI will use the prompt.</p>
+        </div>
+      </details>
+
       <div class="prompt-actions">
         <button class="btn btn-primary" id="btn-run">▶ Run Design Pipeline</button>
         <span class="prompt-example" id="btn-example">Use example prompt</span>

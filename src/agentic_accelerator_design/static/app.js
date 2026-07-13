@@ -396,6 +396,23 @@ function renderRunHeaderStrip() {
   _showPill('run-pill-elapsed');
   _showPill('run-pill-heartbeat');
   _showPill('run-pill-connection');
+  // Fast-path source chips inside the strip (only when at least one is set).
+  const strip = document.getElementById('run-header-strip');
+  if (strip && meta.fast_path) {
+    strip.querySelectorAll('.run-pill-fp').forEach(el => el.remove());
+    if (meta.fast_path.lattice) {
+      const p = document.createElement('span');
+      p.className = 'run-pill run-pill-fp run-pill-fp-lattice';
+      p.textContent = 'lattice from file';
+      strip.appendChild(p);
+    }
+    if (meta.fast_path.beam) {
+      const p = document.createElement('span');
+      p.className = 'run-pill run-pill-fp run-pill-fp-beam';
+      p.textContent = 'beam from file';
+      strip.appendChild(p);
+    }
+  }
   updateElapsedNow();
   startElapsedTicker();
   setConnectionPill('connecting');
@@ -504,6 +521,102 @@ function _setModeUI(mode) {
     opt.classList.toggle('active', opt.dataset.mode === mode);
   });
   try { localStorage.setItem(MODE_LOCAL_KEY, mode); } catch { /* private mode */ }
+}
+
+// -----------------------------------------------------------------------
+// VOCS override + fast-path source badges
+// -----------------------------------------------------------------------
+// The VocsOverride schema (models.py) lets the user pin the exact
+// tunable variables + objectives instead of having the LLM planner
+// derive them. Empty variables + empty objectives ⇒ no override.
+
+function _addVocsVariableRow(row = { name: '', lower: '', upper: '', initial: '' }) {
+  const tbody = document.getElementById('vocs-var-tbody');
+  const empty = document.getElementById('vocs-var-empty');
+  if (!tbody) return;
+  const tr = document.createElement('tr');
+  tr.className = 'vocs-var-row';
+  tr.innerHTML = `
+    <td><input type="text" class="vocs-var-name" placeholder="QF.k1_1_per_m2" value="${esc(row.name)}"></td>
+    <td><input type="number" step="any" class="vocs-var-lower" placeholder="-2" value="${row.lower ?? ''}"></td>
+    <td><input type="number" step="any" class="vocs-var-upper" placeholder="2" value="${row.upper ?? ''}"></td>
+    <td><input type="number" step="any" class="vocs-var-initial" placeholder="(auto)" value="${row.initial ?? ''}"></td>
+    <td><button type="button" class="vocs-remove" aria-label="Remove variable">✕</button></td>
+  `;
+  tr.querySelector('.vocs-remove').addEventListener('click', () => {
+    tr.remove();
+    if (!tbody.children.length && empty) empty.hidden = false;
+  });
+  tbody.appendChild(tr);
+  if (empty) empty.hidden = true;
+}
+
+function _addVocsObjectiveRow(text = '') {
+  const list = document.getElementById('vocs-obj-list');
+  const empty = document.getElementById('vocs-obj-empty');
+  if (!list) return;
+  const li = document.createElement('li');
+  li.className = 'vocs-obj-row';
+  li.innerHTML = `
+    <input type="text" class="vocs-obj-text" placeholder="e.g. match beta_x = 3.0 m" value="${esc(text)}">
+    <button type="button" class="vocs-remove" aria-label="Remove objective">✕</button>
+  `;
+  li.querySelector('.vocs-remove').addEventListener('click', () => {
+    li.remove();
+    if (!list.children.length && empty) empty.hidden = false;
+  });
+  list.appendChild(li);
+  if (empty) empty.hidden = true;
+}
+
+function initVocsOverride() {
+  const addVar = document.getElementById('vocs-add-var');
+  const addObj = document.getElementById('vocs-add-obj');
+  if (addVar) addVar.addEventListener('click', () => _addVocsVariableRow());
+  if (addObj) addObj.addEventListener('click', () => _addVocsObjectiveRow());
+}
+
+function collectVocsOverride() {
+  const variables = {};
+  document.querySelectorAll('#vocs-var-tbody .vocs-var-row').forEach(tr => {
+    const name = tr.querySelector('.vocs-var-name').value.trim();
+    if (!name) return;
+    const lower = parseFloat(tr.querySelector('.vocs-var-lower').value);
+    const upper = parseFloat(tr.querySelector('.vocs-var-upper').value);
+    const initialRaw = tr.querySelector('.vocs-var-initial').value.trim();
+    if (!Number.isFinite(lower) || !Number.isFinite(upper)) return;
+    const entry = { lower, upper };
+    if (initialRaw !== '') {
+      const initial = parseFloat(initialRaw);
+      if (Number.isFinite(initial)) entry.initial = initial;
+    }
+    variables[name] = entry;
+  });
+  const objectives = [];
+  document.querySelectorAll('#vocs-obj-list .vocs-obj-row .vocs-obj-text').forEach(inp => {
+    const v = inp.value.trim();
+    if (v) objectives.push(v);
+  });
+  if (!Object.keys(variables).length && !objectives.length) return null;
+  return { variables, objectives };
+}
+
+function renderFastPathPreview() {
+  const el = document.getElementById('fast-path-preview');
+  if (!el) return;
+  const hasLattice = Boolean(state.uploadedLatticePath);
+  const hasBeam = Boolean(state.uploadedBeamPath);
+  if (!hasLattice && !hasBeam) {
+    el.hidden = true;
+    el.innerHTML = '';
+    return;
+  }
+  const chips = [];
+  if (hasLattice) chips.push(`<span class="fast-path-chip fast-path-chip-lattice">Lattice from file</span>`);
+  if (hasBeam) chips.push(`<span class="fast-path-chip fast-path-chip-beam">Beam from file</span>`);
+  if (hasLattice && hasBeam) chips.push(`<span class="fast-path-chip fast-path-chip-full">Full fast path — no LLM</span>`);
+  el.innerHTML = chips.join('');
+  el.hidden = false;
 }
 
 async function selectMode(mode) {
@@ -1014,6 +1127,8 @@ async function startRun() {
   const body = { prompt };
   if (lattice) body.lattice_file_path = lattice;
   if (beam) body.beam_file_path = beam;
+  const vocs = collectVocsOverride();
+  if (vocs) body.vocs = vocs;
 
   try {
     const res = await fetch('/api/start', {
@@ -1063,9 +1178,11 @@ function wireUploadInput(kind, inputId, statusId, clearId, stateKey) {
       state[stateKey] = path;
       status.textContent = `✓ ${file.name}`;
       clear.hidden = false;
+      renderFastPathPreview();
     } catch (e) {
       state[stateKey] = null;
       status.textContent = `✗ upload failed: ${e.message || 'unknown error'}`;
+      renderFastPathPreview();
     }
   });
   clear.addEventListener('click', () => {
@@ -1073,6 +1190,7 @@ function wireUploadInput(kind, inputId, statusId, clearId, stateKey) {
     input.value = '';
     status.hidden = true;
     clear.hidden = true;
+    renderFastPathPreview();
   });
 }
 
@@ -3581,6 +3699,7 @@ document.getElementById('btn-scrap').addEventListener('click', scrapRun);
 
 buildPipelineTree();
 initModePicker();
+initVocsOverride();
 stepRunning('step-prompt');
 
 // QA shortcut: visiting /?autoload=<run_id> hydrates that past run on load

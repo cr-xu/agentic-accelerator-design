@@ -725,6 +725,151 @@ header {
   font-size: var(--fs-xs);
 }
 
+/* Fast-path source chips (C11). Shown in the prompt card when files
+   are uploaded, and mirrored into the run-header strip during the run
+   so the source stays visible after the prompt card is scrolled past. */
+.fast-path-preview {
+  display: flex;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  margin-top: var(--space-3);
+}
+.fast-path-preview[hidden] { display: none; }
+.fast-path-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 10px;
+  border-radius: var(--radius-pill);
+  font-size: var(--fs-xs);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--text);
+}
+.fast-path-chip-lattice { background: var(--blue-lt); border-color: var(--blue); color: var(--blue); }
+.fast-path-chip-beam    { background: var(--blue-lt); border-color: var(--blue); color: var(--blue); }
+.fast-path-chip-full    { background: var(--green-lt); border-color: var(--green); color: var(--green); font-weight: var(--fw-semibold); }
+
+.run-pill-fp {
+  background: var(--blue-lt);
+  color: var(--blue);
+  border-color: var(--blue);
+  text-transform: lowercase;
+  letter-spacing: 0.2px;
+}
+
+/* Advanced VOCS-override collapsible in the prompt card. Empty by
+   default so newcomers aren't overwhelmed. Power users open it to pin
+   variables + objectives before startRun. */
+.vocs-override {
+  margin-top: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: var(--space-3);
+  background: var(--surface-2);
+}
+.vocs-override > summary {
+  cursor: pointer;
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-semibold);
+  color: var(--text);
+  outline: none;
+  padding: var(--space-1) 0;
+}
+.vocs-override[open] > summary { margin-bottom: var(--space-3); }
+.vocs-help {
+  margin: 0 0 var(--space-3) 0;
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+}
+.vocs-help code {
+  background: var(--surface);
+  padding: 1px 4px;
+  border-radius: var(--radius-sm);
+  font-size: 11px;
+}
+.vocs-block { margin-bottom: var(--space-3); }
+.vocs-block:last-child { margin-bottom: 0; }
+.vocs-block-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: var(--space-2);
+}
+.vocs-block-head h5 {
+  margin: 0;
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-semibold);
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  color: var(--text-subtle);
+}
+.btn-sm { font-size: 11px; padding: 3px 8px; }
+.vocs-var-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--fs-xs);
+}
+.vocs-var-table th {
+  text-align: left;
+  padding: 3px 6px;
+  font-weight: var(--fw-medium);
+  color: var(--text-subtle);
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  border-bottom: 1px solid var(--border);
+}
+.vocs-var-table td { padding: 3px; }
+.vocs-var-table input {
+  width: 100%;
+  padding: 3px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-xs);
+  background: var(--surface);
+  color: var(--text);
+}
+.vocs-var-table .vocs-var-name { font-family: var(--font-mono); font-size: 11px; }
+.vocs-obj-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+.vocs-obj-row {
+  display: flex;
+  gap: var(--space-1);
+  align-items: center;
+}
+.vocs-obj-row input {
+  flex: 1;
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-xs);
+  background: var(--surface);
+  color: var(--text);
+}
+.vocs-remove {
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text-subtle);
+  padding: 2px 8px;
+  cursor: pointer;
+  font-size: 12px;
+}
+.vocs-remove:hover { background: var(--red-lt); color: var(--red); border-color: var(--red); }
+.vocs-empty {
+  margin: 0;
+  color: var(--text-subtle);
+  font-size: var(--fs-xs);
+  font-style: italic;
+}
+.vocs-empty[hidden] { display: none; }
+
 .card {
   background: var(--surface);
   border: 1px solid var(--border);
