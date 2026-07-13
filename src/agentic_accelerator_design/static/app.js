@@ -32,6 +32,17 @@ const STEPS = [
   'step-planner', 'step-preeval', 'step-budget', 'step-optimizer', 'step-best', 'step-reporter',
 ];
 
+const STEP_LABELS = {
+  'step-prompt':    'Prompt',
+  'step-parser':    'Requirements',
+  'step-planner':   'Design',
+  'step-preeval':   'Pre-eval',
+  'step-budget':    'Budget',
+  'step-optimizer': 'Optimize',
+  'step-best':      'Best',
+  'step-reporter':  'Report',
+};
+
 const STEP_TO_SECTION = {
   'step-prompt':    'sec-prompt',
   'step-parser':    'sec-requirements',
@@ -65,8 +76,12 @@ function stepReset(id)   { _stepClass(id, ''); }
 
 function _stepClass(id, cls) {
   const el = document.getElementById(id);
-  if (!el) return;
-  el.className = 'pipe-step' + (cls ? ' ' + cls : '');
+  if (el) el.className = 'pipe-step' + (cls ? ' ' + cls : '');
+  // Mirror onto the left-rail tree row so the vertical stepper stays in
+  // sync with the horizontal pipeline bar. C4 added the tree; the mirror
+  // is intentionally additive so existing pipe-step handling is unchanged.
+  const twin = document.querySelector(`.tree-step[data-step-id="${id}"]`);
+  if (twin) twin.className = 'tree-step' + (cls ? ' ' + cls : '');
 }
 
 // Fast-path: the server bypassed this step because the user supplied its
@@ -118,8 +133,9 @@ function showThinkingFor(step) {
   // rotating verb inside the pill, which widened the pill enough to
   // cover the step name on narrower layouts.
   const pill = document.getElementById(step);
-  if (!pill) return;
-  pill.classList.add('thinking');
+  if (pill) pill.classList.add('thinking');
+  const twin = document.querySelector(`.tree-step[data-step-id="${step}"]`);
+  if (twin) twin.classList.add('thinking');
 }
 
 function clearThinkingPlaceholders(step) {
@@ -129,11 +145,13 @@ function clearThinkingPlaceholders(step) {
   if (step) {
     const pill = document.getElementById(step);
     if (pill) pill.classList.remove('thinking');
+    const twin = document.querySelector(`.tree-step[data-step-id="${step}"]`);
+    if (twin) twin.classList.remove('thinking');
     const bodyId = STEP_TO_BODY[step];
     const body = bodyId ? document.getElementById(bodyId) : null;
     if (body) body.querySelectorAll('.thinking-placeholder').forEach(el => el.remove());
   } else {
-    document.querySelectorAll('.pipe-step.thinking').forEach(el => {
+    document.querySelectorAll('.pipe-step.thinking, .tree-step.thinking').forEach(el => {
       el.classList.remove('thinking');
     });
     document.querySelectorAll('.thinking-placeholder').forEach(el => el.remove());
@@ -1669,6 +1687,7 @@ function upsertStage(stageId, patch) {
   const existing = state.stages[stageId] || {};
   state.stages[stageId] = { ...existing, ...patch };
   if (!state.stageOrder.includes(stageId)) state.stageOrder.push(stageId);
+  renderStageTree();
 }
 
 function renderStages() {
@@ -1678,6 +1697,102 @@ function renderStages() {
   for (const sid of state.stageOrder) {
     container.appendChild(renderStageCard(sid, state.stages[sid]));
   }
+  renderStageTree();
+}
+
+// Rebuild the left-rail stage sub-tree from state.stages / stageOrder.
+// Rendered as a nested <ol> under the step-optimizer row, one <li> per
+// stage. Rebuilt from scratch each call (~5 stages max in practice, so
+// diffing would be premature); click on a stage row scrolls to that
+// stage's accordion card in main.
+function renderStageTree() {
+  const optRow = document.querySelector('.tree-step[data-step-id="step-optimizer"]');
+  if (!optRow) return;
+  let sub = optRow.querySelector('.tree-stages');
+  if (!state.stageOrder.length) {
+    if (sub) sub.remove();
+    return;
+  }
+  if (!sub) {
+    sub = document.createElement('ol');
+    sub.className = 'tree-stages';
+    optRow.appendChild(sub);
+  }
+  sub.innerHTML = '';
+  for (const sid of state.stageOrder) {
+    const stage = state.stages[sid] || {};
+    const li = document.createElement('li');
+    li.className = 'tree-stage' + (stage.status ? ' ' + stage.status : '');
+    li.dataset.stageId = sid;
+    li.tabIndex = 0;
+    const dot = document.createElement('span');
+    dot.className = 'tree-dot';
+    const label = document.createElement('span');
+    label.className = 'tree-label';
+    label.textContent = sid;
+    li.appendChild(dot);
+    li.appendChild(label);
+    if (stage.currentAttempt && stage.maxAttempts) {
+      const meta = document.createElement('span');
+      meta.className = 'tree-meta';
+      meta.textContent = `${stage.currentAttempt}/${stage.maxAttempts}`;
+      li.appendChild(meta);
+    }
+    li.addEventListener('click', () => scrollToStage(sid));
+    li.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); scrollToStage(sid); }
+    });
+    sub.appendChild(li);
+  }
+}
+
+function scrollToStage(stageId) {
+  const card = document.querySelector(`.stage-card[data-stage-id="${CSS.escape(stageId)}"]`);
+  if (card && typeof card.scrollIntoView === 'function') {
+    card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+}
+
+// One-time boot builder for the left-rail pipeline tree. Row-per-STEP,
+// mirroring the horizontal pipeline-bar so _stepClass / showThinkingFor /
+// clearThinkingPlaceholders / markStepSkipped can drive the same status
+// classes onto both projections. Click a row → scrolls to that step's
+// section (same behavior as clicking a pipe-step pill).
+function buildPipelineTree() {
+  const tree = document.getElementById('pipeline-tree');
+  if (!tree) return;
+  tree.innerHTML = '';
+  STEPS.forEach((stepId, idx) => {
+    const li = document.createElement('li');
+    li.className = 'tree-step';
+    li.dataset.stepId = stepId;
+    li.tabIndex = 0;
+    const dot = document.createElement('span');
+    dot.className = 'tree-dot';
+    const num = document.createElement('span');
+    num.className = 'tree-num';
+    num.textContent = (idx + 1).toString();
+    const label = document.createElement('span');
+    label.className = 'tree-label';
+    label.textContent = STEP_LABELS[stepId] || stepId;
+    li.appendChild(dot);
+    li.appendChild(num);
+    li.appendChild(label);
+    const secId = STEP_TO_SECTION[stepId];
+    if (secId) {
+      const jump = () => {
+        const sec = document.getElementById(secId);
+        if (sec && sec.classList.contains('visible') && typeof sec.scrollIntoView === 'function') {
+          sec.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+      };
+      li.addEventListener('click', jump);
+      li.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); jump(); }
+      });
+    }
+    tree.appendChild(li);
+  });
 }
 
 function renderStageCard(stageId, stage) {
@@ -2899,6 +3014,7 @@ document.getElementById('btn-edit-parsed').addEventListener('click', editParsed)
 document.getElementById('btn-confirm').addEventListener('click', confirmRun);
 document.getElementById('btn-scrap').addEventListener('click', scrapRun);
 
+buildPipelineTree();
 stepRunning('step-prompt');
 
 // QA shortcut: visiting /?autoload=<run_id> hydrates that past run on load

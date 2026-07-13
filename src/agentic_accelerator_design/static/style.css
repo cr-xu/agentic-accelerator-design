@@ -107,8 +107,10 @@ textarea, input, select { font-family: inherit; font-size: var(--fs-base); }
   padding: var(--space-4);
   align-self: stretch;
   position: sticky;
-  top: calc(var(--header-h) + var(--space-10) + var(--space-3));
-  max-height: calc(100vh - var(--header-h) - var(--space-10) - var(--space-4));
+  /* Desktop hides the horizontal pipeline-bar (see media query at bottom
+     of file), so rails stick just under the header. */
+  top: calc(var(--header-h) + var(--space-3));
+  max-height: calc(100vh - var(--header-h) - var(--space-6));
   overflow-y: auto;
   margin: var(--space-5) 0;
 }
@@ -216,6 +218,136 @@ header {
 /* Fast path: user uploaded the input for this step, so the LLM was skipped. */
 .pipe-step.skipped { color: var(--text-muted); border-color: var(--text-muted); border-style: dashed; }
 .pipe-arrow { color: var(--border); font-size: 12px; }
+
+/* Left-rail vertical pipeline tree — a second projection of STEPS driven
+   off the same _stepClass() calls the horizontal pipeline-bar uses. On
+   desktop this replaces the horizontal bar; on mobile the horizontal
+   bar comes back (rails hide via the media query in the shell block). */
+.rail-heading {
+  margin: 0 0 var(--space-3) 0;
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-semibold);
+  text-transform: uppercase;
+  letter-spacing: 0.6px;
+  color: var(--text-subtle);
+}
+.tree-steps {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  position: relative;
+}
+/* Vertical guide line through the dots. */
+.tree-steps::before {
+  content: "";
+  position: absolute;
+  left: calc(var(--space-3) + 4px);
+  top: 8px;
+  bottom: 8px;
+  width: 1px;
+  background: var(--border);
+  z-index: 0;
+}
+.tree-step {
+  display: grid;
+  grid-template-columns: auto auto 1fr auto;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-2);
+  border-radius: var(--radius-sm);
+  color: var(--text-muted);
+  cursor: pointer;
+  position: relative;
+  z-index: 1;
+  outline: none;
+}
+.tree-step:hover { background: var(--bg); color: var(--text); }
+.tree-step:focus-visible { box-shadow: 0 0 0 2px var(--blue); }
+.tree-num {
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--text-subtle);
+  font-variant-numeric: tabular-nums;
+  min-width: 12px;
+  text-align: right;
+}
+.tree-label {
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-medium);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tree-meta {
+  font-size: var(--fs-xs);
+  color: var(--text-subtle);
+  font-variant-numeric: tabular-nums;
+}
+.tree-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--surface);
+  border: 1.5px solid var(--border);
+  flex-shrink: 0;
+}
+.tree-step.running > .tree-dot { border-color: var(--blue); background: var(--blue-lt); }
+.tree-step.running { color: var(--blue); }
+.tree-step.done    > .tree-dot { border-color: var(--green); background: var(--green); }
+.tree-step.done    { color: var(--text); }
+.tree-step.error   > .tree-dot { border-color: var(--red); background: var(--red); }
+.tree-step.error   { color: var(--red); }
+.tree-step.warning > .tree-dot { border-color: var(--yellow); background: var(--yellow-lt); }
+.tree-step.warning { color: var(--yellow); }
+.tree-step.skipped > .tree-dot { border-color: var(--text-muted); border-style: dashed; background: var(--surface); }
+.tree-step.skipped { color: var(--text-muted); font-style: italic; }
+.tree-step.thinking > .tree-dot {
+  border-color: var(--blue);
+  animation: tree-dot-pulse 1.4s ease-in-out infinite;
+}
+@keyframes tree-dot-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(5, 80, 174, 0.4); }
+  50%      { box-shadow: 0 0 0 4px rgba(5, 80, 174, 0); }
+}
+
+/* Nested stages under step-optimizer. */
+.tree-stages {
+  list-style: none;
+  padding: 0;
+  margin: var(--space-2) 0 0 var(--space-6);
+  grid-column: 1 / -1;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+.tree-stage {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+  cursor: pointer;
+  outline: none;
+}
+.tree-stage:hover { background: var(--bg); color: var(--text); }
+.tree-stage:focus-visible { box-shadow: 0 0 0 2px var(--blue); }
+.tree-stage.running > .tree-dot { border-color: var(--blue); background: var(--blue-lt); }
+.tree-stage.done    > .tree-dot { border-color: var(--green); background: var(--green); }
+.tree-stage.error   > .tree-dot { border-color: var(--red); background: var(--red); }
+.tree-stage.aborted > .tree-dot { border-color: var(--yellow); background: var(--yellow); }
+.tree-stage.skipped > .tree-dot { border-color: var(--text-muted); background: var(--surface); border-style: dashed; }
+
+/* Desktop hides the horizontal pipeline-bar; the tree is primary. */
+@media (min-width: 961px) {
+  .pipeline-bar { display: none; }
+  .rail:empty { display: block; }  /* keep dashed outline even without content */
+}
 
 .card {
   background: var(--surface);
