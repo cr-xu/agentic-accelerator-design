@@ -397,7 +397,9 @@ function renderRunHeaderStrip() {
   _showPill('run-pill-heartbeat');
   _showPill('run-pill-connection');
   // Fast-path source chips inside the strip (only when at least one is set).
-  const strip = document.getElementById('run-header-strip');
+  // Reuse `strip` declared at the top of this fn — a second `const strip`
+  // here was the C11 regression that killed every button (whole app.js
+  // failed to parse). Left this comment as a landmine flag.
   if (strip && meta.fast_path) {
     strip.querySelectorAll('.run-pill-fp').forEach(el => el.remove());
     if (meta.fast_path.lattice) {
