@@ -176,6 +176,80 @@ function clearError() {
 // stage-2 — β_x still 4.2 m"). The feed is capped at ACTIVITY_MAX rows
 // with FIFO eviction so a week-long run doesn't grow the DOM without
 // bound; full history stays queryable via /api/run/{id}.
+// -----------------------------------------------------------------------
+// SSE reconnection + active-run persistence
+// -----------------------------------------------------------------------
+// A key HPC requirement: runs can span days or weeks. The user closes
+// the browser, reopens it a week later, and expects to see the run
+// still in progress. Two mechanisms:
+//   1. localStorage stashes the active run id, so page load can auto-
+//      reconnect to it.
+//   2. On EventSource error, retry with exponential backoff instead of
+//      declaring the run dead. Server-side Run.subscribe() replays the
+//      full event history on reconnect, so every handler re-fires and
+//      state re-derives deterministically.
+
+const ACTIVE_RUN_LOCAL_KEY = 'aad.activeRunId';
+const RECONNECT_DELAYS = [1000, 2000, 4000, 8000, 16000, 30000];
+const MAX_RECONNECT_ATTEMPTS = 15;
+const HEARTBEAT_STALL_MS = 45_000;
+let _reconnectAttempt = 0;
+let _reconnectTimer = null;
+let _heartbeatStallTimer = null;
+
+function _rememberActiveRun(runId) {
+  try { localStorage.setItem(ACTIVE_RUN_LOCAL_KEY, runId); } catch { /* private mode */ }
+}
+function _forgetActiveRun() {
+  try { localStorage.removeItem(ACTIVE_RUN_LOCAL_KEY); } catch { /* private mode */ }
+}
+function _readActiveRun() {
+  try { return localStorage.getItem(ACTIVE_RUN_LOCAL_KEY); } catch { return null; }
+}
+
+function _resetReconnectState() {
+  _reconnectAttempt = 0;
+  if (_reconnectTimer) { clearTimeout(_reconnectTimer); _reconnectTimer = null; }
+  if (_heartbeatStallTimer) { clearTimeout(_heartbeatStallTimer); _heartbeatStallTimer = null; }
+}
+
+function _armHeartbeatStallWatcher() {
+  // A stalled socket doesn't always trigger onerror — the server keeps
+  // sending heartbeats every 15s, so a >45s gap means the connection is
+  // wedged even if the browser hasn't noticed. Force a reconnect.
+  if (_heartbeatStallTimer) clearTimeout(_heartbeatStallTimer);
+  _heartbeatStallTimer = setTimeout(() => {
+    if (!state.runId) return;
+    pushActivity({ level: 'warn', text: 'Heartbeat stalled — forcing reconnect.' });
+    if (state.sseSource) {
+      state.sseSource.close();
+      state.sseSource = null;
+    }
+    _scheduleReconnect(state.runId);
+  }, HEARTBEAT_STALL_MS);
+}
+
+function _scheduleReconnect(runId) {
+  if (_reconnectAttempt >= MAX_RECONNECT_ATTEMPTS) {
+    setConnectionPill('disconnected');
+    showError('Connection to server lost. Reload the page to try again.');
+    pushActivity({ level: 'error', text: `Gave up reconnecting after ${MAX_RECONNECT_ATTEMPTS} attempts.` });
+    onPipelineEnd();
+    return;
+  }
+  const delay = RECONNECT_DELAYS[Math.min(_reconnectAttempt, RECONNECT_DELAYS.length - 1)];
+  _reconnectAttempt += 1;
+  setConnectionPill('reconnecting');
+  pushActivity({
+    level: 'warn',
+    text: `Reconnecting… (attempt ${_reconnectAttempt} of ${MAX_RECONNECT_ATTEMPTS}, in ${Math.round(delay / 1000)}s).`,
+  });
+  _reconnectTimer = setTimeout(() => {
+    if (state.runId !== runId) return; // user started a different run
+    connectSSE(runId);
+  }, delay);
+}
+
 const ACTIVITY_MAX = 200;
 const ACTIVITY_LEVEL_ICON = {
   agent:    '🤖',
@@ -949,6 +1023,8 @@ async function startRun() {
     });
     if (!res.ok) throw new Error(await res.text());
     state.runId = (await res.json()).run_id;
+    _rememberActiveRun(state.runId);
+    _resetReconnectState();
     connectSSE(state.runId);
   } catch (e) {
     showError(e.message || 'Failed to start run.');
@@ -1168,6 +1244,8 @@ function onPipelineEnd({ unlockPrompt = true } = {}) {
     state.sseSource = null;
   }
   state.runId = null;
+  _forgetActiveRun();
+  _resetReconnectState();
   clearThinkingPlaceholders();
   hideRetryBanner();
   stopElapsedTicker();
@@ -1217,6 +1295,14 @@ function connectSSE(runId) {
   src.addEventListener('heartbeat', () => {
     pulseHeartbeatPill();
     setConnectionPill('connected');
+    _resetReconnectState();  // successful heartbeat clears retry backoff
+    _armHeartbeatStallWatcher();
+  });
+
+  src.addEventListener('open', () => {
+    setConnectionPill('connected');
+    _resetReconnectState();
+    _armHeartbeatStallWatcher();
   });
 
   src.addEventListener('step', e => {
@@ -1589,9 +1675,17 @@ function connectSSE(runId) {
   });
 
   src.onerror = () => {
-    setConnectionPill('disconnected');
-    if (state.runId) showError('Connection to server lost.');
-    onPipelineEnd();
+    // Do NOT declare the run over on the first transient hiccup — that
+    // was fatal for HPC where a wifi blip or proxy timeout is routine
+    // over a multi-day run. Instead, close this EventSource and let the
+    // reconnection layer retry with backoff. Real terminal events
+    // (`done`, `error_msg`) already fire onPipelineEnd on their own.
+    if (!state.runId) return;
+    if (src.readyState === EventSource.CLOSED) {
+      // Browser has definitively given up on this specific socket.
+      if (state.sseSource === src) state.sseSource = null;
+    }
+    _scheduleReconnect(state.runId);
   };
 }
 
@@ -3448,4 +3542,38 @@ stepRunning('step-prompt');
 // QA shortcut: visiting /?autoload=<run_id> hydrates that past run on load
 // so headless screenshot tools can verify rendering without click-driving.
 const _autoload = new URLSearchParams(location.search).get('autoload');
-if (_autoload) loadRun(_autoload);
+if (_autoload) {
+  loadRun(_autoload);
+} else {
+  // Days-or-weeks HPC support: if the last active run is still going,
+  // auto-reconnect its SSE stream instead of leaving the user staring
+  // at an empty prompt. /api/run/{id} tells us whether it finalised.
+  const _stashedRun = _readActiveRun();
+  if (_stashedRun) {
+    (async () => {
+      try {
+        const res = await fetch(`/api/run/${encodeURIComponent(_stashedRun)}`);
+        if (res.ok) {
+          const data = await res.json();
+          if (!data.status || data.status === 'running') {
+            // Not finalised — reopen the live stream. Server replays
+            // history on subscribe so every render function re-derives.
+            setRunning(true);
+            setPromptLocked(true);
+            state.runId = _stashedRun;
+            state.runStartedAt = Date.now();
+            _resetReconnectState();
+            connectSSE(_stashedRun);
+            pushActivity({ level: 'info', text: `Resumed active run ${_stashedRun}.` });
+            return;
+          }
+          // Finalised — hydrate as a past run and clear the stash.
+          _forgetActiveRun();
+          hydrateFromRun(data);
+        } else {
+          _forgetActiveRun();
+        }
+      } catch { _forgetActiveRun(); }
+    })();
+  }
+}
