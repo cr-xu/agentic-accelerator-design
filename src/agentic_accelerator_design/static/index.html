@@ -12,6 +12,28 @@
   <div class="header-inner">
     <span class="logo">Agentic Accelerator Design</span>
     <div class="header-spacer"></div>
+    <div class="mode-picker" id="mode-picker">
+      <button class="mode-picker-button" id="mode-picker-button" type="button" aria-haspopup="true" aria-expanded="false">
+        <span class="mode-picker-label">mode</span>
+        <span class="mode-picker-value" id="mode-picker-value">dev</span>
+        <span class="mode-picker-chevron">▾</span>
+      </button>
+      <div class="mode-picker-popover" id="mode-picker-popover" hidden role="menu">
+        <p class="mode-picker-help">The AI's behavior depends on the mode. Switch before starting a run.</p>
+        <button type="button" class="mode-option" data-mode="test" role="menuitem">
+          <span class="mode-option-name">test</span>
+          <span class="mode-option-desc">CI-sized, tiny budget cap (50), no retries. For automated checks.</span>
+        </button>
+        <button type="button" class="mode-option" data-mode="dev" role="menuitem">
+          <span class="mode-option-name">dev</span>
+          <span class="mode-option-desc">Local development. Budget cap 500, up to 3 retries per stage. Human confirms parsed requirements + budget before optimizing.</span>
+        </button>
+        <button type="button" class="mode-option" data-mode="hpc" role="menuitem">
+          <span class="mode-option-name">hpc</span>
+          <span class="mode-option-desc">Fully autonomous. Budget cap 100 000. AI runs for hours, days, or weeks with no human clicks. Meant for cluster deployments.</span>
+        </button>
+      </div>
+    </div>
     <button class="btn btn-outline" id="btn-past-runs">Past Runs ▾</button>
     <button class="btn btn-danger" id="btn-stop" disabled>■ Stop</button>
     <button class="btn btn-primary" id="btn-new">＋ New Design</button>

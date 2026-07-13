@@ -15,14 +15,21 @@ def test_load_defaults_to_dev_when_env_unset(monkeypatch):
 
 
 def test_load_reads_each_valid_mode(monkeypatch):
-    for mode in ("test", "dev", "prod"):
+    for mode in ("test", "dev", "hpc"):
         monkeypatch.setenv(RUN_MODE_ENV_VAR, mode)
         assert load_run_config_from_env().mode == mode
 
 
 def test_load_is_case_insensitive_and_trims_whitespace(monkeypatch):
-    monkeypatch.setenv(RUN_MODE_ENV_VAR, "  PROD  ")
-    assert load_run_config_from_env().mode == "prod"
+    monkeypatch.setenv(RUN_MODE_ENV_VAR, "  HPC  ")
+    assert load_run_config_from_env().mode == "hpc"
+
+
+def test_legacy_prod_alias_canonicalises_to_hpc(monkeypatch):
+    """The UI rename (prod → hpc) keeps the old name as an alias so env
+    vars and on-disk artifacts written before the rename still parse."""
+    monkeypatch.setenv(RUN_MODE_ENV_VAR, "prod")
+    assert load_run_config_from_env().mode == "hpc"
 
 
 def test_load_falls_back_to_dev_on_unknown_value(monkeypatch, caplog):

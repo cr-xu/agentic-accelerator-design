@@ -387,6 +387,73 @@ def test_dev_mode_stops_after_parse_for_user_confirmation(tmp_path, monkeypatch)
     assert run.confirmed_requirements is None  # gate held; awaiting user
 
 
+def test_api_get_mode_returns_current_effective_mode():
+    from agentic_accelerator_design.run_config import clear_current_mode
+    clear_current_mode()
+    client = TestClient(server_module.app)
+    resp = client.get("/api/mode")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["mode"] == "dev"
+    assert set(data["available"]) == {"test", "dev", "hpc"}
+
+
+def test_api_post_mode_switches_the_process_mode():
+    from agentic_accelerator_design.run_config import clear_current_mode, get_current_mode
+    clear_current_mode()
+    client = TestClient(server_module.app)
+    try:
+        resp = client.post("/api/mode", json={"mode": "hpc"})
+        assert resp.status_code == 200
+        assert resp.json()["mode"] == "hpc"
+        assert get_current_mode() == "hpc"
+    finally:
+        clear_current_mode()
+
+
+def test_api_post_mode_accepts_legacy_prod_alias_as_hpc():
+    from agentic_accelerator_design.run_config import clear_current_mode
+    clear_current_mode()
+    client = TestClient(server_module.app)
+    try:
+        resp = client.post("/api/mode", json={"mode": "prod"})
+        assert resp.status_code == 200
+        assert resp.json()["mode"] == "hpc"
+    finally:
+        clear_current_mode()
+
+
+def test_api_post_mode_rejects_unknown_mode():
+    from agentic_accelerator_design.run_config import clear_current_mode
+    clear_current_mode()
+    client = TestClient(server_module.app)
+    try:
+        resp = client.post("/api/mode", json={"mode": "staging"})
+        assert resp.status_code == 400
+        assert "staging" in resp.json()["detail"]
+    finally:
+        clear_current_mode()
+
+
+def test_api_post_mode_rejects_switch_while_run_is_active():
+    """Mid-flight mode change would confuse the pipeline (budget caps
+    key off the mode captured in run_meta at run start), so /api/mode
+    returns 409 if any run's stop_event hasn't fired yet."""
+    from agentic_accelerator_design.run_config import clear_current_mode
+    clear_current_mode()
+    loop = asyncio.new_event_loop()
+    threading.Thread(target=loop.run_forever, daemon=True).start()
+    run = Run(run_id="r-active-mode", loop=loop, prompt="x")
+    server_module.app.state.runs[run.run_id] = run
+    try:
+        client = TestClient(server_module.app)
+        resp = client.post("/api/mode", json={"mode": "hpc"})
+        assert resp.status_code == 409
+        assert "active" in resp.json()["detail"]
+    finally:
+        server_module.app.state.runs.pop(run.run_id, None)
+
+
 def test_budget_pending_payload_carries_autonomous_flag():
     """Frontend needs to know whether to render the budget card as a
     read-only display (hpc) or an input the user must submit (dev/test)."""
@@ -1352,11 +1419,11 @@ def test_verification_step_runs_by_default_in_dev_mode(monkeypatch, tmp_path):
     reason="elegant / soliday.sdds not available in this env",
 )
 def test_verification_step_runs_in_prod_mode(monkeypatch, tmp_path):
-    """prod mode also defaults to verification on."""
-    monkeypatch.setenv("AAD_RUN_MODE", "prod")
+    """hpc mode (renamed from prod) also defaults to verification on."""
+    monkeypatch.setenv("AAD_RUN_MODE", "hpc")
     monkeypatch.setattr(server_module, "_runs_dir", tmp_path)
     run = _make_run()
-    assert run.config.mode == "prod"
+    assert run.config.mode == "hpc"
     result = OptimizationResult(
         status="ok",
         initial_loss=10.0,

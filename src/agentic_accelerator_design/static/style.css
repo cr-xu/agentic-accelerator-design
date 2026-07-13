@@ -513,6 +513,97 @@ header {
   }
 }
 
+/* Header mode picker (dev / test / hpc). The mode changes what the AI
+   is allowed to do — hpc uncorks autonomy + a 100k budget cap. Kept in
+   the header so switching is a first-class control, not buried in a
+   settings modal. */
+.mode-picker { position: relative; }
+.mode-picker-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  color: var(--text);
+  font-size: var(--fs-sm);
+  cursor: pointer;
+  transition: background 0.15s;
+}
+.mode-picker-button:hover { background: var(--bg); }
+.mode-picker-label {
+  color: var(--text-subtle);
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  font-size: 10px;
+}
+.mode-picker-value {
+  font-weight: var(--fw-semibold);
+  font-variant-numeric: tabular-nums;
+}
+.mode-picker-chevron {
+  color: var(--text-subtle);
+  font-size: 10px;
+}
+.mode-picker[data-mode="hpc"] .mode-picker-value {
+  color: var(--blue);
+}
+.mode-picker[data-mode="test"] .mode-picker-value {
+  color: var(--text-muted);
+}
+.mode-picker-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 200;
+  min-width: 320px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-md);
+  padding: var(--space-3);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+.mode-picker-popover[hidden] { display: none; }
+.mode-picker-help {
+  margin: 0 0 var(--space-2) 0;
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+}
+.mode-option {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  padding: var(--space-2) var(--space-3);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s;
+}
+.mode-option:hover { background: var(--bg); border-color: var(--text-subtle); }
+.mode-option.active {
+  background: var(--blue-lt);
+  border-color: var(--blue);
+}
+.mode-option-name {
+  font-weight: var(--fw-semibold);
+  font-size: var(--fs-sm);
+  color: var(--text);
+  text-transform: lowercase;
+  font-variant-numeric: tabular-nums;
+}
+.mode-option-desc {
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+  line-height: 1.4;
+}
+
 .card {
   background: var(--surface);
   border: 1px solid var(--border);

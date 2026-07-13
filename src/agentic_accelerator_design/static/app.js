@@ -381,6 +381,95 @@ function hideRunHeaderStrip() {
   if (_heartbeatTimeout) { clearTimeout(_heartbeatTimeout); _heartbeatTimeout = null; }
 }
 
+// -----------------------------------------------------------------------
+// Header mode picker (dev / test / hpc)
+// -----------------------------------------------------------------------
+// The mode is a PROCESS-wide toggle: switching it here changes what
+// happens on the NEXT /api/start (budget cap, retry cap, autonomy).
+// hpc is confirmed via a modal since it uncorks the 100 000 budget cap
+// and disables the human-in-the-loop gates — that's meant for cluster
+// runs, not accidental local clicks.
+
+let _currentMode = 'dev';
+const MODE_LOCAL_KEY = 'aad.currentMode';
+
+async function initModePicker() {
+  const btn = document.getElementById('mode-picker-button');
+  const pop = document.getElementById('mode-picker-popover');
+  if (!btn || !pop) return;
+  try {
+    const res = await fetch('/api/mode');
+    if (res.ok) {
+      const data = await res.json();
+      _setModeUI(data.mode || 'dev');
+    }
+  } catch { /* server unreachable — leave the pill at its default */ }
+  btn.addEventListener('click', () => {
+    const expanded = btn.getAttribute('aria-expanded') === 'true';
+    btn.setAttribute('aria-expanded', String(!expanded));
+    pop.hidden = expanded;
+  });
+  document.addEventListener('click', (e) => {
+    if (!btn.contains(e.target) && !pop.contains(e.target)) {
+      btn.setAttribute('aria-expanded', 'false');
+      pop.hidden = true;
+    }
+  });
+  pop.querySelectorAll('.mode-option').forEach(opt => {
+    opt.addEventListener('click', () => selectMode(opt.dataset.mode));
+  });
+}
+
+function _setModeUI(mode) {
+  _currentMode = mode;
+  const value = document.getElementById('mode-picker-value');
+  if (value) value.textContent = mode;
+  const picker = document.getElementById('mode-picker');
+  if (picker) picker.dataset.mode = mode;
+  document.querySelectorAll('.mode-option').forEach(opt => {
+    opt.classList.toggle('active', opt.dataset.mode === mode);
+  });
+  try { localStorage.setItem(MODE_LOCAL_KEY, mode); } catch { /* private mode */ }
+}
+
+async function selectMode(mode) {
+  if (!mode || mode === _currentMode) {
+    // Close the popover on repeated click anyway.
+    const pop = document.getElementById('mode-picker-popover');
+    const btn = document.getElementById('mode-picker-button');
+    if (pop) pop.hidden = true;
+    if (btn) btn.setAttribute('aria-expanded', 'false');
+    return;
+  }
+  if (mode === 'hpc') {
+    const ok = window.confirm(
+      'HPC mode lets the AI run unattended for hours, days, or weeks with a 100 000-evaluation budget cap and no human confirmation gates. Meant for cluster runs.\n\nSwitch to HPC mode?'
+    );
+    if (!ok) return;
+  }
+  try {
+    const res = await fetch('/api/mode', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode }),
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      showError(body.detail || `Mode switch failed (HTTP ${res.status})`);
+      return;
+    }
+    const data = await res.json();
+    _setModeUI(data.mode);
+    pushActivity({ level: 'agent', text: `Mode switched to ${data.mode}.` });
+  } catch (e) {
+    showError(e.message || 'Failed to switch mode.');
+  }
+  const pop = document.getElementById('mode-picker-popover');
+  const btn = document.getElementById('mode-picker-button');
+  if (pop) pop.hidden = true;
+  if (btn) btn.setAttribute('aria-expanded', 'false');
+}
+
 function showRetryBanner(attempt, max, prior) {
   const reason = prior?.verdict_reason || '';
   const wasFeasible = prior?.was_feasible === true;
@@ -3353,6 +3442,7 @@ document.getElementById('btn-confirm').addEventListener('click', confirmRun);
 document.getElementById('btn-scrap').addEventListener('click', scrapRun);
 
 buildPipelineTree();
+initModePicker();
 stepRunning('step-prompt');
 
 // QA shortcut: visiting /?autoload=<run_id> hydrates that past run on load

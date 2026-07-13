@@ -74,10 +74,14 @@ from .reporter import (
     judge_stage_result,
 )
 from .run_config import (
+    DEFAULT_RUN_MODE,
     RunConfig,
+    _VALID_MODES,
+    get_current_mode,
     load_run_config_from_env,
     max_budget,
     max_stage_retries,
+    set_current_mode,
 )
 from .simulation import augment_lattice_units, simulate_design
 from .simulation_backends import get_backend
@@ -436,6 +440,42 @@ async def api_set_budget(req: BudgetRequest):
     run.budget_value = req.budget
     run.budget_event.set()
     return {"ok": True}
+
+
+class SetModeRequest(BaseModel):
+    mode: str
+
+
+@app.get("/api/mode")
+async def api_get_mode():
+    """Return the effective mode + the modes the UI switcher can offer."""
+    return {
+        "mode": get_current_mode(),
+        "default": DEFAULT_RUN_MODE,
+        "available": sorted(_VALID_MODES),
+    }
+
+
+@app.post("/api/mode")
+async def api_set_mode(req: SetModeRequest):
+    """Switch the process-wide mode override. Rejects the switch while a
+    run is active — mid-flight mode changes would confuse the pipeline
+    (budget caps, retry caps, and autonomy branch all key off the mode
+    that was frozen at run start via _emit_run_meta)."""
+    active = [rid for rid, r in app.state.runs.items() if not r.stop_event.is_set()]
+    if active:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Cannot switch mode while {len(active)} run(s) are active. "
+                f"Stop the run first."
+            ),
+        )
+    try:
+        canon = set_current_mode(req.mode)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"mode": canon}
 
 
 @app.get("/api/runs")
@@ -1590,14 +1630,13 @@ def _sparse_eval_step(run: Run) -> bool:
     return True
 
 
-_AUTONOMOUS_MODES: frozenset[str] = frozenset({"hpc", "prod"})
+_AUTONOMOUS_MODES: frozenset[str] = frozenset({"hpc"})
 
 
 def _mode_is_autonomous(config: RunConfig) -> bool:
     """True when the pipeline should skip human-in-the-loop gates.
-
-    ``prod`` is kept alongside ``hpc`` so this returns the right thing
-    both before and after the mode-rename in a later commit.
+    RunConfig canonicalises the legacy ``prod`` alias to ``hpc`` at
+    construction time, so this just checks membership in one set.
     """
     return config.mode in _AUTONOMOUS_MODES
 
