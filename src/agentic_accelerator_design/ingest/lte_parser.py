@@ -288,7 +288,9 @@ def _split_top_level(text: str, sep: str) -> list[str]:
 
 
 def _parse_line_body(body: str) -> list[tuple[str, bool]]:
-    """Parse a `LINE=(a, -b, subline)` body into [(name_upper, reversed), ...]."""
+    """Parse a `LINE=(a, -b, "subline")` body into [(name_upper, reversed), ...].
+    Element and subline names may be quoted; quotes are stripped before
+    the caller's uppercase lookup so `"QF"` and `QF` collide correctly."""
     tokens: list[tuple[str, bool]] = []
     for raw in _split_top_level(body, ","):
         tok = raw.strip()
@@ -297,6 +299,10 @@ def _parse_line_body(body: str) -> list[tuple[str, bool]]:
         is_reversed = tok.startswith("-")
         if is_reversed:
             tok = tok[1:].strip()
+        # Strip surrounding quotes (single or double) so quoted refs
+        # match the unquoted definitions in element_defs / beamline_defs.
+        if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'"):
+            tok = tok[1:-1]
         tokens.append((tok.upper(), is_reversed))
     return tokens
 
@@ -326,13 +332,20 @@ def _flatten_beamline(
 
 
 def _parse_use_directive(line: str) -> str:
-    """Accept `USE, xxxx`, `USE = xxxx`, and `USE xxxx` forms."""
-    m = re.match(r"^USE\s*[,=]\s*(\w+)", line, re.IGNORECASE)
+    """Accept `USE, xxxx`, `USE = xxxx`, `USE xxxx`, and any of those with
+    the beamline name quoted (`USE,"NAME"`). Elegant lets the name be
+    quoted; the parser used to reject that with `malformed USE directive`.
+    Quotes are stripped before return so the caller's uppercase lookup
+    against beamline_defs matches.
+    """
+    # Match: USE [,|=| ] optional-quote NAME optional-quote
+    m = re.match(
+        r'^USE\s*(?:[,=]\s*|\s+)("([^"]+)"|\'([^\']+)\'|(\w+))\s*$',
+        line,
+        re.IGNORECASE,
+    )
     if m:
-        return m.group(1)
-    m = re.match(r"^USE\s+(\w+)", line, re.IGNORECASE)
-    if m:
-        return m.group(1)
+        return m.group(2) or m.group(3) or m.group(4)
     raise LteParseError(f"malformed USE directive: {line!r}")
 
 
