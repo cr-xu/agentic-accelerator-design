@@ -1,68 +1,134 @@
 :root {
-  --bg:         #f6f8fa;
-  --surface:    #ffffff;
-  --border:     #d0d7de;
-  --text:       #1f2328;
-  --text-muted: #57606a;
-  --blue:       #0550ae;
-  --blue-lt:    #dbeafe;
-  --red:        #cf222e;
-  --red-lt:     #ffdce0;
-  --green:      #1a7f37;
-  --green-lt:   #d1f0d9;
-  --yellow:     #9a6700;
-  --yellow-lt:  #fff8c5;
-  --radius:     6px;
-  --shadow:     0 1px 3px rgba(0,0,0,.12);
-  --font:       'Inter', system-ui, sans-serif;
+  /* Colors — original palette (kept as-is; used across the whole file).
+     The new .stage-* / rail rules pick from the same tokens so the
+     dark-color leaks flagged in the redesign brief (#1a1d24, #6ee7a3,
+     #ff8080 inside .stage-card-*) can be swapped without repainting. */
+  --bg:               #f6f8fa;
+  --surface:          #ffffff;
+  --surface-2:        #f4f6f8;   /* subtle sunken zones (rail, quiet strips) */
+  --border:           #d0d7de;
+  --text:             #1f2328;
+  --text-muted:       #57606a;
+  --text-subtle:      #8a94a3;
+  --blue:             #0550ae;
+  --blue-lt:          #dbeafe;
+  --red:              #cf222e;
+  --red-lt:           #ffdce0;
+  --green:            #1a7f37;
+  --green-lt:         #d1f0d9;
+  --yellow:           #9a6700;
+  --yellow-lt:        #fff8c5;
+  --slate:            #64748b;   /* skipped/muted state pill color */
+  --slate-lt:         #f1f5f9;
+
+  /* Spacing — 4px base grid. Sweep all hardcoded 4/6/8/10/12/16/20/24/32
+     paddings and gaps to these tokens as a rule is touched. */
+  --space-1:          4px;
+  --space-2:          8px;
+  --space-3:          12px;
+  --space-4:          16px;
+  --space-5:          20px;
+  --space-6:          24px;
+  --space-8:          32px;
+  --space-10:         40px;
+  --space-12:         48px;
+
+  /* Typography — matches the 11/12/13/14/15/16/18/22 sizes already in use. */
+  --font:             'Inter', system-ui, sans-serif;
+  --font-mono:        ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+  --fs-xs:            11px;
+  --fs-sm:            13px;
+  --fs-base:          14px;
+  --fs-md:            15px;
+  --fs-lg:            18px;
+  --fs-xl:            22px;
+  --lh-tight:         1.25;
+  --lh-base:          1.5;
+  --fw-normal:        400;
+  --fw-medium:        500;
+  --fw-semibold:      600;
+  --fw-bold:          700;
+
+  /* Radii + shadows. --radius keeps its original value so no existing
+     card recomputes; the sm/lg/pill variants are additive. */
+  --radius-sm:        4px;
+  --radius:           6px;
+  --radius-lg:        10px;
+  --radius-pill:      999px;
+  --shadow-sm:        0 1px 2px rgba(15, 23, 42, 0.05);
+  --shadow:           0 1px 3px rgba(0, 0, 0, 0.12);
+  --shadow-md:        0 4px 12px rgba(15, 23, 42, 0.08);
+
+  /* Layout scaffolding — used by the two-column app-grid shell (commit 2)
+     and everything downstream. Kept in one place so responsive breakpoints
+     stay honest and future dark-mode/dense-mode overrides land cleanly. */
+  --header-h:         52px;
+  --content-max:      1200px;
+  --gutter:           var(--space-6);
+  --rail-w:           320px;
+  --bp-md:            960px;
+  --bp-lg:            1280px;
 }
 
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
-body { font-family: var(--font); background: var(--bg); color: var(--text); font-size: 14px; line-height: 1.5; }
-button { cursor: pointer; font-family: inherit; font-size: 13px; }
-textarea, input, select { font-family: inherit; font-size: 14px; }
+body {
+  font-family: var(--font);
+  background: var(--bg);
+  color: var(--text);
+  font-size: var(--fs-base);
+  line-height: var(--lh-base);
+}
+button { cursor: pointer; font-family: inherit; font-size: var(--fs-sm); }
+textarea, input, select { font-family: inherit; font-size: var(--fs-base); }
 
-.container { max-width: 1200px; margin: 0 auto; padding: 0 20px; }
-main { max-width: 1200px; margin: 0 auto; padding: 20px; display: flex; flex-direction: column; gap: 16px; }
+.container { max-width: var(--content-max); margin: 0 auto; padding: 0 var(--space-5); }
+main {
+  max-width: var(--content-max);
+  margin: 0 auto;
+  padding: var(--space-5);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
 
 header {
   background: var(--surface);
   border-bottom: 1px solid var(--border);
-  padding: 0 20px;
+  padding: 0 var(--space-5);
   position: sticky;
   top: 0;
   z-index: 100;
 }
 .header-inner {
-  max-width: 1200px;
+  max-width: var(--content-max);
   margin: 0 auto;
-  height: 52px;
+  height: var(--header-h);
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: var(--space-2);
 }
-.logo { font-weight: 700; font-size: 15px; }
+.logo { font-weight: var(--fw-bold); font-size: var(--fs-md); }
 .header-spacer { flex: 1; }
 
 .pipeline-bar {
   background: var(--surface);
   border-bottom: 1px solid var(--border);
-  padding: 0 20px;
+  padding: 0 var(--space-5);
 }
 .pipeline-inner {
-  max-width: 1200px;
+  max-width: var(--content-max);
   margin: 0 auto;
   display: flex;
   align-items: center;
-  height: 40px;
-  gap: 4px;
+  height: var(--space-10);
+  gap: var(--space-1);
   overflow-x: auto;
 }
 .pipe-step {
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--fw-medium);
   color: var(--text-muted);
-  padding: 0 10px;
+  padding: 0 var(--space-3);
   border-bottom: 2px solid transparent;
   height: 100%;
   display: flex;
@@ -84,9 +150,9 @@ header {
 .pipe-thinking {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  margin-left: 8px;
-  font-size: 11px;
+  gap: var(--space-2);
+  margin-left: var(--space-2);
+  font-size: var(--fs-xs);
   color: var(--text-muted);
 }
 .pipe-thinking .spinner {
@@ -102,24 +168,31 @@ header {
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  padding: 20px;
+  padding: var(--space-5);
   box-shadow: var(--shadow);
 }
 .card-title {
-  font-size: 13px;
-  font-weight: 600;
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-semibold);
   color: var(--text-muted);
   text-transform: uppercase;
   letter-spacing: .04em;
-  margin-bottom: 12px;
+  margin-bottom: var(--space-3);
 }
-.card-subtitle { font-size: 13px; color: var(--text-muted); margin-bottom: 12px; }
-.card-actions { display: flex; align-items: center; gap: 10px; margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--border); }
+.card-subtitle { font-size: var(--fs-sm); color: var(--text-muted); margin-bottom: var(--space-3); }
+.card-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  margin-top: var(--space-4);
+  padding-top: var(--space-4);
+  border-top: 1px solid var(--border);
+}
 
 .btn {
-  padding: 6px 14px;
+  padding: var(--space-1) var(--space-3);
   border-radius: var(--radius);
-  font-weight: 500;
+  font-weight: var(--fw-medium);
   border: 1px solid transparent;
   transition: opacity .15s;
 }
@@ -134,7 +207,7 @@ header {
 textarea#prompt-input {
   width: 100%;
   min-height: 100px;
-  padding: 10px;
+  padding: var(--space-3);
   border: 1px solid var(--border);
   border-radius: var(--radius);
   resize: vertical;
@@ -142,13 +215,26 @@ textarea#prompt-input {
 }
 textarea#prompt-input:focus { outline: none; border-color: var(--blue); box-shadow: 0 0 0 3px var(--blue-lt); }
 textarea#prompt-input:read-only { background: var(--bg); cursor: not-allowed; }
-.prompt-actions { display: flex; align-items: center; gap: 12px; margin-top: 10px; }
-.prompt-example { font-size: 12px; color: var(--text-muted); cursor: pointer; text-decoration: underline; }
+.prompt-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  margin-top: var(--space-3);
+}
+.prompt-example {
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+  cursor: pointer;
+  text-decoration: underline;
+}
 .prompt-example:hover { color: var(--blue); }
 .thinking-placeholder {
-  display: flex; align-items: center; gap: 8px;
-  font-size: 13px; color: var(--text-muted);
-  padding: 4px 0;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--fs-sm);
+  color: var(--text-muted);
+  padding: var(--space-1) 0;
 }
 
 .section { display: none; }
@@ -1061,49 +1147,53 @@ circle.opt-plot-dot    { fill: var(--text-muted); opacity: .55; }
 .pareto-row-recommended { background: var(--yellow-lt); }
 .pareto-row-recommended td { font-weight: 600; }
 
-/* -- Stage accordion (step 3 commit 5) -------------------------------- */
-.stage-accordion { display: flex; flex-direction: column; gap: 8px; }
+/* -- Stage accordion (step 3 commit 5) --------------------------------
+   Original rules used a dark-theme palette (#1a1d24 background, #6ee7a3
+   / #ff8080 status colors) that never matched the rest of the light UI.
+   Redesign commit 1 swaps to shared tokens so cards look native to the
+   surrounding cards. No selectors added or removed. */
+.stage-accordion { display: flex; flex-direction: column; gap: var(--space-2); }
 .stage-card {
-  border: 1px solid var(--bg);
-  border-radius: 6px;
-  background: var(--card-bg, #1a1d24);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
   overflow: hidden;
 }
 .stage-card-header {
   display: flex;
   align-items: center;
-  gap: 12px;
-  padding: 8px 12px;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-3);
   cursor: pointer;
   user-select: none;
-  background: rgba(255, 255, 255, 0.02);
+  background: var(--surface-2);
 }
-.stage-card-header:hover { background: rgba(255, 255, 255, 0.04); }
+.stage-card-header:hover { background: var(--bg); }
 .stage-card-id {
   font-variant-numeric: tabular-nums;
-  font-weight: 600;
+  font-weight: var(--fw-semibold);
   color: var(--text-muted);
   min-width: 60px;
 }
 .stage-card-desc { flex: 1; }
 .stage-card-status {
-  font-size: 11px;
+  font-size: var(--fs-xs);
   text-transform: uppercase;
   letter-spacing: 0.04em;
-  padding: 2px 8px;
-  border-radius: 10px;
-  font-weight: 600;
+  padding: 2px var(--space-2);
+  border-radius: var(--radius-pill);
+  font-weight: var(--fw-semibold);
 }
 .stage-card-status.running { background: var(--yellow-lt); color: var(--yellow); }
-.stage-card-status.done    { background: rgba(0, 200, 100, 0.15); color: #6ee7a3; }
-.stage-card-status.error   { background: rgba(220, 60, 60, 0.15); color: #ff8080; }
+.stage-card-status.done    { background: var(--green-lt); color: var(--green); }
+.stage-card-status.error   { background: var(--red-lt); color: var(--red); }
 /* Step-6 abort: distinct from 'error' — the optimizer succeeded but the
    judge vetoed. Uses the yellow/warning palette rather than red. */
 .stage-card-status.aborted { background: var(--yellow-lt); color: var(--yellow); border: 1px dashed var(--yellow); }
 .stage-card-status.skipped { color: var(--text-muted); border: 1px dashed var(--text-muted); }
 .stage-card-body {
-  padding: 12px;
-  border-top: 1px solid var(--bg);
+  padding: var(--space-3);
+  border-top: 1px solid var(--border);
   font-size: 12px;
 }
 .stage-card-body.hidden { display: none; }
@@ -1117,62 +1207,62 @@ circle.opt-plot-dot    { fill: var(--text-muted); opacity: .55; }
 
 /* Per-stage report block appended by renderReport (step 4 commit 3) */
 .stage-report {
-  margin-top: 12px;
-  padding-top: 10px;
-  border-top: 1px dashed var(--bg);
+  margin-top: var(--space-3);
+  padding-top: var(--space-3);
+  border-top: 1px dashed var(--border);
   font-size: 12px;
 }
 .stage-report-notes {
   color: var(--text);
-  margin-bottom: 6px;
-  line-height: 1.5;
+  margin-bottom: var(--space-2);
+  line-height: var(--lh-base);
 }
 .stage-report-metrics { display: flex; flex-direction: column; gap: 2px; }
 
 /* Step-5 per-stage judge verdict chip (rendered inside .stage-card-body) */
 .stage-verdict-chip {
-  margin-top: 10px;
-  padding: 8px 10px;
-  border-radius: 6px;
+  margin-top: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius);
   font-size: 12px;
   line-height: 1.45;
-  border: 1px solid var(--bg);
+  border: 1px solid var(--border);
 }
-.stage-verdict-chip.pass    { background: rgba(0, 200, 100, 0.08); color: #6ee7a3; }
-.stage-verdict-chip.fail    { background: rgba(220, 60, 60, 0.08); color: #ff8080; }
-.stage-verdict-chip.neutral { color: var(--text-muted); }
-.stage-verdict-chip-label { font-weight: 600; text-transform: uppercase; letter-spacing: 0.4px; }
+.stage-verdict-chip.pass    { background: var(--green-lt); color: var(--green); border-color: var(--green); }
+.stage-verdict-chip.fail    { background: var(--red-lt); color: var(--red); border-color: var(--red); }
+.stage-verdict-chip.neutral { background: var(--surface-2); color: var(--text-muted); }
+.stage-verdict-chip-label { font-weight: var(--fw-semibold); text-transform: uppercase; letter-spacing: 0.4px; }
 .stage-verdict-chip-conf  { color: var(--text-muted); font-variant-numeric: tabular-nums; }
 .stage-verdict-chip-reason {
   color: var(--text);
-  margin-top: 4px;
-  font-weight: 400;
+  margin-top: var(--space-1);
+  font-weight: var(--fw-normal);
 }
 
 /* Step-6 attempt history (only rendered when prior_attempts is non-empty) */
 .stage-attempts {
-  margin-top: 10px;
-  padding: 8px 10px;
+  margin-top: var(--space-3);
+  padding: var(--space-2) var(--space-3);
   border: 1px dashed var(--border);
-  border-radius: 6px;
-  background: var(--bg);
+  border-radius: var(--radius);
+  background: var(--surface-2);
   font-size: 12px;
 }
 .stage-attempts-heading {
   color: var(--text-muted);
   text-transform: uppercase;
-  font-size: 11px;
+  font-size: var(--fs-xs);
   letter-spacing: 0.4px;
-  margin-bottom: 6px;
+  margin-bottom: var(--space-2);
 }
 .stage-attempt-row {
-  padding: 4px 0;
+  padding: var(--space-1) 0;
   border-top: 1px dotted var(--border);
 }
 .stage-attempt-row:first-of-type { border-top: none; }
 .stage-attempt-top {
   display: flex;
-  gap: 12px;
+  gap: var(--space-3);
   align-items: baseline;
   font-variant-numeric: tabular-nums;
 }
@@ -1180,7 +1270,7 @@ circle.opt-plot-dot    { fill: var(--text-muted); opacity: .55; }
 .stage-attempt-loss { color: var(--text); }
 .stage-attempt-action {
   color: var(--yellow);
-  font-size: 11px;
+  font-size: var(--fs-xs);
   text-transform: uppercase;
   letter-spacing: 0.3px;
   margin-left: auto;
