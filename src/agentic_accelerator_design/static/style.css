@@ -142,23 +142,19 @@ header {
 .pipe-step.done    { color: var(--green); border-color: var(--green); }
 .pipe-step.error   { color: var(--red); border-color: var(--red); }
 .pipe-step.warning { color: var(--yellow); border-color: var(--yellow); }
-/* LLM-in-flight indicator injected into the pipe-step pill by
-   showThinkingFor: a spinning circle and a rotating verb ("Thinking",
-   "Pondering", …) so the user can see which step is working. Cleared
-   by clearThinkingPlaceholders when the LLM returns. */
-.pipe-step.thinking { color: var(--blue); border-color: var(--blue); }
-.pipe-thinking {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-2);
-  margin-left: var(--space-2);
-  font-size: var(--fs-xs);
-  color: var(--text-muted);
+/* LLM-in-flight indicator: a subtle pulsing 2px underline on the pill.
+   Kept width-neutral on purpose — an earlier design injected a spinner +
+   rotating verb inside the pill, which widened it enough to cover the
+   step name on narrower layouts. The blue color already signals which
+   step is active; the pulse animation communicates "still working" */
+.pipe-step.thinking {
+  color: var(--blue);
+  border-color: var(--blue);
+  animation: pipe-step-pulse 1.4s ease-in-out infinite;
 }
-.pipe-thinking .spinner {
-  width: 10px;
-  height: 10px;
-  border-width: 1.5px;
+@keyframes pipe-step-pulse {
+  0%, 100% { border-bottom-color: var(--blue); }
+  50%      { border-bottom-color: var(--blue-lt); }
 }
 /* Fast path: user uploaded the input for this step, so the LLM was skipped. */
 .pipe-step.skipped { color: var(--text-muted); border-color: var(--text-muted); border-style: dashed; }

@@ -100,72 +100,39 @@ function markStepSkipped(step, payload) {
   if (actions) actions.classList.add('hidden');
 }
 
-const THINKING_VERBS = [
-  'Thinking', 'Pondering', 'Cogitating', 'Reasoning', 'Reflecting',
-  'Considering', 'Brainstorming', 'Computing', 'Deliberating', 'Musing',
-  'Contemplating', 'Analyzing', 'Evaluating', 'Processing', 'Mulling',
-  'Crunching', 'Tracking beams', 'Tuning quads', 'Solving Twiss',
-];
-
 const STEP_TO_BODY = {
   'step-parser':   'requirements-body',
   'step-preeval':  'preeval-body',
   'step-reporter': 'results-body',
 };
 
-let _thinkingInterval = null;
-
 function showThinkingFor(step) {
-  // Signal LLM activity on the pipeline pill: append a spinning circle
-  // and a rotating verb so the user can see the step is working. The
-  // corresponding section stays hidden until real data arrives so
-  // sec-requirements / sec-results don't flash blank.
+  // Signal LLM activity on the pipeline pill by toggling a class that
+  // triggers a subtle pulsing animation on the pill's border. Kept
+  // width-neutral on purpose — an earlier design appended a spinner +
+  // rotating verb inside the pill, which widened the pill enough to
+  // cover the step name on narrower layouts.
   const pill = document.getElementById(step);
   if (!pill) return;
   pill.classList.add('thinking');
-  if (pill.querySelector('.pipe-thinking')) return;
-  const indicator = document.createElement('span');
-  indicator.className = 'pipe-thinking';
-  indicator.innerHTML =
-    '<span class="spinner"></span><span class="thinking-word">Thinking</span>…';
-  pill.appendChild(indicator);
-  _cycleThinkingWord();
-  if (!_thinkingInterval) _thinkingInterval = setInterval(_cycleThinkingWord, 2500);
 }
 
 function clearThinkingPlaceholders(step) {
-  // Strip the pill-level indicator (spinner + word). Also sweep any
-  // legacy in-body .thinking-placeholder spinners in case anything else
-  // still injects them, so a leftover doesn't linger.
+  // Strip the pill's thinking class, plus sweep any legacy in-body
+  // .thinking-placeholder spinners in case anything else still injects
+  // them (defensive — nothing does today).
   if (step) {
     const pill = document.getElementById(step);
-    if (pill) {
-      pill.classList.remove('thinking');
-      pill.querySelectorAll('.pipe-thinking').forEach(el => el.remove());
-    }
+    if (pill) pill.classList.remove('thinking');
     const bodyId = STEP_TO_BODY[step];
     const body = bodyId ? document.getElementById(bodyId) : null;
     if (body) body.querySelectorAll('.thinking-placeholder').forEach(el => el.remove());
   } else {
     document.querySelectorAll('.pipe-step.thinking').forEach(el => {
       el.classList.remove('thinking');
-      el.querySelectorAll('.pipe-thinking').forEach(x => x.remove());
     });
     document.querySelectorAll('.thinking-placeholder').forEach(el => el.remove());
   }
-  if (
-    _thinkingInterval &&
-    !document.querySelector('.pipe-thinking') &&
-    !document.querySelector('.thinking-placeholder')
-  ) {
-    clearInterval(_thinkingInterval);
-    _thinkingInterval = null;
-  }
-}
-
-function _cycleThinkingWord() {
-  const verb = THINKING_VERBS[Math.floor(Math.random() * THINKING_VERBS.length)];
-  document.querySelectorAll('.thinking-word').forEach(el => el.textContent = verb);
 }
 
 function showError(msg) {
