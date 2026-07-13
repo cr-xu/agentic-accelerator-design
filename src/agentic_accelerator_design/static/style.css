@@ -82,7 +82,58 @@ button { cursor: pointer; font-family: inherit; font-size: var(--fs-sm); }
 textarea, input, select { font-family: inherit; font-size: var(--fs-base); }
 
 .container { max-width: var(--content-max); margin: 0 auto; padding: 0 var(--space-5); }
-main {
+
+/* Dashboard shell: left rail (pipeline tree) | main | right rail (activity).
+   Rails are empty scaffolds this commit; C4/C5 populate them. Rails stick
+   under the pipeline-bar and scroll independently on long runs. */
+.app-shell {
+  display: grid;
+  grid-template-columns: var(--rail-w) minmax(0, 1fr) var(--rail-w);
+  gap: var(--gutter);
+  padding: 0 var(--space-5);
+  align-items: start;
+}
+.app-shell > main {
+  min-width: 0;
+  padding: var(--space-5) 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+.rail {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: var(--space-4);
+  align-self: stretch;
+  position: sticky;
+  top: calc(var(--header-h) + var(--space-10) + var(--space-3));
+  max-height: calc(100vh - var(--header-h) - var(--space-10) - var(--space-4));
+  overflow-y: auto;
+  margin: var(--space-5) 0;
+}
+.rail:empty {
+  /* Empty scaffolds this commit — placeholder outline while C4/C5 fill them. */
+  min-height: 200px;
+  border-style: dashed;
+  opacity: 0.6;
+}
+
+/* Below the medium breakpoint the rails collapse and the horizontal
+   pipeline-bar (still sticky under the header) is the primary nav. */
+@media (max-width: 960px) {
+  .app-shell {
+    grid-template-columns: 1fr;
+    padding: 0 var(--space-4);
+  }
+  .rail {
+    display: none;
+  }
+}
+
+/* Legacy fallback: a bare <main> outside .app-shell (e.g. past-run replay
+   markup, if any) still gets the old centered constraint. */
+main:not(.app-shell > main) {
   max-width: var(--content-max);
   margin: 0 auto;
   padding: var(--space-5);
