@@ -2551,24 +2551,33 @@ function renderStageCard(stageId, stage) {
 
   // Step-5 verdict chip. Hydrate from live SSE (stage.verdict) or from
   // persisted result.json (stage.result.verdict). Confidence 0.0 is the
-  // placeholder emitted when no LLM was configured — render as neutral,
-  // not as a strong feasibility signal.
+  // placeholder emitted when no LLM was configured (fast path) — drop
+  // the feasible/infeasible label entirely for those, because a
+  // placeholder is not a judgement, and render as a distinct neutral
+  // tone with plain "no LLM verdict (fast path)" text.
   const verdict = stage.verdict || stage.result?.verdict;
   if (verdict && verdict.reason) {
     const chip = document.createElement('div');
+    const isPlaceholder = !(verdict.confidence > 0.0);
     let tone = 'neutral';
-    if (verdict.confidence > 0.0) tone = verdict.feasible ? 'pass' : 'fail';
-    chip.className = `stage-verdict-chip ${tone}`;
+    if (!isPlaceholder) tone = verdict.feasible ? 'pass' : 'fail';
+    chip.className = `stage-verdict-chip ${tone}` + (isPlaceholder ? ' stage-verdict-chip-placeholder' : '');
     const label = document.createElement('span');
     label.className = 'stage-verdict-chip-label';
-    label.textContent = verdict.feasible ? 'feasible' : 'infeasible';
-    const conf = document.createElement('span');
-    conf.className = 'stage-verdict-chip-conf';
-    conf.textContent = ` · ${(verdict.confidence ?? 0).toFixed(2)}`;
+    label.textContent = isPlaceholder
+      ? 'no LLM verdict (fast path)'
+      : (verdict.feasible ? 'feasible' : 'infeasible');
+    chip.appendChild(label);
+    if (!isPlaceholder) {
+      const conf = document.createElement('span');
+      conf.className = 'stage-verdict-chip-conf';
+      conf.textContent = ` · ${(verdict.confidence ?? 0).toFixed(2)}`;
+      chip.appendChild(conf);
+    }
     const reason = document.createElement('div');
     reason.className = 'stage-verdict-chip-reason';
     reason.textContent = verdict.reason;
-    chip.append(label, conf, reason);
+    chip.appendChild(reason);
     body.appendChild(chip);
   }
 
@@ -3389,7 +3398,7 @@ function renderParetoFront(result) {
 
 // ---------------------------------------------------------------------------
 
-function renderReport({ name, report, stage_reports = [] }) {
+function renderReport({ name, report, stage_reports = [], deterministic = false }) {
   // Also thread per-stage summaries into the accordion (step 4 commit 3).
   if (Array.isArray(stage_reports) && stage_reports.length > 0) {
     for (const sr of stage_reports) {
@@ -3411,25 +3420,76 @@ function renderReport({ name, report, stage_reports = [] }) {
         const list = document.createElement('div');
         list.className = 'stage-report-metrics';
         for (const m of sr.metrics) {
-          const row = document.createElement('div');
-          row.className = 'stage-metric-row';
-          const l = document.createElement('span');
-          l.textContent = m.label;
-          const v = document.createElement('span');
-          const unit = m.unit ? ' ' + m.unit : '';
-          v.textContent = (typeof m.value === 'number' ? m.value.toPrecision(4) : String(m.value)) + unit;
-          row.append(l, v);
-          list.appendChild(row);
+          list.appendChild(_renderMetricRow(m));
         }
         block.appendChild(list);
       }
       if (block.children.length > 0) card.appendChild(block);
     }
   }
-  _renderReportBody({ name, report });
+  _renderReportBody({ name, report, deterministic });
 }
 
-function _renderReportBody({ name, report }) {
+// One MetricValue row with sense-aware delta coloring. When the server
+// carries `initial`, show `initial → value (Δ)` with the delta cell
+// tinted green/red based on `sense`: lower_better wants negative deltas
+// (green when Δ<0), higher_better inverts. When there's no initial, we
+// show just the value — nothing to compare against.
+function _renderMetricRow(m) {
+  const row = document.createElement('div');
+  row.className = 'stage-metric-row stage-metric-row-full';
+  const label = document.createElement('span');
+  label.className = 'stage-metric-label';
+  label.textContent = m.label || m.name || '';
+  row.appendChild(label);
+  const values = document.createElement('span');
+  values.className = 'stage-metric-values';
+  const unit = m.unit ? ' ' + m.unit : '';
+  const fmt = (v) => (typeof v === 'number' ? v.toPrecision(4) : String(v));
+  const hasInitial = m.initial != null && Number.isFinite(m.initial);
+  if (hasInitial) {
+    const initSpan = document.createElement('span');
+    initSpan.className = 'stage-metric-initial';
+    initSpan.textContent = fmt(m.initial) + unit;
+    const arrow = document.createElement('span');
+    arrow.className = 'stage-metric-arrow';
+    arrow.textContent = '→';
+    const valSpan = document.createElement('span');
+    valSpan.className = 'stage-metric-value';
+    valSpan.textContent = fmt(m.value) + unit;
+    values.append(initSpan, arrow, valSpan);
+    const delta = (typeof m.delta === 'number' && Number.isFinite(m.delta))
+      ? m.delta
+      : (Number.isFinite(m.value) ? m.value - m.initial : null);
+    if (delta != null && Number.isFinite(delta)) {
+      const deltaSpan = document.createElement('span');
+      const sense = m.sense || 'lower_better';
+      const better = sense === 'higher_better' ? (delta > 0) : (delta < 0);
+      const worse = sense === 'higher_better' ? (delta < 0) : (delta > 0);
+      const tone = better ? 'metric-delta-better' : (worse ? 'metric-delta-worse' : 'metric-delta-neutral');
+      deltaSpan.className = `stage-metric-delta ${tone}`;
+      const sign = delta > 0 ? '+' : '';
+      let deltaText;
+      if (Math.abs(m.initial) > 0 && Number.isFinite(m.initial)) {
+        const pct = (delta / m.initial) * 100;
+        deltaText = `${sign}${pct.toFixed(1)}%`;
+      } else {
+        deltaText = `${sign}${fmt(delta)}`;
+      }
+      deltaSpan.textContent = `(${deltaText})`;
+      values.appendChild(deltaSpan);
+    }
+  } else {
+    const valSpan = document.createElement('span');
+    valSpan.className = 'stage-metric-value';
+    valSpan.textContent = fmt(m.value) + unit;
+    values.appendChild(valSpan);
+  }
+  row.appendChild(values);
+  return row;
+}
+
+function _renderReportBody({ name, report, deterministic = false }) {
   const body = document.getElementById('results-body');
   const best = state.lastBestSolution;
   const target = state.lastRequirements?.target;
@@ -3455,6 +3515,7 @@ function _renderReportBody({ name, report }) {
     <div class="report-hero">
       <div class="report-hero-name">${esc(name || 'Run')}</div>
       ${reportStatusPill(status)}
+      ${deterministic ? '<span class="report-pill report-pill-deterministic" title="No LLM was used to write this report — every line comes from the persisted artifacts.">📐 deterministic</span>' : ''}
     </div>
     ${reason ? `<div class="report-quality-reason muted">${esc(reason)}</div>` : ''}
     ${renderReportStats(initial, bestLoss, reductionPct, iterations)}

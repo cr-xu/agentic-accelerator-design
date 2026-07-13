@@ -2014,12 +2014,47 @@ circle.opt-plot-dot    { fill: var(--text-muted); opacity: .55; }
 .stage-verdict-chip.pass    { background: var(--green-lt); color: var(--green); border-color: var(--green); }
 .stage-verdict-chip.fail    { background: var(--red-lt); color: var(--red); border-color: var(--red); }
 .stage-verdict-chip.neutral { background: var(--surface-2); color: var(--text-muted); }
+.stage-verdict-chip-placeholder {
+  border-style: dashed;
+  background: var(--bg);
+  color: var(--text-subtle);
+  font-style: italic;
+}
 .stage-verdict-chip-label { font-weight: var(--fw-semibold); text-transform: uppercase; letter-spacing: 0.4px; }
 .stage-verdict-chip-conf  { color: var(--text-muted); font-variant-numeric: tabular-nums; }
 .stage-verdict-chip-reason {
   color: var(--text);
   margin-top: var(--space-1);
   font-weight: var(--fw-normal);
+}
+
+/* Sense-aware MetricValue delta coloring (C12). */
+.stage-metric-row-full {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: 3px 0;
+  font-variant-numeric: tabular-nums;
+}
+.stage-metric-label { color: var(--text-muted); }
+.stage-metric-values {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+}
+.stage-metric-initial { color: var(--text-subtle); }
+.stage-metric-arrow   { color: var(--text-subtle); }
+.stage-metric-value   { color: var(--text); font-weight: var(--fw-semibold); }
+.stage-metric-delta { font-size: 11px; padding: 0 6px; border-radius: var(--radius-pill); }
+.metric-delta-better  { color: var(--green); background: var(--green-lt); }
+.metric-delta-worse   { color: var(--red); background: var(--red-lt); }
+.metric-delta-neutral { color: var(--text-subtle); background: var(--surface-2); }
+
+/* Deterministic-report badge on the report hero (C12). */
+.report-pill-deterministic {
+  background: var(--slate-lt);
+  color: var(--slate);
+  cursor: help;
 }
 
 /* Step-6 attempt history (only rendered when prior_attempts is non-empty) */
