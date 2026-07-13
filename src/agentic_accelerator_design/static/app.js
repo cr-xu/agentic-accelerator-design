@@ -1,5 +1,6 @@
 const state = {
   runId: null,
+  runMeta: null,     // {mode, autonomous, primary_backend, ...} — first event of every run
   sseSource: null,
   lastPrompt: '',
   lastLattice: null,
@@ -677,11 +678,28 @@ async function stopRun() {
 }
 
 function applyMode() {
+  // Autonomous run (hpc/prod): no confirm gate — the pipeline auto-adopts
+  // the parsed requirements and runs downstream unattended, so all three
+  // buttons stay hidden. Inputs become read-only, but there is no submit
+  // path so the disabled state is cosmetic.
+  const autonomous = Boolean(state.runMeta && state.runMeta.autonomous);
+  const btnConfirm = document.getElementById('btn-confirm');
+  const btnEdit = document.getElementById('btn-edit-parsed');
+  const btnScrap = document.getElementById('btn-scrap');
+  if (autonomous) {
+    if (btnConfirm) btnConfirm.classList.add('hidden');
+    if (btnEdit) btnEdit.classList.add('hidden');
+    if (btnScrap) btnScrap.classList.add('hidden');
+    document
+      .querySelectorAll('#requirements-body input, #requirements-body select, #requirements-body textarea')
+      .forEach(el => { el.disabled = true; });
+    return;
+  }
   const editing = state.mode === 'edit';
   const done = state.mode === 'done';
-  document.getElementById('btn-confirm').classList.toggle('hidden', !editing);
-  document.getElementById('btn-edit-parsed').classList.toggle('hidden', editing);
-  document.getElementById('btn-scrap').classList.toggle('hidden', done);
+  if (btnConfirm) btnConfirm.classList.toggle('hidden', !editing);
+  if (btnEdit) btnEdit.classList.toggle('hidden', editing);
+  if (btnScrap) btnScrap.classList.toggle('hidden', done);
   document
     .querySelectorAll('#requirements-body input, #requirements-body select, #requirements-body textarea')
     .forEach(el => { el.disabled = !editing; });
@@ -770,6 +788,7 @@ function resetUI() {
     state.sseSource = null;
   }
   state.runId = null;
+  state.runMeta = null;
   setRunning(false);
   setPromptLocked(false);
   clearError();
@@ -834,6 +853,14 @@ function connectSSE(runId) {
   if (state.sseSource) state.sseSource.close();
   const src = new EventSource(`/api/events?run_id=${encodeURIComponent(runId)}`);
   state.sseSource = src;
+
+  // Fires first on every run — carries {mode, autonomous, backends,
+  // caps, seed, fast_path}. applyMode() reads state.runMeta.autonomous
+  // to keep the confirm/scrap buttons hidden on hpc/prod runs.
+  src.addEventListener('run_meta', e => {
+    state.runMeta = JSON.parse(e.data);
+    applyMode();
+  });
 
   src.addEventListener('step', e => {
     const payload = JSON.parse(e.data);
@@ -1558,19 +1585,44 @@ function renderPerElementTable(points, elements) {
   `;
 }
 
-function renderBudgetCard({ suggested, parsed_from_prompt, num_variables, objective_description }) {
+function renderBudgetCard(payload) {
+  const {
+    suggested,
+    parsed_from_prompt,
+    num_variables,
+    objective_description,
+    autonomous,
+    max_budget: maxBudget,
+    run_mode: runMode,
+  } = payload;
   const body = document.getElementById('budget-body');
   const fromPrompt = parsed_from_prompt != null;
   const source = fromPrompt
     ? `You asked for <strong>${parsed_from_prompt}</strong> evaluations in the prompt.`
     : `AI suggests <strong>${suggested}</strong> evaluations for ${num_variables} tunable variable${num_variables === 1 ? '' : 's'}.`;
 
+  // Autonomous run (hpc/prod): the pipeline already adopted the suggested
+  // budget and moved on — render as a read-only receipt so the user can
+  // see what the AI chose without a stale input field asking for a click
+  // that will never come.
+  if (autonomous) {
+    const modeText = runMode ? ` in <code>${esc(runMode)}</code> mode` : '';
+    const capText = maxBudget ? ` (mode cap: ${maxBudget})` : '';
+    body.innerHTML = `
+      <p class="opt-budget-source">${source}</p>
+      <p class="opt-budget-objective"><strong>Objective:</strong> ${esc(objective_description)}</p>
+      <p class="opt-budget-auto"><span class="opt-budget-auto-pill">Autonomous</span> AI adopted <strong>${suggested}</strong> evaluations${capText}${modeText} and is running the optimization now.</p>
+    `;
+    return;
+  }
+
+  const cap = maxBudget || 500;
   body.innerHTML = `
     <p class="opt-budget-source">${source}</p>
     <p class="opt-budget-objective"><strong>Objective:</strong> ${esc(objective_description)}</p>
     <div class="opt-budget-form">
       <label for="budget-input">Evaluations</label>
-      <input id="budget-input" type="number" min="4" max="500" step="1" value="${suggested}">
+      <input id="budget-input" type="number" min="4" max="${cap}" step="1" value="${suggested}">
       <button class="btn btn-primary" id="btn-start-opt">▶ Start Optimization</button>
     </div>
     <p class="opt-budget-hint">Roughly 20% will be random seed points and 80% Bayesian. More evaluations → tighter convergence but longer runtime.</p>
@@ -1586,9 +1638,10 @@ async function submitBudget() {
   const input = document.getElementById('budget-input');
   const btn = document.getElementById('btn-start-opt');
   if (!input || !btn || !state.runId) return;
+  const cap = parseInt(input.max, 10) || 500;
   const budget = parseInt(input.value, 10);
-  if (!Number.isFinite(budget) || budget < 4 || budget > 500) {
-    showError('Budget must be an integer between 4 and 500.');
+  if (!Number.isFinite(budget) || budget < 4 || budget > cap) {
+    showError(`Budget must be an integer between 4 and ${cap}.`);
     return;
   }
   btn.disabled = true;

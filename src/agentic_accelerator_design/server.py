@@ -541,9 +541,53 @@ def _load_stage_bundles(run_dir, result_json: dict) -> list[dict]:
     return bundles
 
 
+def _emit_run_meta(run: Run) -> None:
+    """Push a run_meta event with the mode + backend info the UI needs to
+    render a mode-aware layout (autonomous vs gated). Fired once per run,
+    right at the top of _run_pipeline so every SSE consumer knows the mode
+    before any other event lands.
+    """
+    plan = plan_verification(run.config)
+    run.push(
+        "run_meta",
+        {
+            "run_id": run.run_id,
+            "mode": run.config.mode,
+            "autonomous": _mode_is_autonomous(run.config),
+            "primary_backend": plan.primary_backend,
+            "verifier_backend": plan.verifier_backend,
+            "max_budget": max_budget(run.config),
+            "max_stage_retries": max_stage_retries(run.config),
+            "seed": run.seed,
+            "fast_path": {
+                "lattice": run.lattice_file_path is not None,
+                "beam": run.beam_file_path is not None,
+            },
+        },
+    )
+
+
+def _run_post_confirm(run: Run) -> None:
+    """Run the pipeline chain that starts once ``confirmed_requirements``
+    is set: design → budget → stages → report. Shared between the
+    explicit-prefill path (user or fast-path supplied requirements) and
+    the hpc-mode auto-confirm path (LLM parsed, mode is autonomous so we
+    don't wait for a human Confirm click).
+    """
+    if not _guard_incoming_beam(run):
+        return
+    _populate_typed_objectives(run)
+    if _design_loop(run):
+        _apply_user_objectives(run)
+        if _budget_step(run):
+            _stages_step(run)
+    _report_step(run)
+
+
 def _run_pipeline(run: Run, prefilled: ParsedRequirements | None) -> None:
     error: str | None = None
     try:
+        _emit_run_meta(run)
         _save_artifact(run, "prompt.txt", run.prompt)
         # Beam-file fast path: build ParsedRequirements from the file
         # instead of the LLM parser. When the caller also passed
@@ -552,6 +596,17 @@ def _run_pipeline(run: Run, prefilled: ParsedRequirements | None) -> None:
             prefilled = _requirements_from_beam_file(run)
         if prefilled is None:
             _parse_step(run)
+            # In hpc/prod mode there is no human at the terminal to click
+            # Confirm — auto-adopt the LLM's parse and keep running so
+            # the pipeline can complete unattended. In dev/test mode we
+            # stop here and wait for a second /api/start call carrying
+            # the user's confirmed (possibly edited) requirements.
+            if (
+                _mode_is_autonomous(run.config)
+                and run.parsed_requirements is not None
+            ):
+                run.confirmed_requirements = run.parsed_requirements
+                _run_post_confirm(run)
         else:
             run.parsed_requirements = prefilled
             run.confirmed_requirements = prefilled
@@ -574,14 +629,7 @@ def _run_pipeline(run: Run, prefilled: ParsedRequirements | None) -> None:
                 run.push("step", {"step": "step-parser", "status": "done"})
             run.push("section", {"id": "sec-requirements"})
             run.push("requirements", prefilled.model_dump(mode="json"))
-            if not _guard_incoming_beam(run):
-                return
-            _populate_typed_objectives(run)
-            if _design_loop(run):
-                _apply_user_objectives(run)
-                if _budget_step(run):
-                    _stages_step(run)
-            _report_step(run)
+            _run_post_confirm(run)
         run.push("done", {"run_id": run.run_id})
     except Exception as exc:
         error = str(exc)

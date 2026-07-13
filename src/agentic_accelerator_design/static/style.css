@@ -736,6 +736,30 @@ line.sim-plot-betay.best-tuned      { stroke: var(--red);  stroke-width: 2; }
   border-radius: var(--radius);
   font-size: 13px;
 }
+.opt-budget-auto {
+  margin: 0;
+  padding: 10px 14px;
+  background: var(--blue-lt);
+  color: var(--text);
+  border: 1px solid var(--blue);
+  border-radius: var(--radius);
+  font-size: 13px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.opt-budget-auto-pill {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--blue);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  flex-shrink: 0;
+}
 
 .opt-progress { font-variant-numeric: tabular-nums; }
 .opt-objective {

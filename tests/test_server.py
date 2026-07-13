@@ -255,6 +255,138 @@ def test_budget_step_respects_preset_budget_value_in_hpc_mode():
     assert run.budget_value == 42
 
 
+def test_run_meta_event_fires_at_pipeline_start_with_mode_and_backends(
+    tmp_path, monkeypatch
+):
+    """Frontend keys its mode-aware layout off run_meta; it must land as
+    the first event of every run so no other handler races ahead of it."""
+    monkeypatch.setattr(server_module, "_runs_dir", tmp_path)
+
+    def _stop_after_parse(*_a, **_kw):
+        raise RuntimeError("stop-after-parse sentinel")
+
+    monkeypatch.setattr(server_module, "parse_requirements", _stop_after_parse)
+    monkeypatch.setattr(server_module, "resolve_report_llm_config", lambda: None)
+
+    loop = asyncio.new_event_loop()
+    threading.Thread(target=loop.run_forever, daemon=True).start()
+    run = Run(run_id="r-meta", loop=loop, prompt="test")
+
+    server_module._run_pipeline(run, prefilled=None)
+
+    meta_events = [e for e in run._history if e.get("event") == "run_meta"]
+    assert len(meta_events) == 1
+    payload = meta_events[0]["data"]
+    assert payload["mode"] == "dev"
+    assert payload["autonomous"] is False
+    assert payload["primary_backend"] == "cheetah"
+    assert payload["verifier_backend"] == "elegant"
+    assert payload["max_budget"] == 500
+    assert payload["max_stage_retries"] == 2
+    assert payload["fast_path"] == {"lattice": False, "beam": False}
+
+
+def test_hpc_mode_auto_confirms_llm_parsed_requirements(tmp_path, monkeypatch):
+    """In hpc/prod mode there's no human to click Confirm — after the
+    LLM parses, the pipeline must auto-adopt parsed_requirements as
+    confirmed_requirements and run the downstream chain unattended."""
+    monkeypatch.setattr(server_module, "_runs_dir", tmp_path)
+
+    from agentic_accelerator_design.models import (
+        BeamDescription as _BD,
+        BeamInput as _BI,
+        NotesBundle as _NB,
+        ParsedRequirements as _PR,
+        TwissPlane as _TP,
+    )
+
+    parsed = _PR(
+        goal="test",
+        incoming=_BD(
+            beam=_BI(
+                particle="electron",
+                energy_eV=1.0e9,
+                twiss_x=_TP(beta_m=10.0),
+                twiss_y=_TP(beta_m=10.0),
+                emittance_x_normalized_m_rad=1.0e-6,
+                emittance_y_normalized_m_rad=1.0e-6,
+            )
+        ),
+        notes=_NB(),
+    )
+    monkeypatch.setattr(server_module, "parse_requirements", lambda *a, **k: parsed)
+    monkeypatch.setattr(server_module, "resolve_report_llm_config", lambda: None)
+
+    design_loop_calls: list[bool] = []
+
+    def _fake_design_loop(run):
+        design_loop_calls.append(True)
+        return False  # short-circuit downstream
+
+    monkeypatch.setattr(server_module, "_design_loop", _fake_design_loop)
+    monkeypatch.setattr(server_module, "_report_step", lambda run: None)
+
+    loop = asyncio.new_event_loop()
+    threading.Thread(target=loop.run_forever, daemon=True).start()
+    run = Run(run_id="r-autoconfirm", loop=loop, prompt="test")
+    run.config = server_module.RunConfig(mode="prod")
+
+    server_module._run_pipeline(run, prefilled=None)
+
+    # Auto-adopted → confirmed_requirements is set even though no user
+    # clicked Confirm and no /api/start(prefilled=...) call was made.
+    assert run.confirmed_requirements is parsed
+    # Downstream chain kept running — proves the pipeline didn't stop at parse.
+    assert design_loop_calls == [True]
+
+
+def test_dev_mode_stops_after_parse_for_user_confirmation(tmp_path, monkeypatch):
+    """Dev/test mode preserves the human-gated flow: after parse the
+    pipeline stops and waits for /api/start with prefilled requirements.
+    _design_loop must NOT be called on the first pass."""
+    monkeypatch.setattr(server_module, "_runs_dir", tmp_path)
+
+    from agentic_accelerator_design.models import (
+        BeamDescription as _BD,
+        BeamInput as _BI,
+        NotesBundle as _NB,
+        ParsedRequirements as _PR,
+        TwissPlane as _TP,
+    )
+
+    parsed = _PR(
+        goal="test",
+        incoming=_BD(
+            beam=_BI(
+                particle="electron",
+                energy_eV=1.0e9,
+                twiss_x=_TP(beta_m=10.0),
+                twiss_y=_TP(beta_m=10.0),
+                emittance_x_normalized_m_rad=1.0e-6,
+                emittance_y_normalized_m_rad=1.0e-6,
+            )
+        ),
+        notes=_NB(),
+    )
+    monkeypatch.setattr(server_module, "parse_requirements", lambda *a, **k: parsed)
+    monkeypatch.setattr(server_module, "resolve_report_llm_config", lambda: None)
+    monkeypatch.setattr(
+        server_module,
+        "_design_loop",
+        lambda run: (_ for _ in ()).throw(AssertionError("must not run in dev")),
+    )
+
+    loop = asyncio.new_event_loop()
+    threading.Thread(target=loop.run_forever, daemon=True).start()
+    run = Run(run_id="r-dev-gate", loop=loop, prompt="test")
+    # RunConfig defaults to dev.
+
+    server_module._run_pipeline(run, prefilled=None)
+
+    assert run.parsed_requirements is parsed
+    assert run.confirmed_requirements is None  # gate held; awaiting user
+
+
 def test_budget_pending_payload_carries_autonomous_flag():
     """Frontend needs to know whether to render the budget card as a
     read-only display (hpc) or an input the user must submit (dev/test)."""
