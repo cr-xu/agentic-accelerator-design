@@ -2057,6 +2057,25 @@ circle.opt-plot-dot    { fill: var(--text-muted); opacity: .55; }
   cursor: help;
 }
 
+/* Banners are now hosted inside the right rail (C13) so they don't push
+   the main content down and are always in the same place. Compact them
+   to match the rail chrome. */
+.rail #retry-banner, .rail #error-banner {
+  margin-bottom: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-xs);
+}
+.rail #error-banner { background: var(--red-lt); color: var(--red); border: 1px solid var(--red); }
+.rail #retry-banner {
+  background: var(--yellow-lt);
+  color: var(--yellow);
+  border: 1px solid var(--yellow);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
 /* Step-6 attempt history (only rendered when prior_attempts is non-empty) */
 .stage-attempts {
   margin-top: var(--space-3);

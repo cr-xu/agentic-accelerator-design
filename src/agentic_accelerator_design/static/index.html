@@ -211,10 +211,7 @@
     </div>
   </section>
 
-  <div id="retry-banner" class="retry-banner hidden">
-    <span class="retry-banner-pill" id="retry-banner-pill"></span>
-    <span id="retry-banner-text"></span>
-  </div>
+  <!-- retry-banner + error-banner moved to right rail (C13). -->
 
   <section id="sec-lattice" class="section hidden">
     <div class="card">
@@ -258,13 +255,16 @@
     </div>
   </section>
 
-  <div id="error-banner" class="error-banner hidden">
-    <strong>Error:</strong> <span id="error-msg"></span>
-  </div>
-
   </main>
 
   <aside class="rail rail-right" id="rail-right" aria-label="Live activity">
+    <div id="retry-banner" class="retry-banner hidden">
+      <span class="retry-banner-pill" id="retry-banner-pill"></span>
+      <span id="retry-banner-text"></span>
+    </div>
+    <div id="error-banner" class="error-banner hidden">
+      <strong>Error:</strong> <span id="error-msg"></span>
+    </div>
     <section class="rail-activity">
       <h4 class="rail-heading">AI activity</h4>
       <ol class="activity-feed" id="activity-feed"></ol>

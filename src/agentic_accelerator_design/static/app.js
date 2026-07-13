@@ -1024,6 +1024,40 @@ function hydrateFromRun(data) {
   showSection('sec-prompt');
   stepDone('step-prompt');
 
+  // Seed the activity feed retrospectively so a re-opened past run
+  // still tells the "what happened" story instead of an empty rail.
+  resetActivityFeed();
+  state.runStartedAt = Date.now();
+  const isReplay = true;
+  const replay = (text, level = 'info') => pushActivity({ level, text: `[replay] ${text}` });
+  if (data.run_meta) {
+    const mm = data.run_meta;
+    replay(`Ran in ${mm.mode}${mm.autonomous ? ' (autonomous)' : ''} — ${mm.primary_backend} → ${mm.verifier_backend}`, 'agent');
+  }
+  if (a.requirements && a.requirements.goal) {
+    replay(`Parsed requirements: "${(a.requirements.goal || '').slice(0, 80)}"`, 'agent');
+  }
+  if (a.lattice) {
+    const n = a.lattice.elements ? a.lattice.elements.length : 0;
+    replay(`Lattice: ${a.lattice.name || 'design'} (${n} elements)`, 'agent');
+  }
+  if (data.stages && Array.isArray(data.stages)) {
+    for (const bundle of data.stages) {
+      if (bundle.id === 'legacy') continue;
+      const r = bundle.artifacts && bundle.artifacts.result;
+      const status = r && r.status;
+      if (!status) continue;
+      const level = status === 'ok' ? 'ok' : (status === 'aborted' ? 'warn' : (status === 'error' ? 'error' : 'info'));
+      const loss = r && r.optimization_result && r.optimization_result.best_loss;
+      const lossText = Number.isFinite(loss) ? ` (best loss ${fmtLoss(loss)})` : '';
+      replay(`Stage ${bundle.id} ${status}${lossText}`, level);
+      if (r && r.verdict && r.verdict.confidence > 0 && r.verdict.reason) {
+        replay(`Judge on ${bundle.id}: ${r.verdict.feasible ? 'feasible' : 'infeasible'} — ${r.verdict.reason.slice(0, 100)}`, r.verdict.feasible ? 'ok' : 'warn');
+      }
+    }
+  }
+  if (a.report) replay('Report ready', 'ok');
+
   // If this past run has a persisted run_meta, render the header pills
   // so the mode/backend info is visible on replay too. The elapsed timer
   // won't tick (the run is over) — we replace it with a static "loaded"
