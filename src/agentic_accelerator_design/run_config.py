@@ -1,12 +1,14 @@
-"""Run-mode primitive: dev / test / prod.
+"""Run-mode primitive: dev / test / hpc.
 
 The mode is the single system-level knob every downstream policy
-decision keys off — e.g. "should verification run by default", and
-in the future "how long to let the LLM iterate", "which stopping
-criteria to use", "which stages to gate on physics checks".
+decision keys off — verification defaults, budget caps, retry caps,
+and whether the pipeline runs autonomously (no human-in-the-loop
+gates) or blocks on user confirmation.
 
 Read once per Run via load_run_config_from_env() so tests using
-monkeypatch.setenv see fresh values without process restarts.
+monkeypatch.setenv see fresh values without process restarts. The
+UI can also override the mode at runtime via /api/mode; that goes
+through set_current_mode() below.
 """
 
 from __future__ import annotations
@@ -21,9 +23,14 @@ logger = logging.getLogger(__name__)
 RUN_MODE_ENV_VAR = "AAD_RUN_MODE"
 DEFAULT_RUN_MODE = "dev"
 
-RunMode = Literal["test", "dev", "prod"]
+RunMode = Literal["test", "dev", "hpc"]
 
-_VALID_MODES: set[str] = {"test", "dev", "prod"}
+# ``prod`` accepted as a back-compat alias for ``hpc`` (renamed in the UI
+# redesign so the mode name matches its purpose — the HPC deployment).
+# Env vars, on-disk artifacts, and old test fixtures written against
+# ``prod`` continue to work; internally everything canonicalises to hpc.
+_VALID_MODES: set[str] = {"test", "dev", "hpc"}
+_MODE_ALIASES: dict[str, str] = {"prod": "hpc"}
 
 
 @dataclass(frozen=True)
@@ -39,22 +46,75 @@ class RunConfig:
     mode: RunMode = DEFAULT_RUN_MODE
     verify_override: bool | None = None
 
+    def __post_init__(self) -> None:
+        # Canonicalise legacy 'prod' → 'hpc'. Dataclass is frozen so we
+        # go through object.__setattr__.
+        if self.mode in _MODE_ALIASES:
+            object.__setattr__(self, "mode", _MODE_ALIASES[self.mode])
+
+
+# Runtime override set via /api/mode from the UI mode-switcher pill.
+# None means "use the env var (via load_run_config_from_env)". This is
+# a module-level global on purpose — a single-tenant server + a single
+# active user means the current mode is a process property, not a
+# per-request one.
+_current_mode: RunMode | None = None
+
+
+def set_current_mode(mode: str) -> RunMode:
+    """Set the runtime mode override. Raises ValueError on unknown mode."""
+    global _current_mode
+    canon = _canonicalize_mode(mode)
+    if canon is None:
+        raise ValueError(
+            f"unknown mode {mode!r}; expected one of {sorted(_VALID_MODES)}"
+        )
+    _current_mode = canon
+    return canon
+
+
+def get_current_mode() -> RunMode:
+    """Effective mode — runtime override wins; falls back to env / default."""
+    if _current_mode is not None:
+        return _current_mode
+    return load_run_config_from_env().mode
+
+
+def clear_current_mode() -> None:
+    """Test-only helper to reset the module-level override between runs."""
+    global _current_mode
+    _current_mode = None
+
+
+def _canonicalize_mode(raw: str) -> RunMode | None:
+    raw = raw.strip().lower()
+    if not raw:
+        return None
+    if raw in _MODE_ALIASES:
+        raw = _MODE_ALIASES[raw]
+    if raw not in _VALID_MODES:
+        return None
+    return raw  # type: ignore[return-value]
+
 
 def load_run_config_from_env() -> RunConfig:
-    """Build a RunConfig from AAD_RUN_MODE; fall back to dev on missing or bad values."""
-    raw = os.environ.get(RUN_MODE_ENV_VAR, "").strip().lower()
-    if not raw:
+    """Build a RunConfig from the runtime override (if set) or AAD_RUN_MODE;
+    fall back to dev on missing or bad values."""
+    if _current_mode is not None:
+        return RunConfig(mode=_current_mode)
+    raw = os.environ.get(RUN_MODE_ENV_VAR, "")
+    canon = _canonicalize_mode(raw)
+    if canon is None:
+        if raw.strip():
+            logger.warning(
+                "%s=%r is not one of %s; falling back to %r",
+                RUN_MODE_ENV_VAR,
+                raw,
+                sorted(_VALID_MODES),
+                DEFAULT_RUN_MODE,
+            )
         return RunConfig(mode=DEFAULT_RUN_MODE)
-    if raw not in _VALID_MODES:
-        logger.warning(
-            "%s=%r is not one of %s; falling back to %r",
-            RUN_MODE_ENV_VAR,
-            raw,
-            sorted(_VALID_MODES),
-            DEFAULT_RUN_MODE,
-        )
-        return RunConfig(mode=DEFAULT_RUN_MODE)
-    return RunConfig(mode=raw)  # type: ignore[arg-type]
+    return RunConfig(mode=canon)
 
 
 def should_verify(config: RunConfig) -> bool:
@@ -62,25 +122,25 @@ def should_verify(config: RunConfig) -> bool:
 
     Order of precedence:
       1. Explicit verify_override wins (True or False).
-      2. `dev` and `prod` default to True — cross-backend physics
+      2. `dev` and `hpc` default to True — cross-backend physics
          validation is part of every real run.
       3. `test` defaults to False — fast iteration for the test
          suite; opt in per-test via verify_override=True.
     """
     if config.verify_override is not None:
         return config.verify_override
-    return config.mode in {"dev", "prod"}
+    return config.mode in {"dev", "hpc"}
 
 
 # Per-mode ceilings for the user-supplied optimization budget.
 # `test` and `dev` keep small caps so accidental huge runs from the local
-# UI don't burn compute; `prod` intentionally goes very high so HPC runs can
-# iterate indefinitely — end-goal memory calls for prod runs that "run for
+# UI don't burn compute; `hpc` intentionally goes very high so HPC runs can
+# iterate indefinitely — end-goal memory calls for hpc runs that "run for
 # days or weeks" governed by the LLM's stopping condition, not a numeric cap.
 _MAX_BUDGET_BY_MODE: dict[RunMode, int] = {
     "test": 50,
     "dev": 500,
-    "prod": 100_000,
+    "hpc": 100_000,
 }
 
 
@@ -92,11 +152,11 @@ def max_budget(config: RunConfig) -> int:
 # Step-6 per-stage retry cap: how many EXTRA attempts run_stage_plan makes
 # for a stage whose judge votes retry_same_stage. Total attempts = 1 + this.
 # 0 disables retries (test mode — deterministic single-attempt runs so the
-# byte-parity fixtures stay stable); dev/prod default to 2 (up to 3 tries).
+# byte-parity fixtures stay stable); dev/hpc default to 2 (up to 3 tries).
 _MAX_STAGE_RETRIES_BY_MODE: dict[RunMode, int] = {
     "test": 0,
     "dev": 2,
-    "prod": 2,
+    "hpc": 2,
 }
 
 

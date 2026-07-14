@@ -6,6 +6,7 @@ import asyncio
 import datetime as _dt
 import hashlib
 import json
+import os
 import re
 import shutil
 import threading
@@ -14,7 +15,7 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 
 import uvicorn
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ValidationError
@@ -73,10 +74,14 @@ from .reporter import (
     judge_stage_result,
 )
 from .run_config import (
+    DEFAULT_RUN_MODE,
     RunConfig,
+    _VALID_MODES,
+    get_current_mode,
     load_run_config_from_env,
     max_budget,
     max_stage_retries,
+    set_current_mode,
 )
 from .simulation import augment_lattice_units, simulate_design
 from .simulation_backends import get_backend
@@ -293,7 +298,12 @@ async def api_events(run_id: str):
                 try:
                     item = await asyncio.wait_for(queue.get(), timeout=15.0)
                 except asyncio.TimeoutError:
-                    yield ": keepalive\n\n"
+                    # Real event (not a comment) so EventSource-side handlers
+                    # can observe it — needed to visualize a beating pulse
+                    # in the run header on long-running (hpc) sessions and
+                    # to detect a stalled socket that hasn't triggered
+                    # onerror yet (>45 s gap → client force-reconnects).
+                    yield "event: heartbeat\ndata: {}\n\n"
                     continue
                 if item is None:
                     return
@@ -306,6 +316,35 @@ async def api_events(run_id: str):
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+@app.post("/api/upload")
+async def api_upload(kind: str, file: UploadFile = File(...)) -> dict[str, str]:
+    """Persist an uploaded file for a subsequent /api/start fast-path call.
+
+    Client posts the raw multipart; server writes it under
+    ``runs/uploads/<random>/<safe-basename>`` and returns the absolute path
+    the client should thread into ``StartRequest.lattice_file_path`` or
+    ``.beam_file_path``. Kept separate from ``/api/start`` because the
+    upload and the run are naturally independent — a user may upload once
+    and start several runs against the same lattice/beam.
+
+    ``kind`` must be ``"lattice"`` or ``"beam"`` and gates the file
+    extension: lattice uploads must end in ``.lte``, beam uploads accept
+    any extension (the beam reader dispatches by content sniff).
+    """
+    if kind not in {"lattice", "beam"}:
+        raise HTTPException(status_code=400, detail=f"unknown kind {kind!r}")
+    raw_name = os.path.basename(file.filename or "").strip() or "upload"
+    safe_name = "".join(c for c in raw_name if c.isalnum() or c in "._-") or "upload"
+    if kind == "lattice" and not safe_name.lower().endswith(".lte"):
+        raise HTTPException(status_code=400, detail="lattice uploads must end in .lte")
+    dest_dir = _runs_dir / "uploads" / uuid.uuid4().hex[:12]
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_path = dest_dir / safe_name
+    contents = await file.read()
+    dest_path.write_bytes(contents)
+    return {"path": str(dest_path.resolve()), "size": str(len(contents))}
 
 
 @app.post("/api/start")
@@ -403,6 +442,42 @@ async def api_set_budget(req: BudgetRequest):
     return {"ok": True}
 
 
+class SetModeRequest(BaseModel):
+    mode: str
+
+
+@app.get("/api/mode")
+async def api_get_mode():
+    """Return the effective mode + the modes the UI switcher can offer."""
+    return {
+        "mode": get_current_mode(),
+        "default": DEFAULT_RUN_MODE,
+        "available": sorted(_VALID_MODES),
+    }
+
+
+@app.post("/api/mode")
+async def api_set_mode(req: SetModeRequest):
+    """Switch the process-wide mode override. Rejects the switch while a
+    run is active — mid-flight mode changes would confuse the pipeline
+    (budget caps, retry caps, and autonomy branch all key off the mode
+    that was frozen at run start via _emit_run_meta)."""
+    active = [rid for rid, r in app.state.runs.items() if not r.stop_event.is_set()]
+    if active:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Cannot switch mode while {len(active)} run(s) are active. "
+                f"Stop the run first."
+            ),
+        )
+    try:
+        canon = set_current_mode(req.mode)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"mode": canon}
+
+
 @app.get("/api/runs")
 async def api_runs():
     if not _runs_dir.exists():
@@ -479,6 +554,18 @@ async def api_run(run_id: str):
     # ``"legacy"`` stage so the frontend has one code path. Commit 5 does
     # the JS reshaping; today's frontend ignores the new key silently.
     result["stages"] = _load_stage_bundles(run_dir, result)
+    # Surface the persisted run_meta so past-run rehydrate can render the
+    # same mode/backend pills the live SSE handler renders. Older runs
+    # written before C6 won't have it — returning None keeps the client
+    # code path uniform (`if data.run_meta`) rather than 404-branching.
+    run_meta_path = run_dir / "run_meta.json"
+    if run_meta_path.exists():
+        try:
+            result["run_meta"] = json.loads(run_meta_path.read_text())
+        except json.JSONDecodeError:
+            result["run_meta"] = None
+    else:
+        result["run_meta"] = None
     return result
 
 
@@ -511,10 +598,55 @@ def _load_stage_bundles(run_dir, result_json: dict) -> list[dict]:
     return bundles
 
 
+def _emit_run_meta(run: Run) -> None:
+    """Push a run_meta event with the mode + backend info the UI needs to
+    render a mode-aware layout (autonomous vs gated), then persist the
+    same payload as run_meta.json so past-run rehydrate can render the
+    matching pills without inventing a synthesis path. Fired once per
+    run, right at the top of _run_pipeline so every SSE consumer knows
+    the mode before any other event lands.
+    """
+    plan = plan_verification(run.config)
+    payload = {
+        "run_id": run.run_id,
+        "mode": run.config.mode,
+        "autonomous": _mode_is_autonomous(run.config),
+        "primary_backend": plan.primary_backend,
+        "verifier_backend": plan.verifier_backend,
+        "max_budget": max_budget(run.config),
+        "max_stage_retries": max_stage_retries(run.config),
+        "seed": run.seed,
+        "fast_path": {
+            "lattice": run.lattice_file_path is not None,
+            "beam": run.beam_file_path is not None,
+        },
+        "started_at": _dt.datetime.now(_dt.timezone.utc).isoformat(),
+    }
+    run.push("run_meta", payload)
+    _save_artifact(run, "run_meta.json", payload)
+
+
+def _run_post_confirm(run: Run) -> None:
+    """Run the pipeline chain that starts once ``confirmed_requirements``
+    is set: design → budget → stages → report. Shared between the
+    explicit-prefill path (user or fast-path supplied requirements) and
+    the hpc-mode auto-confirm path (LLM parsed, mode is autonomous so we
+    don't wait for a human Confirm click).
+    """
+    if not _guard_incoming_beam(run):
+        return
+    _populate_typed_objectives(run)
+    if _design_loop(run):
+        _apply_user_objectives(run)
+        if _budget_step(run):
+            _stages_step(run)
+    _report_step(run)
+
+
 def _run_pipeline(run: Run, prefilled: ParsedRequirements | None) -> None:
     error: str | None = None
     try:
-        run.push("started", {"run_id": run.run_id, "prompt": run.prompt})
+        _emit_run_meta(run)
         _save_artifact(run, "prompt.txt", run.prompt)
         # Beam-file fast path: build ParsedRequirements from the file
         # instead of the LLM parser. When the caller also passed
@@ -523,6 +655,17 @@ def _run_pipeline(run: Run, prefilled: ParsedRequirements | None) -> None:
             prefilled = _requirements_from_beam_file(run)
         if prefilled is None:
             _parse_step(run)
+            # In hpc/prod mode there is no human at the terminal to click
+            # Confirm — auto-adopt the LLM's parse and keep running so
+            # the pipeline can complete unattended. In dev/test mode we
+            # stop here and wait for a second /api/start call carrying
+            # the user's confirmed (possibly edited) requirements.
+            if (
+                _mode_is_autonomous(run.config)
+                and run.parsed_requirements is not None
+            ):
+                run.confirmed_requirements = run.parsed_requirements
+                _run_post_confirm(run)
         else:
             run.parsed_requirements = prefilled
             run.confirmed_requirements = prefilled
@@ -545,14 +688,7 @@ def _run_pipeline(run: Run, prefilled: ParsedRequirements | None) -> None:
                 run.push("step", {"step": "step-parser", "status": "done"})
             run.push("section", {"id": "sec-requirements"})
             run.push("requirements", prefilled.model_dump(mode="json"))
-            if not _guard_incoming_beam(run):
-                return
-            _populate_typed_objectives(run)
-            if _design_loop(run):
-                _apply_user_objectives(run)
-                if _budget_step(run):
-                    _stages_step(run)
-            _report_step(run)
+            _run_post_confirm(run)
         run.push("done", {"run_id": run.run_id})
     except Exception as exc:
         error = str(exc)
@@ -667,15 +803,15 @@ def _requirements_from_beam_file(run: Run) -> ParsedRequirements | None:
             {"message": f"failed to ingest beam file {run.beam_file_path!r}: {exc}"},
         )
         return None
-    run.push(
-        "file_ingested",
-        {"kind": "beam", "path": run.beam_file_path, "warnings": []},
-    )
+    beam_name = Path(run.beam_file_path).name
     return ParsedRequirements(
-        goal=f"beam ingested from {Path(run.beam_file_path).name}",
+        goal=(
+            f"Optimize the user-supplied lattice against the ingested beam "
+            f"distribution `{beam_name}`."
+        ),
         incoming=BeamDescription(beam=beam),
         objectives=[run.prompt] if run.prompt else [],
-        notes=NotesBundle(beam=f"from file: {run.beam_file_path}"),
+        notes=NotesBundle(beam=f"Beam file: {run.beam_file_path}"),
     )
 
 
@@ -925,7 +1061,6 @@ def _finalize_run(run: Run, error: str | None) -> None:
     if run.stage_ids:
         summary["stage_ids"] = list(run.stage_ids)
     _save_artifact(run, "result.json", summary)
-    run.push("result_quality", {"status": status, "reason": quality_reason})
 
 
 def _parse_step(run: Run) -> None:
@@ -959,11 +1094,6 @@ def _design_step(run: Run) -> None:
     design = augment_lattice_units(resolved_beam(run.confirmed_requirements), design)
     run.lattice_design = design
     _save_artifact(run, "lattice.json", design.model_dump(mode="json"))
-    if remaining_violations:
-        run.push(
-            "constraint_warning",
-            {"violations": remaining_violations},
-        )
     run.push("step", {"step": "step-planner", "status": "done"})
 
 
@@ -993,16 +1123,6 @@ def _design_from_lattice_file(run: Run) -> bool:
     )
     run.lattice_design = design
     _save_artifact(run, "lattice.json", design.model_dump(mode="json"))
-    run.push(
-        "file_ingested",
-        {
-            "kind": "lattice",
-            "path": run.lattice_file_path,
-            "warnings": parsed.warnings,
-        },
-    )
-    if parsed.warnings:
-        run.push("constraint_warning", {"violations": parsed.warnings})
     # No LLM planner call at all on this path — emit `skipped` (not
     # `running` → `done`) so consumers can grey the section out truthfully.
     run.push(
@@ -1514,13 +1634,34 @@ def _sparse_eval_step(run: Run) -> bool:
     return True
 
 
+_AUTONOMOUS_MODES: frozenset[str] = frozenset({"hpc"})
+
+
+def _mode_is_autonomous(config: RunConfig) -> bool:
+    """True when the pipeline should skip human-in-the-loop gates.
+    RunConfig canonicalises the legacy ``prod`` alias to ``hpc`` at
+    construction time, so this just checks membership in one set.
+    """
+    return config.mode in _AUTONOMOUS_MODES
+
+
 def _mark_downstream_skipped(run: Run) -> None:
     for step in ("step-budget", "step-optimizer", "step-best"):
         run.push("step", {"step": step, "status": "skipped"})
 
 
 def _budget_step(run: Run) -> bool:
-    """Block until the user sets an optimization budget; True to continue."""
+    """Set the optimization budget for the run.
+
+    In ``dev`` / ``test`` mode this blocks on ``/api/set_budget`` so a
+    human at the terminal can review the AI's suggestion. In ``hpc`` /
+    ``prod`` mode the pipeline is unattended (no browser is watching a
+    days-long cluster run), so we auto-adopt the suggested value and
+    emit the same events with ``autonomous: True`` so the frontend can
+    render a read-only "AI chose N" instead of an input field.
+    ``/api/set_budget`` is retained for CLI/API callers that want to
+    override the value in either mode.
+    """
     assert run.confirmed_requirements is not None
     assert run.lattice_design is not None
     if run.simulation_result is None or run.simulation_result.status != "ok":
@@ -1548,10 +1689,11 @@ def _budget_step(run: Run) -> bool:
     cap = max_budget(run.config)
     parsed = run.confirmed_requirements.optimization_budget
     suggested = parsed if parsed is not None else suggest_budget(problem)
-    # Clamp so the UI's default value can't exceed the mode cap — an LLM
-    # that recommends 5000 evaluations in test mode would otherwise
-    # immediately fail /api/set_budget.
+    # Clamp so the suggestion can't exceed the mode cap — an LLM that
+    # recommends 5000 evaluations in test mode would otherwise
+    # immediately fail /api/set_budget or blow past the test budget.
     suggested = min(suggested, cap)
+    autonomous = _mode_is_autonomous(run.config)
     run.push("step", {"step": "step-budget", "status": "running"})
     run.push("section", {"id": "sec-opt-budget"})
     run.push(
@@ -1563,14 +1705,16 @@ def _budget_step(run: Run) -> bool:
             "objective_description": problem.objective_description,
             "max_budget": cap,
             "run_mode": run.config.mode,
+            "autonomous": autonomous,
         },
     )
-    while not run.stop_event.is_set():
-        if run.budget_event.wait(timeout=0.5):
-            break
-    if run.stop_event.is_set():
-        run.push("step", {"step": "step-budget", "status": "error"})
-        return False
+    if not autonomous:
+        while not run.stop_event.is_set():
+            if run.budget_event.wait(timeout=0.5):
+                break
+        if run.stop_event.is_set():
+            run.push("step", {"step": "step-budget", "status": "error"})
+            return False
     if run.budget_value is None:
         run.budget_value = suggested
     run.push("step", {"step": "step-budget", "status": "done"})
@@ -1934,10 +2078,6 @@ def _verification_step(run: Run) -> None:
         )
         run.verification_summary = skipped
         _save_artifact(run, "verification.json", skipped.model_dump(mode="json"))
-        run.push(
-            "verification",
-            {"summary": skipped.model_dump(mode="json"), "plan": plan.model_dump()},
-        )
         return
 
     run.push("step", {"step": "step-verification", "status": "running"})
@@ -1949,10 +2089,6 @@ def _verification_step(run: Run) -> None:
     )
     run.verification_summary = summary
     _save_artifact(run, "verification.json", summary.model_dump(mode="json"))
-    run.push(
-        "verification",
-        {"summary": summary.model_dump(mode="json"), "plan": plan.model_dump()},
-    )
     step_status = "done" if summary.status == "ok" else summary.status
     run.push("step", {"step": "step-verification", "status": step_status})
 
@@ -2009,10 +2145,10 @@ def _emit_best_solution(
     # Hook for V3's autonomous loop: when BO didn't actually improve from the
     # planner seed, mark the run as a candidate for re-planning so the next
     # iteration can either try a topologically different design or widen the
-    # search. V2 surfaces the signal; the indefinite-loop wrapper in V3 acts on it.
+    # search. best_payload.replan_recommended rides on the best_solution SSE
+    # event; the indefinite-loop wrapper in V3 reads it from there.
     if quality_status == "partial":
         best_payload["replan_recommended"] = True
-        run.push("bo_replan_recommended", {"reason": quality_reason})
     _save_artifact(run, "best_solution.json", best_payload)
     run.push("section", {"id": "sec-best-solution"})
     run.push("best_solution", best_payload)

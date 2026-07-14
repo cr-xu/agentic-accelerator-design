@@ -522,9 +522,10 @@ def test_build_deterministic_report_emits_one_stage_report_per_stage_result():
     beta_x = next(m for m in sr.metrics if m.name == "beta_x_out")
     assert beta_x.value == 3.0
     assert beta_x.initial == 3.0  # target
-    # Markdown body carries the ## Stages block.
+    # Markdown body carries the ## Stages block as a table row.
     assert "## Stages" in out.report
     assert "**stage-1**" in out.report
+    assert "| done |" in out.report
 
 
 def test_build_deterministic_report_maps_skipped_stage_result_to_skipped_report():
@@ -554,7 +555,7 @@ def test_build_deterministic_report_maps_skipped_stage_result_to_skipped_report(
     assert sr.status == "skipped"
     assert sr.initial_loss is None
     assert sr.best_loss is None
-    assert "- **stage-1** — skipped" in out.report
+    assert "| **stage-1** | skipped |" in out.report
 
 
 def test_build_deterministic_report_maps_failed_stage_result_to_error_report():
@@ -676,11 +677,11 @@ def test_build_deterministic_report_two_stages_preserves_plan_order():
     assert out.stage_reports[0].best_loss == 0.05
     assert out.stage_reports[1].best_loss == 0.01
     assert out.stage_reports[1].iterations == 18
-    # Both stage lines appear in markdown body in plan order.
+    # Both stage lines appear in markdown body in plan order (table rows).
     lines = out.report.split("\n")
-    stage_lines = [ln for ln in lines if ln.startswith("- **stage-")]
-    assert stage_lines[0].startswith("- **stage-1**")
-    assert stage_lines[1].startswith("- **stage-2**")
+    stage_lines = [ln for ln in lines if ln.startswith("| **stage-")]
+    assert stage_lines[0].startswith("| **stage-1**")
+    assert stage_lines[1].startswith("| **stage-2**")
 
 
 # ---------------------------------------------------------------------------

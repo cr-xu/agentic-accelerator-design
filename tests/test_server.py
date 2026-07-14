@@ -233,6 +233,254 @@ def test_budget_step_skips_when_no_tunable_quads():
     assert _budget_step(run) is False
 
 
+def test_budget_step_is_autonomous_in_hpc_mode():
+    """HPC runs have no human at the terminal, so _budget_step must not
+    block on budget_event — it adopts the suggested value and continues."""
+    run = _make_run()
+    run.config = server_module.RunConfig(mode="prod")  # pre-rename alias
+
+    # Runs synchronously (no thread needed) — a block would hang the test.
+    assert _budget_step(run) is True
+    assert run.budget_value == 20  # suggested for 2-variable problem
+
+
+def test_budget_step_respects_preset_budget_value_in_hpc_mode():
+    """CLI callers can preset budget_value in either mode; hpc mode's
+    autonomous branch must not overwrite it."""
+    run = _make_run()
+    run.config = server_module.RunConfig(mode="prod")
+    run.budget_value = 42
+
+    assert _budget_step(run) is True
+    assert run.budget_value == 42
+
+
+def test_run_meta_event_fires_at_pipeline_start_with_mode_and_backends(
+    tmp_path, monkeypatch
+):
+    """Frontend keys its mode-aware layout off run_meta; it must land as
+    the first event of every run so no other handler races ahead of it."""
+    monkeypatch.setattr(server_module, "_runs_dir", tmp_path)
+
+    def _stop_after_parse(*_a, **_kw):
+        raise RuntimeError("stop-after-parse sentinel")
+
+    monkeypatch.setattr(server_module, "parse_requirements", _stop_after_parse)
+    monkeypatch.setattr(server_module, "resolve_report_llm_config", lambda: None)
+
+    loop = asyncio.new_event_loop()
+    threading.Thread(target=loop.run_forever, daemon=True).start()
+    run = Run(run_id="r-meta", loop=loop, prompt="test")
+
+    server_module._run_pipeline(run, prefilled=None)
+
+    meta_events = [e for e in run._history if e.get("event") == "run_meta"]
+    assert len(meta_events) == 1
+    payload = meta_events[0]["data"]
+    assert payload["mode"] == "dev"
+    assert payload["autonomous"] is False
+    assert payload["primary_backend"] == "cheetah"
+    assert payload["verifier_backend"] == "elegant"
+    assert payload["max_budget"] == 500
+    assert payload["max_stage_retries"] == 2
+    assert payload["fast_path"] == {"lattice": False, "beam": False}
+
+
+def test_hpc_mode_auto_confirms_llm_parsed_requirements(tmp_path, monkeypatch):
+    """In hpc/prod mode there's no human to click Confirm — after the
+    LLM parses, the pipeline must auto-adopt parsed_requirements as
+    confirmed_requirements and run the downstream chain unattended."""
+    monkeypatch.setattr(server_module, "_runs_dir", tmp_path)
+
+    from agentic_accelerator_design.models import (
+        BeamDescription as _BD,
+        BeamInput as _BI,
+        NotesBundle as _NB,
+        ParsedRequirements as _PR,
+        TwissPlane as _TP,
+    )
+
+    parsed = _PR(
+        goal="test",
+        incoming=_BD(
+            beam=_BI(
+                particle="electron",
+                energy_eV=1.0e9,
+                twiss_x=_TP(beta_m=10.0),
+                twiss_y=_TP(beta_m=10.0),
+                emittance_x_normalized_m_rad=1.0e-6,
+                emittance_y_normalized_m_rad=1.0e-6,
+            )
+        ),
+        notes=_NB(),
+    )
+    monkeypatch.setattr(server_module, "parse_requirements", lambda *a, **k: parsed)
+    monkeypatch.setattr(server_module, "resolve_report_llm_config", lambda: None)
+
+    design_loop_calls: list[bool] = []
+
+    def _fake_design_loop(run):
+        design_loop_calls.append(True)
+        return False  # short-circuit downstream
+
+    monkeypatch.setattr(server_module, "_design_loop", _fake_design_loop)
+    monkeypatch.setattr(server_module, "_report_step", lambda run: None)
+
+    loop = asyncio.new_event_loop()
+    threading.Thread(target=loop.run_forever, daemon=True).start()
+    run = Run(run_id="r-autoconfirm", loop=loop, prompt="test")
+    run.config = server_module.RunConfig(mode="prod")
+
+    server_module._run_pipeline(run, prefilled=None)
+
+    # Auto-adopted → confirmed_requirements is set even though no user
+    # clicked Confirm and no /api/start(prefilled=...) call was made.
+    assert run.confirmed_requirements is parsed
+    # Downstream chain kept running — proves the pipeline didn't stop at parse.
+    assert design_loop_calls == [True]
+
+
+def test_dev_mode_stops_after_parse_for_user_confirmation(tmp_path, monkeypatch):
+    """Dev/test mode preserves the human-gated flow: after parse the
+    pipeline stops and waits for /api/start with prefilled requirements.
+    _design_loop must NOT be called on the first pass."""
+    monkeypatch.setattr(server_module, "_runs_dir", tmp_path)
+
+    from agentic_accelerator_design.models import (
+        BeamDescription as _BD,
+        BeamInput as _BI,
+        NotesBundle as _NB,
+        ParsedRequirements as _PR,
+        TwissPlane as _TP,
+    )
+
+    parsed = _PR(
+        goal="test",
+        incoming=_BD(
+            beam=_BI(
+                particle="electron",
+                energy_eV=1.0e9,
+                twiss_x=_TP(beta_m=10.0),
+                twiss_y=_TP(beta_m=10.0),
+                emittance_x_normalized_m_rad=1.0e-6,
+                emittance_y_normalized_m_rad=1.0e-6,
+            )
+        ),
+        notes=_NB(),
+    )
+    monkeypatch.setattr(server_module, "parse_requirements", lambda *a, **k: parsed)
+    monkeypatch.setattr(server_module, "resolve_report_llm_config", lambda: None)
+    monkeypatch.setattr(
+        server_module,
+        "_design_loop",
+        lambda run: (_ for _ in ()).throw(AssertionError("must not run in dev")),
+    )
+
+    loop = asyncio.new_event_loop()
+    threading.Thread(target=loop.run_forever, daemon=True).start()
+    run = Run(run_id="r-dev-gate", loop=loop, prompt="test")
+    # RunConfig defaults to dev.
+
+    server_module._run_pipeline(run, prefilled=None)
+
+    assert run.parsed_requirements is parsed
+    assert run.confirmed_requirements is None  # gate held; awaiting user
+
+
+def test_api_get_mode_returns_current_effective_mode():
+    from agentic_accelerator_design.run_config import clear_current_mode
+    clear_current_mode()
+    client = TestClient(server_module.app)
+    resp = client.get("/api/mode")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["mode"] == "dev"
+    assert set(data["available"]) == {"test", "dev", "hpc"}
+
+
+def test_api_post_mode_switches_the_process_mode():
+    from agentic_accelerator_design.run_config import clear_current_mode, get_current_mode
+    clear_current_mode()
+    client = TestClient(server_module.app)
+    try:
+        resp = client.post("/api/mode", json={"mode": "hpc"})
+        assert resp.status_code == 200
+        assert resp.json()["mode"] == "hpc"
+        assert get_current_mode() == "hpc"
+    finally:
+        clear_current_mode()
+
+
+def test_api_post_mode_accepts_legacy_prod_alias_as_hpc():
+    from agentic_accelerator_design.run_config import clear_current_mode
+    clear_current_mode()
+    client = TestClient(server_module.app)
+    try:
+        resp = client.post("/api/mode", json={"mode": "prod"})
+        assert resp.status_code == 200
+        assert resp.json()["mode"] == "hpc"
+    finally:
+        clear_current_mode()
+
+
+def test_api_post_mode_rejects_unknown_mode():
+    from agentic_accelerator_design.run_config import clear_current_mode
+    clear_current_mode()
+    client = TestClient(server_module.app)
+    try:
+        resp = client.post("/api/mode", json={"mode": "staging"})
+        assert resp.status_code == 400
+        assert "staging" in resp.json()["detail"]
+    finally:
+        clear_current_mode()
+
+
+def test_api_post_mode_rejects_switch_while_run_is_active():
+    """Mid-flight mode change would confuse the pipeline (budget caps
+    key off the mode captured in run_meta at run start), so /api/mode
+    returns 409 if any run's stop_event hasn't fired yet."""
+    from agentic_accelerator_design.run_config import clear_current_mode
+    clear_current_mode()
+    loop = asyncio.new_event_loop()
+    threading.Thread(target=loop.run_forever, daemon=True).start()
+    run = Run(run_id="r-active-mode", loop=loop, prompt="x")
+    server_module.app.state.runs[run.run_id] = run
+    try:
+        client = TestClient(server_module.app)
+        resp = client.post("/api/mode", json={"mode": "hpc"})
+        assert resp.status_code == 409
+        assert "active" in resp.json()["detail"]
+    finally:
+        server_module.app.state.runs.pop(run.run_id, None)
+
+
+def test_budget_pending_payload_carries_autonomous_flag():
+    """Frontend needs to know whether to render the budget card as a
+    read-only display (hpc) or an input the user must submit (dev/test)."""
+    dev_run = _make_run()  # default dev mode
+    dev_events: list[dict] = []
+    dev_run.push = lambda e, p: dev_events.append({"event": e, "payload": p})
+
+    def dev_worker():
+        _budget_step(dev_run)
+
+    t = threading.Thread(target=dev_worker)
+    t.start()
+    dev_run.budget_event.set()  # unblock the dev-mode gate
+    t.join(timeout=2.0)
+    pending = next(e for e in dev_events if e["event"] == "budget_pending")
+    assert pending["payload"]["autonomous"] is False
+
+    hpc_run = _make_run()
+    hpc_run.config = server_module.RunConfig(mode="prod")
+    hpc_events: list[dict] = []
+    hpc_run.push = lambda e, p: hpc_events.append({"event": e, "payload": p})
+
+    _budget_step(hpc_run)  # no blocking, no thread
+    pending = next(e for e in hpc_events if e["event"] == "budget_pending")
+    assert pending["payload"]["autonomous"] is True
+
+
 def test_evaluate_run_quality_returns_partial_when_bo_did_not_improve():
     """The exact V2 ship-blocker: BO converges but improvement is 0% so the
     seed wins. Old logic said 'ok'; honest logic says 'partial'."""
@@ -1171,11 +1419,11 @@ def test_verification_step_runs_by_default_in_dev_mode(monkeypatch, tmp_path):
     reason="elegant / soliday.sdds not available in this env",
 )
 def test_verification_step_runs_in_prod_mode(monkeypatch, tmp_path):
-    """prod mode also defaults to verification on."""
-    monkeypatch.setenv("AAD_RUN_MODE", "prod")
+    """hpc mode (renamed from prod) also defaults to verification on."""
+    monkeypatch.setenv("AAD_RUN_MODE", "hpc")
     monkeypatch.setattr(server_module, "_runs_dir", tmp_path)
     run = _make_run()
-    assert run.config.mode == "prod"
+    assert run.config.mode == "hpc"
     result = OptimizationResult(
         status="ok",
         initial_loss=10.0,

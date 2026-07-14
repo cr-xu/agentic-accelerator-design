@@ -61,20 +61,32 @@ def parse_lte(text: str) -> ParsedLte:
             used_beamline = _parse_use_directive(line)
             continue
 
+        # Definition-name pattern: either a bare identifier (\w+) or a
+        # quoted string ("NAME" / 'NAME'). Real Elegant decks quote names
+        # that contain namespace separators like `:` (e.g. "LTS:Q1"),
+        # which the bare-identifier regex used to skip as unrecognized,
+        # producing "unresolved element" errors downstream.
+        _DEF_NAME = r'(?:"([^"]+)"|\'([^\']+)\'|(\w+))'
+
         line_match = re.match(
-            r"^(\w+)\s*:\s*LINE\s*=\s*\((.*)\)\s*$", line, re.IGNORECASE
+            rf"^{_DEF_NAME}\s*:\s*LINE\s*=\s*\((.*)\)\s*$",
+            line,
+            re.IGNORECASE,
         )
         if line_match:
-            name_upper = line_match.group(1).upper()
-            beamline_defs[name_upper] = _parse_line_body(line_match.group(2))
+            original_name = line_match.group(1) or line_match.group(2) or line_match.group(3)
+            name_upper = original_name.upper()
+            beamline_defs[name_upper] = _parse_line_body(line_match.group(4))
             beamline_order.append(name_upper)
             continue
 
-        elem_match = re.match(r"^(\w+)\s*:\s*(\w+)\s*(?:,(.*))?$", line)
+        elem_match = re.match(
+            rf"^{_DEF_NAME}\s*:\s*(\w+)\s*(?:,(.*))?$", line
+        )
         if elem_match:
-            original_name = elem_match.group(1)
-            elegant_type = elem_match.group(2).upper()
-            params_text = elem_match.group(3) or ""
+            original_name = elem_match.group(1) or elem_match.group(2) or elem_match.group(3)
+            elegant_type = elem_match.group(4).upper()
+            params_text = elem_match.group(5) or ""
             params = _parse_kv_pairs(params_text)
             element_defs[original_name.upper()] = (
                 elegant_type,
@@ -288,7 +300,9 @@ def _split_top_level(text: str, sep: str) -> list[str]:
 
 
 def _parse_line_body(body: str) -> list[tuple[str, bool]]:
-    """Parse a `LINE=(a, -b, subline)` body into [(name_upper, reversed), ...]."""
+    """Parse a `LINE=(a, -b, "subline")` body into [(name_upper, reversed), ...].
+    Element and subline names may be quoted; quotes are stripped before
+    the caller's uppercase lookup so `"QF"` and `QF` collide correctly."""
     tokens: list[tuple[str, bool]] = []
     for raw in _split_top_level(body, ","):
         tok = raw.strip()
@@ -297,6 +311,10 @@ def _parse_line_body(body: str) -> list[tuple[str, bool]]:
         is_reversed = tok.startswith("-")
         if is_reversed:
             tok = tok[1:].strip()
+        # Strip surrounding quotes (single or double) so quoted refs
+        # match the unquoted definitions in element_defs / beamline_defs.
+        if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'"):
+            tok = tok[1:-1]
         tokens.append((tok.upper(), is_reversed))
     return tokens
 
@@ -326,13 +344,20 @@ def _flatten_beamline(
 
 
 def _parse_use_directive(line: str) -> str:
-    """Accept `USE, xxxx`, `USE = xxxx`, and `USE xxxx` forms."""
-    m = re.match(r"^USE\s*[,=]\s*(\w+)", line, re.IGNORECASE)
+    """Accept `USE, xxxx`, `USE = xxxx`, `USE xxxx`, and any of those with
+    the beamline name quoted (`USE,"NAME"`). Elegant lets the name be
+    quoted; the parser used to reject that with `malformed USE directive`.
+    Quotes are stripped before return so the caller's uppercase lookup
+    against beamline_defs matches.
+    """
+    # Match: USE [,|=| ] optional-quote NAME optional-quote
+    m = re.match(
+        r'^USE\s*(?:[,=]\s*|\s+)("([^"]+)"|\'([^\']+)\'|(\w+))\s*$',
+        line,
+        re.IGNORECASE,
+    )
     if m:
-        return m.group(1)
-    m = re.match(r"^USE\s+(\w+)", line, re.IGNORECASE)
-    if m:
-        return m.group(1)
+        return m.group(2) or m.group(3) or m.group(4)
     raise LteParseError(f"malformed USE directive: {line!r}")
 
 

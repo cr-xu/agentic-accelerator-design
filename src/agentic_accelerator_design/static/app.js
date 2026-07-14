@@ -1,5 +1,7 @@
 const state = {
   runId: null,
+  runMeta: null,     // {mode, autonomous, primary_backend, ...} — first event of every run
+  runStartedAt: null, // wall-clock ms at connect time — feeds the activity time chip + run header elapsed
   sseSource: null,
   lastPrompt: '',
   lastLattice: null,
@@ -20,12 +22,27 @@ const state = {
   // (no stage_ids) leave this empty and sec-stages stays hidden.
   stages: {},
   stageOrder: [],
+  // Fast-path upload paths — set by wireUploadInput handlers after
+  // /api/upload returns; threaded into StartRequest by startRun.
+  uploadedLatticePath: null,
+  uploadedBeamPath: null,
 };
 
 const STEPS = [
   'step-prompt', 'step-parser',
   'step-planner', 'step-preeval', 'step-budget', 'step-optimizer', 'step-best', 'step-reporter',
 ];
+
+const STEP_LABELS = {
+  'step-prompt':    'Prompt',
+  'step-parser':    'Requirements',
+  'step-planner':   'Design',
+  'step-preeval':   'Pre-eval',
+  'step-budget':    'Budget',
+  'step-optimizer': 'Optimize',
+  'step-best':      'Best',
+  'step-reporter':  'Report',
+};
 
 const STEP_TO_SECTION = {
   'step-prompt':    'sec-prompt',
@@ -60,8 +77,12 @@ function stepReset(id)   { _stepClass(id, ''); }
 
 function _stepClass(id, cls) {
   const el = document.getElementById(id);
-  if (!el) return;
-  el.className = 'pipe-step' + (cls ? ' ' + cls : '');
+  if (el) el.className = 'pipe-step' + (cls ? ' ' + cls : '');
+  // Mirror onto the left-rail tree row so the vertical stepper stays in
+  // sync with the horizontal pipeline bar. C4 added the tree; the mirror
+  // is intentionally additive so existing pipe-step handling is unchanged.
+  const twin = document.querySelector(`.tree-step[data-step-id="${id}"]`);
+  if (twin) twin.className = 'tree-step' + (cls ? ' ' + cls : '');
 }
 
 // Fast-path: the server bypassed this step because the user supplied its
@@ -100,72 +121,42 @@ function markStepSkipped(step, payload) {
   if (actions) actions.classList.add('hidden');
 }
 
-const THINKING_VERBS = [
-  'Thinking', 'Pondering', 'Cogitating', 'Reasoning', 'Reflecting',
-  'Considering', 'Brainstorming', 'Computing', 'Deliberating', 'Musing',
-  'Contemplating', 'Analyzing', 'Evaluating', 'Processing', 'Mulling',
-  'Crunching', 'Tracking beams', 'Tuning quads', 'Solving Twiss',
-];
-
 const STEP_TO_BODY = {
   'step-parser':   'requirements-body',
   'step-preeval':  'preeval-body',
   'step-reporter': 'results-body',
 };
 
-let _thinkingInterval = null;
-
 function showThinkingFor(step) {
-  // Signal LLM activity on the pipeline pill: append a spinning circle
-  // and a rotating verb so the user can see the step is working. The
-  // corresponding section stays hidden until real data arrives so
-  // sec-requirements / sec-results don't flash blank.
+  // Signal LLM activity on the pipeline pill by toggling a class that
+  // triggers a subtle pulsing animation on the pill's border. Kept
+  // width-neutral on purpose — an earlier design appended a spinner +
+  // rotating verb inside the pill, which widened the pill enough to
+  // cover the step name on narrower layouts.
   const pill = document.getElementById(step);
-  if (!pill) return;
-  pill.classList.add('thinking');
-  if (pill.querySelector('.pipe-thinking')) return;
-  const indicator = document.createElement('span');
-  indicator.className = 'pipe-thinking';
-  indicator.innerHTML =
-    '<span class="spinner"></span><span class="thinking-word">Thinking</span>…';
-  pill.appendChild(indicator);
-  _cycleThinkingWord();
-  if (!_thinkingInterval) _thinkingInterval = setInterval(_cycleThinkingWord, 2500);
+  if (pill) pill.classList.add('thinking');
+  const twin = document.querySelector(`.tree-step[data-step-id="${step}"]`);
+  if (twin) twin.classList.add('thinking');
 }
 
 function clearThinkingPlaceholders(step) {
-  // Strip the pill-level indicator (spinner + word). Also sweep any
-  // legacy in-body .thinking-placeholder spinners in case anything else
-  // still injects them, so a leftover doesn't linger.
+  // Strip the pill's thinking class, plus sweep any legacy in-body
+  // .thinking-placeholder spinners in case anything else still injects
+  // them (defensive — nothing does today).
   if (step) {
     const pill = document.getElementById(step);
-    if (pill) {
-      pill.classList.remove('thinking');
-      pill.querySelectorAll('.pipe-thinking').forEach(el => el.remove());
-    }
+    if (pill) pill.classList.remove('thinking');
+    const twin = document.querySelector(`.tree-step[data-step-id="${step}"]`);
+    if (twin) twin.classList.remove('thinking');
     const bodyId = STEP_TO_BODY[step];
     const body = bodyId ? document.getElementById(bodyId) : null;
     if (body) body.querySelectorAll('.thinking-placeholder').forEach(el => el.remove());
   } else {
-    document.querySelectorAll('.pipe-step.thinking').forEach(el => {
+    document.querySelectorAll('.pipe-step.thinking, .tree-step.thinking').forEach(el => {
       el.classList.remove('thinking');
-      el.querySelectorAll('.pipe-thinking').forEach(x => x.remove());
     });
     document.querySelectorAll('.thinking-placeholder').forEach(el => el.remove());
   }
-  if (
-    _thinkingInterval &&
-    !document.querySelector('.pipe-thinking') &&
-    !document.querySelector('.thinking-placeholder')
-  ) {
-    clearInterval(_thinkingInterval);
-    _thinkingInterval = null;
-  }
-}
-
-function _cycleThinkingWord() {
-  const verb = THINKING_VERBS[Math.floor(Math.random() * THINKING_VERBS.length)];
-  document.querySelectorAll('.thinking-word').forEach(el => el.textContent = verb);
 }
 
 function showError(msg) {
@@ -175,6 +166,589 @@ function showError(msg) {
 
 function clearError() {
   document.getElementById('error-banner').classList.add('hidden');
+}
+
+// -----------------------------------------------------------------------
+// Right-rail activity feed
+// -----------------------------------------------------------------------
+// Every SSE handler that produces user-visible activity calls pushActivity
+// with a short human sentence in agent voice ("Judge decided to retry
+// stage-2 — β_x still 4.2 m"). The feed is capped at ACTIVITY_MAX rows
+// with FIFO eviction so a week-long run doesn't grow the DOM without
+// bound; full history stays queryable via /api/run/{id}.
+// -----------------------------------------------------------------------
+// SSE reconnection + active-run persistence
+// -----------------------------------------------------------------------
+// A key HPC requirement: runs can span days or weeks. The user closes
+// the browser, reopens it a week later, and expects to see the run
+// still in progress. Two mechanisms:
+//   1. localStorage stashes the active run id, so page load can auto-
+//      reconnect to it.
+//   2. On EventSource error, retry with exponential backoff instead of
+//      declaring the run dead. Server-side Run.subscribe() replays the
+//      full event history on reconnect, so every handler re-fires and
+//      state re-derives deterministically.
+
+const ACTIVE_RUN_LOCAL_KEY = 'aad.activeRunId';
+const RECONNECT_DELAYS = [1000, 2000, 4000, 8000, 16000, 30000];
+const MAX_RECONNECT_ATTEMPTS = 15;
+const HEARTBEAT_STALL_MS = 45_000;
+let _reconnectAttempt = 0;
+let _reconnectTimer = null;
+let _heartbeatStallTimer = null;
+
+function _rememberActiveRun(runId) {
+  try { localStorage.setItem(ACTIVE_RUN_LOCAL_KEY, runId); } catch { /* private mode */ }
+}
+function _forgetActiveRun() {
+  try { localStorage.removeItem(ACTIVE_RUN_LOCAL_KEY); } catch { /* private mode */ }
+}
+function _readActiveRun() {
+  try { return localStorage.getItem(ACTIVE_RUN_LOCAL_KEY); } catch { return null; }
+}
+
+function _resetReconnectState() {
+  _reconnectAttempt = 0;
+  if (_reconnectTimer) { clearTimeout(_reconnectTimer); _reconnectTimer = null; }
+  if (_heartbeatStallTimer) { clearTimeout(_heartbeatStallTimer); _heartbeatStallTimer = null; }
+}
+
+function _armHeartbeatStallWatcher() {
+  // A stalled socket doesn't always trigger onerror — the server keeps
+  // sending heartbeats every 15s IFF the SSE queue is idle. During a
+  // busy optimization phase, optimization_iter events fire so fast that
+  // the server-side heartbeat comment never gets a slot, so the client
+  // sees no heartbeat for the whole optimization. To avoid a false
+  // positive here, EVERY incoming event bumps this watcher via
+  // _bumpAlive() below, not just heartbeats. If nothing at all comes
+  // in for >45s, the socket really is wedged and we force-reconnect.
+  if (_heartbeatStallTimer) clearTimeout(_heartbeatStallTimer);
+  _heartbeatStallTimer = setTimeout(() => {
+    if (!state.runId) return;
+    pushActivity({ level: 'warn', text: 'Connection stalled — forcing reconnect.' });
+    if (state.sseSource) {
+      state.sseSource.close();
+      state.sseSource = null;
+    }
+    _scheduleReconnect(state.runId);
+  }, HEARTBEAT_STALL_MS);
+}
+
+// Cheap alias — called from every high-frequency handler so a run that
+// emits events every 100 ms doesn't accidentally look stalled.
+function _bumpAlive() {
+  setConnectionPill('connected');
+  _armHeartbeatStallWatcher();
+}
+
+function _scheduleReconnect(runId) {
+  if (_reconnectAttempt >= MAX_RECONNECT_ATTEMPTS) {
+    setConnectionPill('disconnected');
+    showError('Connection to server lost. Reload the page to try again.');
+    pushActivity({ level: 'error', text: `Gave up reconnecting after ${MAX_RECONNECT_ATTEMPTS} attempts.` });
+    onPipelineEnd();
+    return;
+  }
+  const delay = RECONNECT_DELAYS[Math.min(_reconnectAttempt, RECONNECT_DELAYS.length - 1)];
+  _reconnectAttempt += 1;
+  setConnectionPill('reconnecting');
+  pushActivity({
+    level: 'warn',
+    text: `Reconnecting… (attempt ${_reconnectAttempt} of ${MAX_RECONNECT_ATTEMPTS}, in ${Math.round(delay / 1000)}s).`,
+  });
+  _reconnectTimer = setTimeout(() => {
+    if (state.runId !== runId) return; // user started a different run
+    connectSSE(runId);
+  }, delay);
+}
+
+const ACTIVITY_MAX = 200;
+const ACTIVITY_LEVEL_ICON = {
+  agent:    '🤖',
+  thinking: '💭',
+  ok:       '✓',
+  warn:     '!',
+  error:    '✕',
+  info:     '·',
+};
+
+function _fmtActivityTime(elapsedMs) {
+  if (elapsedMs == null || !Number.isFinite(elapsedMs)) return '';
+  const s = Math.floor(elapsedMs / 1000);
+  if (s < 60)  return `${s}s`;
+  const m = Math.floor(s / 60);
+  const rs = s % 60;
+  if (m < 60)  return `${m}m ${rs.toString().padStart(2, '0')}s`;
+  const h = Math.floor(m / 60);
+  const rm = m % 60;
+  if (h < 24)  return `${h}h ${rm.toString().padStart(2, '0')}m`;
+  const d = Math.floor(h / 24);
+  const rh = h % 24;
+  return `${d}d ${rh}h`;
+}
+
+function pushActivity({ level, text, sectionId, stageId, title }) {
+  const feed = document.getElementById('activity-feed');
+  if (!feed) return;
+  const empty = document.getElementById('activity-empty');
+  if (empty) empty.classList.add('hidden');
+  const startedAt = state.runStartedAt || Date.now();
+  const elapsed = Date.now() - startedAt;
+  const li = document.createElement('li');
+  li.className = `activity-row activity-level-${level || 'info'}`;
+  if (title) li.title = title;
+  const time = document.createElement('span');
+  time.className = 'activity-time';
+  time.textContent = _fmtActivityTime(elapsed);
+  const icon = document.createElement('span');
+  icon.className = 'activity-icon';
+  icon.textContent = ACTIVITY_LEVEL_ICON[level] || ACTIVITY_LEVEL_ICON.info;
+  const msg = document.createElement('span');
+  msg.className = 'activity-text';
+  msg.textContent = text;
+  li.appendChild(time);
+  li.appendChild(icon);
+  li.appendChild(msg);
+  const targetId = stageId
+    ? `stage:${stageId}`
+    : sectionId;
+  if (sectionId || stageId) {
+    li.tabIndex = 0;
+    li.style.cursor = 'pointer';
+    const jump = () => {
+      if (stageId) scrollToStage(stageId);
+      else if (sectionId) {
+        const sec = document.getElementById(sectionId);
+        if (sec && sec.classList.contains('visible')) sec.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    };
+    li.addEventListener('click', jump);
+    li.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); jump(); }
+    });
+    li.dataset.target = targetId;
+  }
+  feed.insertBefore(li, feed.firstChild);
+  while (feed.childElementCount > ACTIVITY_MAX) {
+    feed.removeChild(feed.lastElementChild);
+  }
+}
+
+function resetActivityFeed() {
+  const feed = document.getElementById('activity-feed');
+  if (feed) feed.innerHTML = '';
+  const empty = document.getElementById('activity-empty');
+  if (empty) empty.classList.remove('hidden');
+}
+
+// -----------------------------------------------------------------------
+// Run header pill strip
+// -----------------------------------------------------------------------
+// The strip appears under the pipeline bar once run_meta lands, showing
+// mode + backend + elapsed time + heartbeat + SSE connection state. The
+// elapsed timer scales from mm:ss up to weeks and months so HPC runs
+// that go for days remain legible instead of overflowing an mm:ss field.
+
+let _elapsedInterval = null;
+let _heartbeatTimeout = null;
+const HEARTBEAT_AMBER_MS = 25_000;
+
+function formatElapsed(ms) {
+  if (ms == null || !Number.isFinite(ms)) return '00:00';
+  const s = Math.max(0, Math.floor(ms / 1000));
+  if (s < 3600) {
+    const m = Math.floor(s / 60);
+    const rs = s % 60;
+    return `${m.toString().padStart(2, '0')}:${rs.toString().padStart(2, '0')}`;
+  }
+  if (s < 86_400) {
+    const h = Math.floor(s / 3600);
+    const rm = Math.floor((s % 3600) / 60);
+    return `${h.toString().padStart(2, '0')}:${rm.toString().padStart(2, '0')}`;
+  }
+  const d = Math.floor(s / 86_400);
+  if (d < 7) {
+    const rh = Math.floor((s % 86_400) / 3600);
+    return `${d}d ${rh}h`;
+  }
+  const w = Math.floor(d / 7);
+  if (d < 30) {
+    const rd = d % 7;
+    return `${w}w ${rd}d`;
+  }
+  const mo = Math.floor(d / 30);
+  return `${mo}mo`;
+}
+
+function _setPillText(id, text) {
+  const el = document.getElementById(id);
+  if (el) el.textContent = text;
+}
+
+function _showPill(id) {
+  const el = document.getElementById(id);
+  if (el) el.hidden = false;
+}
+
+function renderRunHeaderStrip() {
+  const strip = document.getElementById('run-header-strip');
+  const meta = state.runMeta;
+  if (!strip || !meta) return;
+  strip.hidden = false;
+  // Autonomy is per-run — actively HIDE the pill when the current run
+  // isn't autonomous, otherwise a prior hpc run leaves it stuck on.
+  const autonomyPill = document.getElementById('run-pill-autonomy');
+  if (autonomyPill) autonomyPill.hidden = !meta.autonomous;
+  _setPillText('run-pill-mode-value', meta.mode || '—');
+  _showPill('run-pill-mode');
+  const backendText = meta.primary_backend
+    ? (meta.verifier_backend && meta.verifier_backend !== meta.primary_backend
+        ? `${meta.primary_backend} → ${meta.verifier_backend}`
+        : meta.primary_backend)
+    : '—';
+  _setPillText('run-pill-backend-value', backendText);
+  _showPill('run-pill-backend');
+  _showPill('run-pill-elapsed');
+  _showPill('run-pill-heartbeat');
+  _showPill('run-pill-connection');
+  // Fast-path source chips inside the strip (only when at least one is set).
+  // Reuse `strip` declared at the top of this fn — a second `const strip`
+  // here was the C11 regression that killed every button (whole app.js
+  // failed to parse). Left this comment as a landmine flag.
+  if (strip && meta.fast_path) {
+    strip.querySelectorAll('.run-pill-fp').forEach(el => el.remove());
+    if (meta.fast_path.lattice) {
+      const p = document.createElement('span');
+      p.className = 'run-pill run-pill-fp run-pill-fp-lattice';
+      p.textContent = 'lattice from file';
+      strip.appendChild(p);
+    }
+    if (meta.fast_path.beam) {
+      const p = document.createElement('span');
+      p.className = 'run-pill run-pill-fp run-pill-fp-beam';
+      p.textContent = 'beam from file';
+      strip.appendChild(p);
+    }
+  }
+  updateElapsedNow();
+  startElapsedTicker();
+  setConnectionPill('connecting');
+}
+
+function updateElapsedNow() {
+  if (!state.runStartedAt) return;
+  const startedAt = state.runMeta && state.runMeta.started_at
+    ? Date.parse(state.runMeta.started_at)
+    : state.runStartedAt;
+  const anchor = Number.isFinite(startedAt) ? startedAt : state.runStartedAt;
+  _setPillText('run-pill-elapsed-value', formatElapsed(Date.now() - anchor));
+}
+
+function startElapsedTicker() {
+  stopElapsedTicker();
+  _elapsedInterval = setInterval(updateElapsedNow, 1000);
+}
+
+function stopElapsedTicker() {
+  if (_elapsedInterval) {
+    clearInterval(_elapsedInterval);
+    _elapsedInterval = null;
+  }
+}
+
+function setConnectionPill(stateName) {
+  // stateName ∈ {'connecting', 'connected', 'reconnecting', 'disconnected'}
+  const pill = document.getElementById('run-pill-connection');
+  const value = document.getElementById('run-pill-connection-value');
+  if (!pill || !value) return;
+  pill.dataset.state = stateName;
+  value.textContent = stateName;
+}
+
+function pulseHeartbeatPill() {
+  const pill = document.getElementById('run-pill-heartbeat');
+  if (!pill) return;
+  pill.classList.remove('is-amber');
+  pill.classList.add('pulse');
+  // The animation is short — remove the class after one cycle so the
+  // NEXT heartbeat re-triggers it cleanly instead of leaving the pill
+  // in a permanently-pulsing state.
+  setTimeout(() => pill.classList.remove('pulse'), 500);
+  if (_heartbeatTimeout) clearTimeout(_heartbeatTimeout);
+  _heartbeatTimeout = setTimeout(() => {
+    pill.classList.add('is-amber');
+  }, HEARTBEAT_AMBER_MS);
+}
+
+function hideRunHeaderStrip() {
+  const strip = document.getElementById('run-header-strip');
+  if (strip) strip.hidden = true;
+  ['run-pill-autonomy','run-pill-mode','run-pill-backend','run-pill-elapsed','run-pill-heartbeat','run-pill-connection']
+    .forEach(id => { const el = document.getElementById(id); if (el) el.hidden = true; });
+  stopElapsedTicker();
+  if (_heartbeatTimeout) { clearTimeout(_heartbeatTimeout); _heartbeatTimeout = null; }
+}
+
+// -----------------------------------------------------------------------
+// Header mode picker (dev / test / hpc)
+// -----------------------------------------------------------------------
+// The mode is a PROCESS-wide toggle: switching it here changes what
+// happens on the NEXT /api/start (budget cap, retry cap, autonomy).
+// hpc is confirmed via a modal since it uncorks the 100 000 budget cap
+// and disables the human-in-the-loop gates — that's meant for cluster
+// runs, not accidental local clicks.
+
+let _currentMode = 'dev';
+const MODE_LOCAL_KEY = 'aad.currentMode';
+
+async function initModePicker() {
+  const btn = document.getElementById('mode-picker-button');
+  const pop = document.getElementById('mode-picker-popover');
+  if (!btn || !pop) return;
+  try {
+    const res = await fetch('/api/mode');
+    if (res.ok) {
+      const data = await res.json();
+      _setModeUI(data.mode || 'dev');
+    }
+  } catch { /* server unreachable — leave the pill at its default */ }
+  btn.addEventListener('click', () => {
+    const expanded = btn.getAttribute('aria-expanded') === 'true';
+    btn.setAttribute('aria-expanded', String(!expanded));
+    pop.hidden = expanded;
+  });
+  document.addEventListener('click', (e) => {
+    if (!btn.contains(e.target) && !pop.contains(e.target)) {
+      btn.setAttribute('aria-expanded', 'false');
+      pop.hidden = true;
+    }
+  });
+  pop.querySelectorAll('.mode-option').forEach(opt => {
+    opt.addEventListener('click', () => selectMode(opt.dataset.mode));
+  });
+}
+
+function _setModeUI(mode) {
+  _currentMode = mode;
+  const value = document.getElementById('mode-picker-value');
+  if (value) value.textContent = mode;
+  const picker = document.getElementById('mode-picker');
+  if (picker) picker.dataset.mode = mode;
+  document.querySelectorAll('.mode-option').forEach(opt => {
+    opt.classList.toggle('active', opt.dataset.mode === mode);
+  });
+  try { localStorage.setItem(MODE_LOCAL_KEY, mode); } catch { /* private mode */ }
+}
+
+// -----------------------------------------------------------------------
+// VOCS override + fast-path source badges
+// -----------------------------------------------------------------------
+// The VocsOverride schema (models.py) lets the user pin the exact
+// tunable variables + objectives instead of having the LLM planner
+// derive them. Empty variables + empty objectives ⇒ no override.
+
+function _addVocsVariableRow(row = { name: '', lower: '', upper: '', initial: '' }) {
+  const tbody = document.getElementById('vocs-var-tbody');
+  const empty = document.getElementById('vocs-var-empty');
+  if (!tbody) return;
+  const tr = document.createElement('tr');
+  tr.className = 'vocs-var-row';
+  tr.innerHTML = `
+    <td><input type="text" class="vocs-var-name" placeholder="QF.k1_1_per_m2" value="${esc(row.name)}"></td>
+    <td><input type="number" step="any" class="vocs-var-lower" placeholder="-2" value="${row.lower ?? ''}"></td>
+    <td><input type="number" step="any" class="vocs-var-upper" placeholder="2" value="${row.upper ?? ''}"></td>
+    <td><input type="number" step="any" class="vocs-var-initial" placeholder="(auto)" value="${row.initial ?? ''}"></td>
+    <td><button type="button" class="vocs-remove" aria-label="Remove variable">✕</button></td>
+  `;
+  tr.querySelector('.vocs-remove').addEventListener('click', () => {
+    tr.remove();
+    if (!tbody.children.length && empty) empty.hidden = false;
+  });
+  tbody.appendChild(tr);
+  if (empty) empty.hidden = true;
+}
+
+function _addVocsObjectiveRow(text = '') {
+  const list = document.getElementById('vocs-obj-list');
+  const empty = document.getElementById('vocs-obj-empty');
+  if (!list) return;
+  const li = document.createElement('li');
+  li.className = 'vocs-obj-row';
+  li.innerHTML = `
+    <input type="text" class="vocs-obj-text" placeholder="e.g. match beta_x = 3.0 m" value="${esc(text)}">
+    <button type="button" class="vocs-remove" aria-label="Remove objective">✕</button>
+  `;
+  li.querySelector('.vocs-remove').addEventListener('click', () => {
+    li.remove();
+    if (!list.children.length && empty) empty.hidden = false;
+  });
+  list.appendChild(li);
+  if (empty) empty.hidden = true;
+}
+
+function initVocsOverride() {
+  const addVar = document.getElementById('vocs-add-var');
+  const addObj = document.getElementById('vocs-add-obj');
+  if (addVar) addVar.addEventListener('click', () => _addVocsVariableRow());
+  if (addObj) addObj.addEventListener('click', () => _addVocsObjectiveRow());
+}
+
+function collectVocsOverride() {
+  const variables = {};
+  document.querySelectorAll('#vocs-var-tbody .vocs-var-row').forEach(tr => {
+    const name = tr.querySelector('.vocs-var-name').value.trim();
+    if (!name) return;
+    const lower = parseFloat(tr.querySelector('.vocs-var-lower').value);
+    const upper = parseFloat(tr.querySelector('.vocs-var-upper').value);
+    const initialRaw = tr.querySelector('.vocs-var-initial').value.trim();
+    if (!Number.isFinite(lower) || !Number.isFinite(upper)) return;
+    const entry = { lower, upper };
+    if (initialRaw !== '') {
+      const initial = parseFloat(initialRaw);
+      if (Number.isFinite(initial)) entry.initial = initial;
+    }
+    variables[name] = entry;
+  });
+  const objectives = [];
+  document.querySelectorAll('#vocs-obj-list .vocs-obj-row .vocs-obj-text').forEach(inp => {
+    const v = inp.value.trim();
+    if (v) objectives.push(v);
+  });
+  if (!Object.keys(variables).length && !objectives.length) return null;
+  return { variables, objectives };
+}
+
+function renderFastPathPreview() {
+  const el = document.getElementById('fast-path-preview');
+  if (!el) return;
+  const hasLattice = Boolean(state.uploadedLatticePath);
+  const hasBeam = Boolean(state.uploadedBeamPath);
+  if (!hasLattice && !hasBeam) {
+    el.hidden = true;
+    el.innerHTML = '';
+    return;
+  }
+  const chips = [];
+  if (hasLattice) chips.push(`<span class="fast-path-chip fast-path-chip-lattice">Lattice from file</span>`);
+  if (hasBeam) chips.push(`<span class="fast-path-chip fast-path-chip-beam">Beam from file</span>`);
+  if (hasLattice && hasBeam) chips.push(`<span class="fast-path-chip fast-path-chip-full">Full fast path — no LLM</span>`);
+  el.innerHTML = chips.join('');
+  el.hidden = false;
+}
+
+// -----------------------------------------------------------------------
+// Long-run polish (C14)
+// -----------------------------------------------------------------------
+// The user can walk away for hours or days; these helpers keep the tab
+// useful when hidden and legible when returned to.
+
+const DEFAULT_TITLE = 'Agentic Accelerator Design';
+const ITERATION_HARD_CAP = 5000;
+
+function updateTabTitle() {
+  if (state.runId && state.runStartedAt) {
+    const elapsed = formatElapsed(Date.now() - state.runStartedAt);
+    document.title = `⏱ ${elapsed} · ${DEFAULT_TITLE}`;
+  } else if (document.title.startsWith('✓') || document.title.startsWith('!')) {
+    // Leave the terminal marker until the user starts a new run.
+  } else {
+    document.title = DEFAULT_TITLE;
+  }
+}
+
+function markTabTitleTerminal(status /* 'done' | 'error' */) {
+  const label = status === 'done' ? '✓ Done' : '! Error';
+  document.title = `${label} · ${DEFAULT_TITLE}`;
+}
+
+function _requestNotifyPermission() {
+  if (typeof Notification === 'undefined') return;
+  if (Notification.permission === 'default') {
+    try { Notification.requestPermission(); } catch { /* Safari sync-throw */ }
+  }
+}
+
+function notifyIfHidden(title, body) {
+  if (typeof Notification === 'undefined') return;
+  if (document.visibilityState === 'visible') return;
+  if (Notification.permission !== 'granted') return;
+  try { new Notification(title, { body }); } catch { /* platform */ }
+}
+
+// Cap the in-memory iteration arrays so a 30-day HPC run can't OOM the
+// tab. Past the cap we decimate — keep every (N/cap)th entry — which
+// preserves the shape of the loss curve while bounding memory.
+function _capIterations(arr, cap = ITERATION_HARD_CAP) {
+  if (arr.length <= cap) return arr;
+  const stride = Math.ceil(arr.length / cap);
+  const out = [];
+  for (let i = 0; i < arr.length; i += stride) out.push(arr[i]);
+  // Always keep the most recent point so the tail of the curve is real.
+  if (out[out.length - 1] !== arr[arr.length - 1]) out.push(arr[arr.length - 1]);
+  return out;
+}
+
+// Wall-clock ticker for the tab title.
+let _tabTitleInterval = null;
+function startTabTitleTicker() {
+  if (_tabTitleInterval) clearInterval(_tabTitleInterval);
+  _tabTitleInterval = setInterval(updateTabTitle, 1000);
+}
+function stopTabTitleTicker() {
+  if (_tabTitleInterval) { clearInterval(_tabTitleInterval); _tabTitleInterval = null; }
+}
+
+// Idle-tab throttling: while the tab is hidden, stop the once-a-second
+// elapsed timer (the user can't see it anyway); on visibility restore,
+// update once immediately so the pill isn't stale for a beat.
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') {
+    stopElapsedTicker();
+    stopTabTitleTicker();
+  } else if (state.runId) {
+    updateElapsedNow();
+    updateTabTitle();
+    startElapsedTicker();
+    startTabTitleTicker();
+  }
+});
+
+async function selectMode(mode) {
+  if (!mode || mode === _currentMode) {
+    // Close the popover on repeated click anyway.
+    const pop = document.getElementById('mode-picker-popover');
+    const btn = document.getElementById('mode-picker-button');
+    if (pop) pop.hidden = true;
+    if (btn) btn.setAttribute('aria-expanded', 'false');
+    return;
+  }
+  if (mode === 'hpc') {
+    const ok = window.confirm(
+      'HPC mode lets the AI run unattended for hours, days, or weeks with a 100 000-evaluation budget cap and no human confirmation gates. Meant for cluster runs.\n\nSwitch to HPC mode?'
+    );
+    if (!ok) return;
+  }
+  try {
+    const res = await fetch('/api/mode', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode }),
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      showError(body.detail || `Mode switch failed (HTTP ${res.status})`);
+      return;
+    }
+    const data = await res.json();
+    _setModeUI(data.mode);
+    pushActivity({ level: 'agent', text: `Mode switched to ${data.mode}.` });
+  } catch (e) {
+    showError(e.message || 'Failed to switch mode.');
+  }
+  const pop = document.getElementById('mode-picker-popover');
+  const btn = document.getElementById('mode-picker-button');
+  if (pop) pop.hidden = true;
+  if (btn) btn.setAttribute('aria-expanded', 'false');
 }
 
 function showRetryBanner(attempt, max, prior) {
@@ -544,6 +1118,54 @@ function hydrateFromRun(data) {
   showSection('sec-prompt');
   stepDone('step-prompt');
 
+  // Seed the activity feed retrospectively so a re-opened past run
+  // still tells the "what happened" story instead of an empty rail.
+  resetActivityFeed();
+  state.runStartedAt = Date.now();
+  const isReplay = true;
+  const replay = (text, level = 'info') => pushActivity({ level, text: `[replay] ${text}` });
+  if (data.run_meta) {
+    const mm = data.run_meta;
+    replay(`Ran in ${mm.mode}${mm.autonomous ? ' (autonomous)' : ''} — ${mm.primary_backend} → ${mm.verifier_backend}`, 'agent');
+  }
+  if (a.requirements && a.requirements.goal) {
+    replay(`Parsed requirements: "${(a.requirements.goal || '').slice(0, 80)}"`, 'agent');
+  }
+  if (a.lattice) {
+    const n = a.lattice.elements ? a.lattice.elements.length : 0;
+    replay(`Lattice: ${a.lattice.name || 'design'} (${n} elements)`, 'agent');
+  }
+  if (data.stages && Array.isArray(data.stages)) {
+    for (const bundle of data.stages) {
+      if (bundle.id === 'legacy') continue;
+      const r = bundle.artifacts && bundle.artifacts.result;
+      const status = r && r.status;
+      if (!status) continue;
+      const level = status === 'ok' ? 'ok' : (status === 'aborted' ? 'warn' : (status === 'error' ? 'error' : 'info'));
+      const loss = r && r.optimization_result && r.optimization_result.best_loss;
+      const lossText = Number.isFinite(loss) ? ` (best loss ${fmtLoss(loss)})` : '';
+      replay(`Stage ${bundle.id} ${status}${lossText}`, level);
+      if (r && r.verdict && r.verdict.confidence > 0 && r.verdict.reason) {
+        replay(`Judge on ${bundle.id}: ${r.verdict.feasible ? 'feasible' : 'infeasible'} — ${r.verdict.reason.slice(0, 100)}`, r.verdict.feasible ? 'ok' : 'warn');
+      }
+    }
+  }
+  if (a.report) replay('Report ready', 'ok');
+
+  // If this past run has a persisted run_meta, render the header pills
+  // so the mode/backend info is visible on replay too. The elapsed timer
+  // won't tick (the run is over) — we replace it with a static "loaded"
+  // marker; heartbeat/connection pills are hidden since neither is live.
+  if (data.run_meta) {
+    state.runMeta = data.run_meta;
+    applyMode();
+    renderRunHeaderStrip();
+    stopElapsedTicker();
+    _setPillText('run-pill-elapsed-value', 'loaded');
+    const hb = document.getElementById('run-pill-heartbeat'); if (hb) hb.hidden = true;
+    const conn = document.getElementById('run-pill-connection'); if (conn) conn.hidden = true;
+  }
+
   state.lastRequirements = a.requirements;
   renderRequirements(a.requirements);
   showSection('sec-requirements');
@@ -619,27 +1241,91 @@ function hydrateFromRun(data) {
 
 async function startRun() {
   const prompt = document.getElementById('prompt-input').value.trim();
-  if (!prompt) return;
+  // A prompt is only required when no fast-path files are supplied.
+  // With both files uploaded the pipeline can proceed prompt-less.
+  const lattice = state.uploadedLatticePath;
+  const beam = state.uploadedBeamPath;
+  if (!prompt && !lattice && !beam) return;
   state.lastPrompt = prompt;
   clearError();
   setRunning(true);
   setPromptLocked(true);
   stepRunning('step-prompt');
 
+  const body = { prompt };
+  if (lattice) body.lattice_file_path = lattice;
+  if (beam) body.beam_file_path = beam;
+  const vocs = collectVocsOverride();
+  if (vocs) body.vocs = vocs;
+
   try {
     const res = await fetch('/api/start', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ prompt }),
+      body: JSON.stringify(body),
     });
     if (!res.ok) throw new Error(await res.text());
     state.runId = (await res.json()).run_id;
+    _rememberActiveRun(state.runId);
+    _resetReconnectState();
+    _requestNotifyPermission();
+    startTabTitleTicker();
     connectSSE(state.runId);
   } catch (e) {
     showError(e.message || 'Failed to start run.');
     onPipelineEnd();
   }
 }
+
+// Upload helpers. Uploads happen on file-input change and stash the
+// server-returned path in state.uploaded{Lattice,Beam}Path; startRun
+// threads those paths into the StartRequest so the backend hits the
+// same fast-path code the CLI/API tests exercise.
+async function uploadFile(kind, file) {
+  const form = new FormData();
+  form.append('file', file);
+  const res = await fetch(`/api/upload?kind=${encodeURIComponent(kind)}`, {
+    method: 'POST',
+    body: form,
+  });
+  if (!res.ok) throw new Error(await res.text());
+  return (await res.json()).path;
+}
+
+function wireUploadInput(kind, inputId, statusId, clearId, stateKey) {
+  const input = document.getElementById(inputId);
+  const status = document.getElementById(statusId);
+  const clear = document.getElementById(clearId);
+  if (!input || !status || !clear) return;
+  input.addEventListener('change', async () => {
+    const file = input.files?.[0];
+    if (!file) return;
+    status.textContent = `uploading ${file.name}…`;
+    status.hidden = false;
+    clear.hidden = true;
+    try {
+      const path = await uploadFile(kind, file);
+      state[stateKey] = path;
+      status.textContent = `✓ ${file.name}`;
+      clear.hidden = false;
+      renderFastPathPreview();
+    } catch (e) {
+      state[stateKey] = null;
+      status.textContent = `✗ upload failed: ${e.message || 'unknown error'}`;
+      renderFastPathPreview();
+    }
+  });
+  clear.addEventListener('click', () => {
+    state[stateKey] = null;
+    input.value = '';
+    status.hidden = true;
+    clear.hidden = true;
+    renderFastPathPreview();
+  });
+}
+
+wireUploadInput('lattice', 'upload-lattice', 'upload-lattice-status', 'upload-lattice-clear', 'uploadedLatticePath');
+wireUploadInput('beam', 'upload-beam', 'upload-beam-status', 'upload-beam-clear', 'uploadedBeamPath');
 
 async function stopRun() {
   if (!state.runId) return;
@@ -651,11 +1337,28 @@ async function stopRun() {
 }
 
 function applyMode() {
+  // Autonomous run (hpc/prod): no confirm gate — the pipeline auto-adopts
+  // the parsed requirements and runs downstream unattended, so all three
+  // buttons stay hidden. Inputs become read-only, but there is no submit
+  // path so the disabled state is cosmetic.
+  const autonomous = Boolean(state.runMeta && state.runMeta.autonomous);
+  const btnConfirm = document.getElementById('btn-confirm');
+  const btnEdit = document.getElementById('btn-edit-parsed');
+  const btnScrap = document.getElementById('btn-scrap');
+  if (autonomous) {
+    if (btnConfirm) btnConfirm.classList.add('hidden');
+    if (btnEdit) btnEdit.classList.add('hidden');
+    if (btnScrap) btnScrap.classList.add('hidden');
+    document
+      .querySelectorAll('#requirements-body input, #requirements-body select, #requirements-body textarea')
+      .forEach(el => { el.disabled = true; });
+    return;
+  }
   const editing = state.mode === 'edit';
   const done = state.mode === 'done';
-  document.getElementById('btn-confirm').classList.toggle('hidden', !editing);
-  document.getElementById('btn-edit-parsed').classList.toggle('hidden', editing);
-  document.getElementById('btn-scrap').classList.toggle('hidden', done);
+  if (btnConfirm) btnConfirm.classList.toggle('hidden', !editing);
+  if (btnEdit) btnEdit.classList.toggle('hidden', editing);
+  if (btnScrap) btnScrap.classList.toggle('hidden', done);
   document
     .querySelectorAll('#requirements-body input, #requirements-body select, #requirements-body textarea')
     .forEach(el => { el.disabled = !editing; });
@@ -744,6 +1447,12 @@ function resetUI() {
     state.sseSource = null;
   }
   state.runId = null;
+  state.runMeta = null;
+  state.runStartedAt = null;
+  hideRunHeaderStrip();
+  resetActivityFeed();
+  stopTabTitleTicker();
+  document.title = DEFAULT_TITLE;
   setRunning(false);
   setPromptLocked(false);
   clearError();
@@ -763,6 +1472,16 @@ function resetUI() {
   state.lastRequirements = null;
   state.stages = {};
   state.stageOrder = [];
+  state.uploadedLatticePath = null;
+  state.uploadedBeamPath = null;
+  ['upload-lattice', 'upload-beam'].forEach(id => {
+    const input = document.getElementById(id);
+    if (input) input.value = '';
+    const status = document.getElementById(`${id}-status`);
+    if (status) status.hidden = true;
+    const clear = document.getElementById(`${id}-clear`);
+    if (clear) clear.hidden = true;
+  });
   applyMode();
   STEPS.forEach(stepReset);
   SECTIONS.forEach(s => s === 'sec-prompt' ? showSection(s) : hideSection(s));
@@ -775,8 +1494,14 @@ function onPipelineEnd({ unlockPrompt = true } = {}) {
     state.sseSource = null;
   }
   state.runId = null;
+  _forgetActiveRun();
+  _resetReconnectState();
   clearThinkingPlaceholders();
   hideRetryBanner();
+  stopElapsedTicker();
+  if (_heartbeatTimeout) { clearTimeout(_heartbeatTimeout); _heartbeatTimeout = null; }
+  const hbPill = document.getElementById('run-pill-heartbeat');
+  if (hbPill) hbPill.classList.remove('pulse', 'is-amber');
   if (unlockPrompt) {
     setRunning(false);
     setPromptLocked(false);
@@ -798,15 +1523,54 @@ function connectSSE(runId) {
   if (state.sseSource) state.sseSource.close();
   const src = new EventSource(`/api/events?run_id=${encodeURIComponent(runId)}`);
   state.sseSource = src;
+  if (!state.runStartedAt) state.runStartedAt = Date.now();
+
+  // Fires first on every run — carries {mode, autonomous, backends,
+  // caps, seed, fast_path}. applyMode() reads state.runMeta.autonomous
+  // to keep the confirm/scrap buttons hidden on hpc/prod runs.
+  src.addEventListener('run_meta', e => {
+    state.runMeta = JSON.parse(e.data);
+    applyMode();
+    renderRunHeaderStrip();
+    setConnectionPill('connected');
+    const modeLabel = state.runMeta.autonomous
+      ? `${state.runMeta.mode} (autonomous)`
+      : state.runMeta.mode;
+    pushActivity({
+      level: 'agent',
+      text: `Run started in ${modeLabel} mode. Backend: ${state.runMeta.primary_backend} → ${state.runMeta.verifier_backend}.`,
+    });
+  });
+
+  src.addEventListener('heartbeat', () => {
+    pulseHeartbeatPill();
+    setConnectionPill('connected');
+    _resetReconnectState();  // successful heartbeat clears retry backoff
+    _armHeartbeatStallWatcher();
+  });
+
+  src.addEventListener('open', () => {
+    setConnectionPill('connected');
+    _resetReconnectState();
+    _armHeartbeatStallWatcher();
+  });
 
   src.addEventListener('step', e => {
+    _bumpAlive();
     const payload = JSON.parse(e.data);
     const { step, status } = payload;
     if (status === 'running') stepRunning(step);
     else if (status === 'done') stepDone(step);
     else if (status === 'error') stepError(step);
     else if (status === 'warning') _stepClass(step, 'warning');
-    else if (status === 'skipped') markStepSkipped(step, payload);
+    else if (status === 'skipped') {
+      markStepSkipped(step, payload);
+      pushActivity({
+        level: 'info',
+        text: `${STEP_LABELS[step] || step} skipped — ${payload.reason || 'not applicable'}.`,
+        sectionId: STEP_TO_SECTION[step],
+      });
+    }
   });
 
   src.addEventListener('thinking', e => {
@@ -837,12 +1601,24 @@ function connectSSE(runId) {
     setPromptLocked(false);
     applyMode();
     document.getElementById('btn-edit').classList.add('hidden');
+    const goal = (reqs && reqs.goal) ? reqs.goal.slice(0, 80) : 'the request';
+    pushActivity({
+      level: 'agent',
+      text: `Parsed requirements: "${goal}${reqs && reqs.goal && reqs.goal.length > 80 ? '…' : ''}".`,
+      sectionId: 'sec-requirements',
+    });
   });
 
   src.addEventListener('lattice', e => {
     const design = JSON.parse(e.data);
     state.lastLattice = design;
     renderLattice(design);
+    const n = design && design.elements ? design.elements.length : 0;
+    pushActivity({
+      level: 'agent',
+      text: `Lattice proposed: ${design.name || 'design'} (${n} element${n === 1 ? '' : 's'}).`,
+      sectionId: 'sec-lattice',
+    });
   });
 
   src.addEventListener('simulation', e => {
@@ -866,19 +1642,29 @@ function connectSSE(runId) {
   });
 
   src.addEventListener('report', e => {
-    renderReport(JSON.parse(e.data));
+    const payload = JSON.parse(e.data);
+    renderReport(payload);
     // Reveal sec-results only after the report is rendered (the
     // section event was suppressed above for the same reason as
     // sec-requirements — no blank flash while the LLM is thinking).
     showSection('sec-results');
+    pushActivity({
+      level: 'ok',
+      text: payload.deterministic
+        ? 'Report ready (deterministic — no LLM needed).'
+        : 'Report ready.',
+      sectionId: 'sec-results',
+    });
   });
 
   src.addEventListener('report_error', e => {
+    const message = JSON.parse(e.data).message;
     const body = document.getElementById('results-body');
     if (body) {
-      body.innerHTML = `<div class="sim-error">Report generation failed: ${esc(JSON.parse(e.data).message)}</div>`;
+      body.innerHTML = `<div class="sim-error">Report generation failed: ${esc(message)}</div>`;
     }
     showSection('sec-results');
+    pushActivity({ level: 'error', text: `Report failed — ${(message || '').slice(0, 140)}.`, sectionId: 'sec-results', title: message });
   });
 
   src.addEventListener('budget_pending', e => {
@@ -901,7 +1687,13 @@ function connectSSE(runId) {
   });
 
   src.addEventListener('optimization_iter', e => {
+    _bumpAlive();
     state.optimizationIterations.push(JSON.parse(e.data));
+    // Bound memory for very long runs — a 30-day HPC job with 1 Hz iters
+    // is 2.6M points; decimate every time we cross the cap.
+    if (state.optimizationIterations.length > ITERATION_HARD_CAP) {
+      state.optimizationIterations = _capIterations(state.optimizationIterations);
+    }
     renderOptimization({ status: 'running' });
   });
 
@@ -927,9 +1719,16 @@ function connectSSE(runId) {
     });
     showSection('sec-stages');
     renderStages();
+    const desc = (evt.payload.spec && evt.payload.spec.description) || evt.stage_id;
+    pushActivity({
+      level: 'agent',
+      text: `Starting stage ${evt.stage_index + 1} of ${evt.total_stages}: ${desc}.`,
+      stageId: evt.stage_id,
+    });
   });
 
   src.addEventListener('stage_iter', e => {
+    _bumpAlive();
     const evt = JSON.parse(e.data);
     upsertStage(evt.stage_id, { latestIter: evt.payload });
     renderStages();
@@ -942,6 +1741,14 @@ function connectSSE(runId) {
       result: evt.payload.result,
     });
     renderStages();
+    const r = evt.payload.result || {};
+    const loss = r.optimization_result && r.optimization_result.best_loss;
+    const lossText = Number.isFinite(loss) ? ` best loss ${fmtLoss(loss)}` : '';
+    pushActivity({
+      level: 'ok',
+      text: `Stage ${evt.stage_id} done.${lossText}`,
+      stageId: evt.stage_id,
+    });
   });
 
   src.addEventListener('stage_failed', e => {
@@ -952,6 +1759,12 @@ function connectSSE(runId) {
       error: evt.payload.error,
     });
     renderStages();
+    pushActivity({
+      level: 'error',
+      text: `Stage ${evt.stage_id} failed — ${(evt.payload.error || 'unknown').slice(0, 140)}.`,
+      stageId: evt.stage_id,
+      title: evt.payload.error,
+    });
   });
 
   src.addEventListener('stage_aborted', e => {
@@ -962,6 +1775,16 @@ function connectSSE(runId) {
       reason: evt.payload.reason,
     });
     renderStages();
+    pushActivity({
+      level: 'warn',
+      text: `Judge vetoed stage ${evt.stage_id} — ${(evt.payload.reason || '').slice(0, 140) || 'no reason given'}.`,
+      stageId: evt.stage_id,
+      title: evt.payload.reason,
+    });
+    notifyIfHidden(
+      `Stage ${evt.stage_id} aborted by judge`,
+      (evt.payload.reason || '').slice(0, 140),
+    );
   });
 
   src.addEventListener('stage_skipped', e => {
@@ -971,12 +1794,28 @@ function connectSSE(runId) {
       reason: evt.payload.reason,
     });
     renderStages();
+    pushActivity({
+      level: 'info',
+      text: `Stage ${evt.stage_id} skipped — ${(evt.payload.reason || 'not applicable').slice(0, 140)}.`,
+      stageId: evt.stage_id,
+    });
   });
 
   src.addEventListener('stage_verdict', e => {
     const evt = JSON.parse(e.data);
     upsertStage(evt.stage_id, { verdict: evt.payload.verdict });
     renderStages();
+    const v = evt.payload.verdict || {};
+    // Placeholder verdicts (fast-path, no LLM) carry confidence=0 — skip
+    // those in the activity feed; they're not a real judgement.
+    if (!Number.isFinite(v.confidence) || v.confidence <= 0) return;
+    const conf = v.confidence.toFixed(2);
+    pushActivity({
+      level: v.feasible ? 'ok' : 'warn',
+      text: `Judge on ${evt.stage_id}: ${v.feasible ? 'feasible' : 'infeasible'} (conf ${conf}) — ${(v.reason || '').slice(0, 140)}.`,
+      stageId: evt.stage_id,
+      title: v.reason,
+    });
   });
 
   src.addEventListener('stage_retry_attempting', e => {
@@ -1002,9 +1841,15 @@ function connectSSE(runId) {
       latestIter: null,
     });
     renderStages();
+    pushActivity({
+      level: 'warn',
+      text: `Retrying ${evt.payload.stage_id} — attempt ${evt.payload.attempt} of ${evt.payload.max_attempts} (prior loss ${fmtLoss(evt.payload.prior_loss)}).`,
+      stageId: evt.payload.stage_id,
+    });
   });
 
   src.addEventListener('sparse_eval_iter', e => {
+    _bumpAlive();
     const iter = JSON.parse(e.data);
     if (state.sparseResetPending || iter.i === 0) {
       state.sparseIterations = [];
@@ -1013,6 +1858,9 @@ function connectSSE(runId) {
       state.sparseResetPending = false;
     }
     state.sparseIterations.push(iter);
+    if (state.sparseIterations.length > ITERATION_HARD_CAP) {
+      state.sparseIterations = _capIterations(state.sparseIterations);
+    }
     renderSparseEval({ status: 'running' });
   });
 
@@ -1021,6 +1869,14 @@ function connectSSE(runId) {
     state.sparseResult = data.sparse_result;
     state.sparseVerdict = data.verdict;
     renderSparseEval({ status: 'final' });
+    const v = data.verdict || {};
+    const feasible = v.feasible === true;
+    pushActivity({
+      level: feasible ? 'ok' : 'warn',
+      text: `Pre-eval verdict: ${feasible ? 'feasible' : 'infeasible'} — ${(v.reason || '').slice(0, 120) || 'no reason given'}.`,
+      sectionId: 'sec-preeval',
+      title: v.reason || undefined,
+    });
   });
 
   src.addEventListener('preeval_skipped', e => {
@@ -1069,7 +1925,11 @@ function connectSSE(runId) {
   });
 
   src.addEventListener('error_msg', e => {
-    showError(JSON.parse(e.data).message || 'An error occurred.');
+    const message = JSON.parse(e.data).message || 'An error occurred.';
+    showError(message);
+    pushActivity({ level: 'error', text: message, title: message });
+    notifyIfHidden('Accelerator run failed', message.slice(0, 140));
+    markTabTitleTerminal('error');
     onPipelineEnd();
   });
 
@@ -1078,12 +1938,28 @@ function connectSSE(runId) {
       state.mode = 'done';
       applyMode();
     }
+    pushActivity({ level: 'ok', text: 'Pipeline complete.' });
+    const bestLoss = state.lastBestSolution && state.lastBestSolution.best_loss;
+    const summary = Number.isFinite(bestLoss)
+      ? `Best loss: ${fmtLoss(bestLoss)}`
+      : 'Run finished — check the report.';
+    notifyIfHidden('Accelerator run finished', summary);
+    markTabTitleTerminal('done');
     onPipelineEnd({ unlockPrompt: false });
   });
 
   src.onerror = () => {
-    if (state.runId) showError('Connection to server lost.');
-    onPipelineEnd();
+    // Do NOT declare the run over on the first transient hiccup — that
+    // was fatal for HPC where a wifi blip or proxy timeout is routine
+    // over a multi-day run. Instead, close this EventSource and let the
+    // reconnection layer retry with backoff. Real terminal events
+    // (`done`, `error_msg`) already fire onPipelineEnd on their own.
+    if (!state.runId) return;
+    if (src.readyState === EventSource.CLOSED) {
+      // Browser has definitively given up on this specific socket.
+      if (state.sseSource === src) state.sseSource = null;
+    }
+    _scheduleReconnect(state.runId);
   };
 }
 
@@ -1147,11 +2023,19 @@ function pickUnit(valueSI, units) {
 
 function renderRequirements(reqs) {
   const body = document.getElementById('requirements-body');
-  const beam = reqs.beam || {};
+  // Loose schema (post-#133 / #139): the source of truth is `goal`,
+  // `incoming` (1-of-3 union: described / file / periodic),
+  // `objectives[]`, `constraints[]`, `available_elements[]`, `notes`.
+  // Legacy top-level `beam` / `target` are gone; the beam form now
+  // hangs off `incoming.beam.*` when the discriminator is 'described'.
+  const incoming = reqs.incoming || {};
+  const beam = (incoming.kind === 'described' && incoming.beam) ? incoming.beam : {};
   const tx = beam.twiss_x || {};
   const ty = beam.twiss_y || {};
-  const target = reqs.target || {};
   const notes = reqs.notes || {};
+  const objectives = Array.isArray(reqs.objectives) ? reqs.objectives : [];
+  const constraints = Array.isArray(reqs.constraints) ? reqs.constraints : [];
+  const availableElements = Array.isArray(reqs.available_elements) ? reqs.available_elements : [];
 
   const num = (path, value, opt = false) => {
     const preset = FIELD_UNITS[path] ? UNIT_PRESETS[FIELD_UNITS[path]] : null;
@@ -1178,48 +2062,84 @@ function renderRequirements(reqs) {
     </section>
   `;
 
+  const chipRow = (items, label, empty) => {
+    if (!items.length) {
+      return `
+        <section class="req-chip-section">
+          <h5>${label}</h5>
+          <p class="req-chip-empty">${esc(empty)}</p>
+        </section>`;
+    }
+    const chips = items.map(s => `<span class="req-chip">${esc(s)}</span>`).join('');
+    return `
+      <section class="req-chip-section">
+        <h5>${label} <span class="req-chip-count">${items.length}</span></h5>
+        <div class="req-chips">${chips}</div>
+      </section>`;
+  };
+
+  let incomingBlock = '';
+  if (incoming.kind === 'file') {
+    incomingBlock = `
+      <section class="req-incoming req-incoming-file">
+        <h4>Incoming beam <span class="req-incoming-tag">from file</span></h4>
+        <p class="req-incoming-path"><code>${esc(incoming.path || '')}</code></p>
+      </section>`;
+  } else if (incoming.kind === 'periodic') {
+    incomingBlock = `
+      <section class="req-incoming req-incoming-periodic">
+        <h4>Incoming beam <span class="req-incoming-tag req-incoming-tag-warn">periodic solution</span></h4>
+        <p class="req-incoming-note">Match-condition solver — not yet implemented in this build.</p>
+      </section>`;
+  } else {
+    // 'described' or missing: render the editable beam form. Paths use
+    // the loose-schema shape (incoming.beam.*) so a Confirm round-trip
+    // rebuilds a valid ParsedRequirements from collectEdits().
+    incomingBlock = `
+      <section class="req-incoming req-incoming-described">
+        <h4>Incoming beam <span class="req-incoming-tag">described</span></h4>
+        <div class="req-grid">
+          <section>
+            <h5>Beam</h5>
+            <dl>
+              <dt>Particle</dt><dd>${sel('incoming.beam.particle', beam.particle || 'proton', ['proton', 'electron', 'positron'])}</dd>
+              <dt>Energy${REQ}</dt><dd>${num('incoming.beam.energy_eV', beam.energy_eV)}</dd>
+              <dt>σ_E / E</dt><dd>${num('incoming.beam.energy_spread', beam.energy_spread, true)}</dd>
+              <dt>Bunch charge</dt><dd>${num('incoming.beam.bunch_charge_C', beam.bunch_charge_C, true)}</dd>
+              <dt>σ_z</dt><dd>${num('incoming.beam.bunch_length_m', beam.bunch_length_m, true)}</dd>
+              <dt>ε_x norm${REQ}</dt><dd>${num('incoming.beam.emittance_x_normalized_m_rad', beam.emittance_x_normalized_m_rad)}</dd>
+              <dt>ε_y norm${REQ}</dt><dd>${num('incoming.beam.emittance_y_normalized_m_rad', beam.emittance_y_normalized_m_rad)}</dd>
+            </dl>
+          </section>
+          <section>
+            <h5>Twiss (incoming)</h5>
+            <dl>
+              <dt>β_x${REQ}</dt><dd>${num('incoming.beam.twiss_x.beta_m', tx.beta_m)}</dd>
+              <dt>α_x</dt><dd>${num('incoming.beam.twiss_x.alpha', tx.alpha)}</dd>
+              <dt>β_y${REQ}</dt><dd>${num('incoming.beam.twiss_y.beta_m', ty.beta_m)}</dd>
+              <dt>α_y</dt><dd>${num('incoming.beam.twiss_y.alpha', ty.alpha)}</dd>
+              <dt>η_x</dt><dd>${num('incoming.beam.twiss_x.dispersion_m', tx.dispersion_m, true)}</dd>
+              <dt>η_y</dt><dd>${num('incoming.beam.twiss_y.dispersion_m', ty.dispersion_m, true)}</dd>
+            </dl>
+          </section>
+        </div>
+      </section>`;
+  }
+
   body.innerHTML = `
-    <input data-path="summary" data-type="text" class="req-summary-input" value="${esc(reqs.summary ?? '')}">
-    <div class="req-grid">
-      <section>
-        <h4>Beam</h4>
-        <dl>
-          <dt>Particle</dt><dd>${sel('beam.particle', beam.particle || 'proton', ['proton', 'electron', 'positron'])}</dd>
-          <dt>Energy${REQ}</dt><dd>${num('beam.energy_eV', beam.energy_eV)}</dd>
-          <dt>σ_E / E</dt><dd>${num('beam.energy_spread', beam.energy_spread, true)}</dd>
-          <dt>Bunch charge</dt><dd>${num('beam.bunch_charge_C', beam.bunch_charge_C, true)}</dd>
-          <dt>σ_z</dt><dd>${num('beam.bunch_length_m', beam.bunch_length_m, true)}</dd>
-          <dt>ε_x norm${REQ}</dt><dd>${num('beam.emittance_x_normalized_m_rad', beam.emittance_x_normalized_m_rad)}</dd>
-          <dt>ε_y norm${REQ}</dt><dd>${num('beam.emittance_y_normalized_m_rad', beam.emittance_y_normalized_m_rad)}</dd>
-        </dl>
-      </section>
-      <section>
-        <h4>Twiss (incoming)</h4>
-        <dl>
-          <dt>β_x${REQ}</dt><dd>${num('beam.twiss_x.beta_m', tx.beta_m)}</dd>
-          <dt>α_x</dt><dd>${num('beam.twiss_x.alpha', tx.alpha)}</dd>
-          <dt>β_y${REQ}</dt><dd>${num('beam.twiss_y.beta_m', ty.beta_m)}</dd>
-          <dt>α_y</dt><dd>${num('beam.twiss_y.alpha', ty.alpha)}</dd>
-          <dt>η_x</dt><dd>${num('beam.twiss_x.dispersion_m', tx.dispersion_m, true)}</dd>
-          <dt>η_y</dt><dd>${num('beam.twiss_y.dispersion_m', ty.dispersion_m, true)}</dd>
-        </dl>
-      </section>
-      <section>
-        <h4>Target</h4>
-        <dl>
-          <dt>β_x</dt><dd>${num('target.beta_x_m', target.beta_x_m, true)}</dd>
-          <dt>α_x</dt><dd>${num('target.alpha_x', target.alpha_x, true)}</dd>
-          <dt>β_y</dt><dd>${num('target.beta_y_m', target.beta_y_m, true)}</dd>
-          <dt>α_y</dt><dd>${num('target.alpha_y', target.alpha_y, true)}</dd>
-          <dt>η_x</dt><dd>${num('target.dispersion_x_m', target.dispersion_x_m, true)}</dd>
-          <dt>η_y</dt><dd>${num('target.dispersion_y_m', target.dispersion_y_m, true)}</dd>
-        </dl>
-      </section>
+    <div class="req-header">
+      <h3 class="req-goal"><span class="req-goal-label">Goal</span> ${esc(reqs.goal || '—')}</h3>
+      <div class="req-chip-grid">
+        ${chipRow(objectives, 'Objectives', 'No structured objectives — the AI will minimize final β by default.')}
+        ${chipRow(constraints, 'Constraints', 'No structural constraints declared.')}
+        ${chipRow(availableElements, 'Available elements', 'No inventory declared — the AI can pick any element.')}
+      </div>
     </div>
+    ${incomingBlock}
     <div class="req-notes">
-      ${notesBox('notes.beam', notes.beam, 'Beam', 'Anything about the incoming beam that did not fit above — source, jitter, halo, etc.')}
-      ${notesBox('notes.lattice', notes.lattice, 'Lattice', 'Topology hints, available space, magnet inventory, mechanical constraints.')}
-      ${notesBox('notes.goal', notes.goal, 'Goal', 'What success looks like — e.g. "minimize ε_x growth" or "match β_x = 3 m". Leave Target empty if the goal is not a specific Twiss value.')}
+      ${notesBox('notes.beam', notes.beam, 'Beam notes', 'Anything about the incoming beam that did not fit above — source, jitter, halo, etc.')}
+      ${notesBox('notes.lattice', notes.lattice, 'Lattice notes', 'Topology hints, available space, magnet inventory, mechanical constraints.')}
+      ${notesBox('notes.goal', notes.goal, 'Goal notes', "Success criterion in the user's own words.")}
     </div>
   `;
   setupUnitDropdowns();
@@ -1485,38 +2405,6 @@ function renderBetaPlot(points, elements) {
   `;
 }
 
-function renderComparison(incoming, outgoing) {
-  const rows = [
-    { label: 's',           unit: 'm',  get: p => p.s_m,       fmt: v => fmtNum(v, 3) },
-    { label: 'β<sub>x</sub>', unit: 'm',  get: p => p.beta_x_m,  fmt: v => fmtNum(v, 3), title: TT.betaX },
-    { label: 'α<sub>x</sub>', unit: '',   get: p => p.alpha_x,   fmt: v => fmtNum(v, 3), title: TT.alphaX },
-    { label: 'β<sub>y</sub>', unit: 'm',  get: p => p.beta_y_m,  fmt: v => fmtNum(v, 3), title: TT.betaY },
-    { label: 'α<sub>y</sub>', unit: '',   get: p => p.alpha_y,   fmt: v => fmtNum(v, 3), title: TT.alphaY },
-    { label: 'σ<sub>x</sub>', unit: 'mm', get: p => p.sigma_x_m, fmt: v => fmtMm(v, 3),  title: TT.sigX },
-    { label: 'σ<sub>y</sub>', unit: 'mm', get: p => p.sigma_y_m, fmt: v => fmtMm(v, 3),  title: TT.sigY },
-  ];
-  const body = rows.map(r => {
-    const a = r.get(incoming), b = r.get(outgoing);
-    const dv = Number.isFinite(a) && Number.isFinite(b) ? b - a : NaN;
-    const dStr = !Number.isFinite(dv) ? '—' : (dv >= 0 ? '+' : '') + r.fmt(dv);
-    const titleAttr = r.title ? ` title="${esc(r.title)}"` : '';
-    const unitCell = r.unit ? `<td class="sim-cmp-unit">${r.unit}</td>` : '<td></td>';
-    return `<tr>
-      <td class="sim-cmp-label"${titleAttr}>${r.label}</td>
-      ${unitCell}
-      <td>${r.fmt(a)}</td>
-      <td>${r.fmt(b)}</td>
-      <td class="sim-cmp-delta">${dStr}</td>
-    </tr>`;
-  }).join('');
-  return `
-    <table class="sim-compare">
-      <thead><tr><th></th><th></th><th>In</th><th>Out</th><th>Δ</th></tr></thead>
-      <tbody>${body}</tbody>
-    </table>
-  `;
-}
-
 function renderPerElementTable(points, elements) {
   const labelForRow = (i) => {
     if (i === 0) return '<span class="sim-row-label-muted">Entrance</span>';
@@ -1554,19 +2442,44 @@ function renderPerElementTable(points, elements) {
   `;
 }
 
-function renderBudgetCard({ suggested, parsed_from_prompt, num_variables, objective_description }) {
+function renderBudgetCard(payload) {
+  const {
+    suggested,
+    parsed_from_prompt,
+    num_variables,
+    objective_description,
+    autonomous,
+    max_budget: maxBudget,
+    run_mode: runMode,
+  } = payload;
   const body = document.getElementById('budget-body');
   const fromPrompt = parsed_from_prompt != null;
   const source = fromPrompt
     ? `You asked for <strong>${parsed_from_prompt}</strong> evaluations in the prompt.`
     : `AI suggests <strong>${suggested}</strong> evaluations for ${num_variables} tunable variable${num_variables === 1 ? '' : 's'}.`;
 
+  // Autonomous run (hpc/prod): the pipeline already adopted the suggested
+  // budget and moved on — render as a read-only receipt so the user can
+  // see what the AI chose without a stale input field asking for a click
+  // that will never come.
+  if (autonomous) {
+    const modeText = runMode ? ` in <code>${esc(runMode)}</code> mode` : '';
+    const capText = maxBudget ? ` (mode cap: ${maxBudget})` : '';
+    body.innerHTML = `
+      <p class="opt-budget-source">${source}</p>
+      <p class="opt-budget-objective"><strong>Objective:</strong> ${esc(objective_description)}</p>
+      <p class="opt-budget-auto"><span class="opt-budget-auto-pill">Autonomous</span> AI adopted <strong>${suggested}</strong> evaluations${capText}${modeText} and is running the optimization now.</p>
+    `;
+    return;
+  }
+
+  const cap = maxBudget || 500;
   body.innerHTML = `
     <p class="opt-budget-source">${source}</p>
     <p class="opt-budget-objective"><strong>Objective:</strong> ${esc(objective_description)}</p>
     <div class="opt-budget-form">
       <label for="budget-input">Evaluations</label>
-      <input id="budget-input" type="number" min="4" max="500" step="1" value="${suggested}">
+      <input id="budget-input" type="number" min="4" max="${cap}" step="1" value="${suggested}">
       <button class="btn btn-primary" id="btn-start-opt">▶ Start Optimization</button>
     </div>
     <p class="opt-budget-hint">Roughly 20% will be random seed points and 80% Bayesian. More evaluations → tighter convergence but longer runtime.</p>
@@ -1582,9 +2495,10 @@ async function submitBudget() {
   const input = document.getElementById('budget-input');
   const btn = document.getElementById('btn-start-opt');
   if (!input || !btn || !state.runId) return;
+  const cap = parseInt(input.max, 10) || 500;
   const budget = parseInt(input.value, 10);
-  if (!Number.isFinite(budget) || budget < 4 || budget > 500) {
-    showError('Budget must be an integer between 4 and 500.');
+  if (!Number.isFinite(budget) || budget < 4 || budget > cap) {
+    showError(`Budget must be an integer between 4 and ${cap}.`);
     return;
   }
   btn.disabled = true;
@@ -1612,6 +2526,7 @@ function upsertStage(stageId, patch) {
   const existing = state.stages[stageId] || {};
   state.stages[stageId] = { ...existing, ...patch };
   if (!state.stageOrder.includes(stageId)) state.stageOrder.push(stageId);
+  renderStageTree();
 }
 
 function renderStages() {
@@ -1621,6 +2536,102 @@ function renderStages() {
   for (const sid of state.stageOrder) {
     container.appendChild(renderStageCard(sid, state.stages[sid]));
   }
+  renderStageTree();
+}
+
+// Rebuild the left-rail stage sub-tree from state.stages / stageOrder.
+// Rendered as a nested <ol> under the step-optimizer row, one <li> per
+// stage. Rebuilt from scratch each call (~5 stages max in practice, so
+// diffing would be premature); click on a stage row scrolls to that
+// stage's accordion card in main.
+function renderStageTree() {
+  const optRow = document.querySelector('.tree-step[data-step-id="step-optimizer"]');
+  if (!optRow) return;
+  let sub = optRow.querySelector('.tree-stages');
+  if (!state.stageOrder.length) {
+    if (sub) sub.remove();
+    return;
+  }
+  if (!sub) {
+    sub = document.createElement('ol');
+    sub.className = 'tree-stages';
+    optRow.appendChild(sub);
+  }
+  sub.innerHTML = '';
+  for (const sid of state.stageOrder) {
+    const stage = state.stages[sid] || {};
+    const li = document.createElement('li');
+    li.className = 'tree-stage' + (stage.status ? ' ' + stage.status : '');
+    li.dataset.stageId = sid;
+    li.tabIndex = 0;
+    const dot = document.createElement('span');
+    dot.className = 'tree-dot';
+    const label = document.createElement('span');
+    label.className = 'tree-label';
+    label.textContent = sid;
+    li.appendChild(dot);
+    li.appendChild(label);
+    if (stage.currentAttempt && stage.maxAttempts) {
+      const meta = document.createElement('span');
+      meta.className = 'tree-meta';
+      meta.textContent = `${stage.currentAttempt}/${stage.maxAttempts}`;
+      li.appendChild(meta);
+    }
+    li.addEventListener('click', () => scrollToStage(sid));
+    li.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); scrollToStage(sid); }
+    });
+    sub.appendChild(li);
+  }
+}
+
+function scrollToStage(stageId) {
+  const card = document.querySelector(`.stage-card[data-stage-id="${CSS.escape(stageId)}"]`);
+  if (card && typeof card.scrollIntoView === 'function') {
+    card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+}
+
+// One-time boot builder for the left-rail pipeline tree. Row-per-STEP,
+// mirroring the horizontal pipeline-bar so _stepClass / showThinkingFor /
+// clearThinkingPlaceholders / markStepSkipped can drive the same status
+// classes onto both projections. Click a row → scrolls to that step's
+// section (same behavior as clicking a pipe-step pill).
+function buildPipelineTree() {
+  const tree = document.getElementById('pipeline-tree');
+  if (!tree) return;
+  tree.innerHTML = '';
+  STEPS.forEach((stepId, idx) => {
+    const li = document.createElement('li');
+    li.className = 'tree-step';
+    li.dataset.stepId = stepId;
+    li.tabIndex = 0;
+    const dot = document.createElement('span');
+    dot.className = 'tree-dot';
+    const num = document.createElement('span');
+    num.className = 'tree-num';
+    num.textContent = (idx + 1).toString();
+    const label = document.createElement('span');
+    label.className = 'tree-label';
+    label.textContent = STEP_LABELS[stepId] || stepId;
+    li.appendChild(dot);
+    li.appendChild(num);
+    li.appendChild(label);
+    const secId = STEP_TO_SECTION[stepId];
+    if (secId) {
+      const jump = () => {
+        const sec = document.getElementById(secId);
+        if (sec && sec.classList.contains('visible') && typeof sec.scrollIntoView === 'function') {
+          sec.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+      };
+      li.addEventListener('click', jump);
+      li.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); jump(); }
+      });
+    }
+    tree.appendChild(li);
+  });
 }
 
 function renderStageCard(stageId, stage) {
@@ -1696,24 +2707,33 @@ function renderStageCard(stageId, stage) {
 
   // Step-5 verdict chip. Hydrate from live SSE (stage.verdict) or from
   // persisted result.json (stage.result.verdict). Confidence 0.0 is the
-  // placeholder emitted when no LLM was configured — render as neutral,
-  // not as a strong feasibility signal.
+  // placeholder emitted when no LLM was configured (fast path) — drop
+  // the feasible/infeasible label entirely for those, because a
+  // placeholder is not a judgement, and render as a distinct neutral
+  // tone with plain "no LLM verdict (fast path)" text.
   const verdict = stage.verdict || stage.result?.verdict;
   if (verdict && verdict.reason) {
     const chip = document.createElement('div');
+    const isPlaceholder = !(verdict.confidence > 0.0);
     let tone = 'neutral';
-    if (verdict.confidence > 0.0) tone = verdict.feasible ? 'pass' : 'fail';
-    chip.className = `stage-verdict-chip ${tone}`;
+    if (!isPlaceholder) tone = verdict.feasible ? 'pass' : 'fail';
+    chip.className = `stage-verdict-chip ${tone}` + (isPlaceholder ? ' stage-verdict-chip-placeholder' : '');
     const label = document.createElement('span');
     label.className = 'stage-verdict-chip-label';
-    label.textContent = verdict.feasible ? 'feasible' : 'infeasible';
-    const conf = document.createElement('span');
-    conf.className = 'stage-verdict-chip-conf';
-    conf.textContent = ` · ${(verdict.confidence ?? 0).toFixed(2)}`;
+    label.textContent = isPlaceholder
+      ? 'no LLM verdict (fast path)'
+      : (verdict.feasible ? 'feasible' : 'infeasible');
+    chip.appendChild(label);
+    if (!isPlaceholder) {
+      const conf = document.createElement('span');
+      conf.className = 'stage-verdict-chip-conf';
+      conf.textContent = ` · ${(verdict.confidence ?? 0).toFixed(2)}`;
+      chip.appendChild(conf);
+    }
     const reason = document.createElement('div');
     reason.className = 'stage-verdict-chip-reason';
     reason.textContent = verdict.reason;
-    chip.append(label, conf, reason);
+    chip.appendChild(reason);
     body.appendChild(chip);
   }
 
@@ -2534,7 +3554,7 @@ function renderParetoFront(result) {
 
 // ---------------------------------------------------------------------------
 
-function renderReport({ name, report, stage_reports = [] }) {
+function renderReport({ name, report, stage_reports = [], deterministic = false }) {
   // Also thread per-stage summaries into the accordion (step 4 commit 3).
   if (Array.isArray(stage_reports) && stage_reports.length > 0) {
     for (const sr of stage_reports) {
@@ -2556,25 +3576,76 @@ function renderReport({ name, report, stage_reports = [] }) {
         const list = document.createElement('div');
         list.className = 'stage-report-metrics';
         for (const m of sr.metrics) {
-          const row = document.createElement('div');
-          row.className = 'stage-metric-row';
-          const l = document.createElement('span');
-          l.textContent = m.label;
-          const v = document.createElement('span');
-          const unit = m.unit ? ' ' + m.unit : '';
-          v.textContent = (typeof m.value === 'number' ? m.value.toPrecision(4) : String(m.value)) + unit;
-          row.append(l, v);
-          list.appendChild(row);
+          list.appendChild(_renderMetricRow(m));
         }
         block.appendChild(list);
       }
       if (block.children.length > 0) card.appendChild(block);
     }
   }
-  _renderReportBody({ name, report });
+  _renderReportBody({ name, report, deterministic });
 }
 
-function _renderReportBody({ name, report }) {
+// One MetricValue row with sense-aware delta coloring. When the server
+// carries `initial`, show `initial → value (Δ)` with the delta cell
+// tinted green/red based on `sense`: lower_better wants negative deltas
+// (green when Δ<0), higher_better inverts. When there's no initial, we
+// show just the value — nothing to compare against.
+function _renderMetricRow(m) {
+  const row = document.createElement('div');
+  row.className = 'stage-metric-row stage-metric-row-full';
+  const label = document.createElement('span');
+  label.className = 'stage-metric-label';
+  label.textContent = m.label || m.name || '';
+  row.appendChild(label);
+  const values = document.createElement('span');
+  values.className = 'stage-metric-values';
+  const unit = m.unit ? ' ' + m.unit : '';
+  const fmt = (v) => (typeof v === 'number' ? v.toPrecision(4) : String(v));
+  const hasInitial = m.initial != null && Number.isFinite(m.initial);
+  if (hasInitial) {
+    const initSpan = document.createElement('span');
+    initSpan.className = 'stage-metric-initial';
+    initSpan.textContent = fmt(m.initial) + unit;
+    const arrow = document.createElement('span');
+    arrow.className = 'stage-metric-arrow';
+    arrow.textContent = '→';
+    const valSpan = document.createElement('span');
+    valSpan.className = 'stage-metric-value';
+    valSpan.textContent = fmt(m.value) + unit;
+    values.append(initSpan, arrow, valSpan);
+    const delta = (typeof m.delta === 'number' && Number.isFinite(m.delta))
+      ? m.delta
+      : (Number.isFinite(m.value) ? m.value - m.initial : null);
+    if (delta != null && Number.isFinite(delta)) {
+      const deltaSpan = document.createElement('span');
+      const sense = m.sense || 'lower_better';
+      const better = sense === 'higher_better' ? (delta > 0) : (delta < 0);
+      const worse = sense === 'higher_better' ? (delta < 0) : (delta > 0);
+      const tone = better ? 'metric-delta-better' : (worse ? 'metric-delta-worse' : 'metric-delta-neutral');
+      deltaSpan.className = `stage-metric-delta ${tone}`;
+      const sign = delta > 0 ? '+' : '';
+      let deltaText;
+      if (Math.abs(m.initial) > 0 && Number.isFinite(m.initial)) {
+        const pct = (delta / m.initial) * 100;
+        deltaText = `${sign}${pct.toFixed(1)}%`;
+      } else {
+        deltaText = `${sign}${fmt(delta)}`;
+      }
+      deltaSpan.textContent = `(${deltaText})`;
+      values.appendChild(deltaSpan);
+    }
+  } else {
+    const valSpan = document.createElement('span');
+    valSpan.className = 'stage-metric-value';
+    valSpan.textContent = fmt(m.value) + unit;
+    values.appendChild(valSpan);
+  }
+  row.appendChild(values);
+  return row;
+}
+
+function _renderReportBody({ name, report, deterministic = false }) {
   const body = document.getElementById('results-body');
   const best = state.lastBestSolution;
   const target = state.lastRequirements?.target;
@@ -2600,6 +3671,7 @@ function _renderReportBody({ name, report }) {
     <div class="report-hero">
       <div class="report-hero-name">${esc(name || 'Run')}</div>
       ${reportStatusPill(status)}
+      ${deterministic ? '<span class="report-pill report-pill-deterministic" title="No LLM was used to write this report — every line comes from the persisted artifacts.">📐 deterministic</span>' : ''}
     </div>
     ${reason ? `<div class="report-quality-reason muted">${esc(reason)}</div>` : ''}
     ${renderReportStats(initial, bestLoss, reductionPct, iterations)}
@@ -2798,21 +3870,6 @@ function esc(s) {
     ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 }
 
-function fmtEnergy(eV) {
-  if (eV == null) return null;
-  if (eV >= 1e9) return (eV / 1e9).toFixed(2) + ' GeV';
-  if (eV >= 1e6) return (eV / 1e6).toFixed(2) + ' MeV';
-  if (eV >= 1e3) return (eV / 1e3).toFixed(2) + ' keV';
-  return eV + ' eV';
-}
-
-function fmtEmittance(e) {
-  if (e == null) return null;
-  if (e < 1e-6) return (e * 1e9).toFixed(2) + ' nm·rad';
-  if (e < 1e-3) return (e * 1e6).toFixed(2) + ' μm·rad';
-  return e + ' m·rad';
-}
-
 const EXAMPLE_PROMPTS = [
   'I need a FODO lattice to transport a 100 MeV proton beam with final beta functions matched to 3 m in both planes.',
   'Design a periodic FODO cell for a 1 GeV electron beam with chromaticity correction. Match β_x = 5 m and β_y = 2 m.',
@@ -2857,9 +3914,46 @@ document.getElementById('btn-edit-parsed').addEventListener('click', editParsed)
 document.getElementById('btn-confirm').addEventListener('click', confirmRun);
 document.getElementById('btn-scrap').addEventListener('click', scrapRun);
 
+buildPipelineTree();
+initModePicker();
+initVocsOverride();
 stepRunning('step-prompt');
 
 // QA shortcut: visiting /?autoload=<run_id> hydrates that past run on load
 // so headless screenshot tools can verify rendering without click-driving.
 const _autoload = new URLSearchParams(location.search).get('autoload');
-if (_autoload) loadRun(_autoload);
+if (_autoload) {
+  loadRun(_autoload);
+} else {
+  // Days-or-weeks HPC support: if the last active run is still going,
+  // auto-reconnect its SSE stream instead of leaving the user staring
+  // at an empty prompt. /api/run/{id} tells us whether it finalised.
+  const _stashedRun = _readActiveRun();
+  if (_stashedRun) {
+    (async () => {
+      try {
+        const res = await fetch(`/api/run/${encodeURIComponent(_stashedRun)}`);
+        if (res.ok) {
+          const data = await res.json();
+          if (!data.status || data.status === 'running') {
+            // Not finalised — reopen the live stream. Server replays
+            // history on subscribe so every render function re-derives.
+            setRunning(true);
+            setPromptLocked(true);
+            state.runId = _stashedRun;
+            state.runStartedAt = Date.now();
+            _resetReconnectState();
+            connectSSE(_stashedRun);
+            pushActivity({ level: 'info', text: `Resumed active run ${_stashedRun}.` });
+            return;
+          }
+          // Finalised — hydrate as a past run and clear the stash.
+          _forgetActiveRun();
+          hydrateFromRun(data);
+        } else {
+          _forgetActiveRun();
+        }
+      } catch { _forgetActiveRun(); }
+    })();
+  }
+}

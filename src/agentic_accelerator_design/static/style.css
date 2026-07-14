@@ -1,68 +1,193 @@
 :root {
-  --bg:         #f6f8fa;
-  --surface:    #ffffff;
-  --border:     #d0d7de;
-  --text:       #1f2328;
-  --text-muted: #57606a;
-  --blue:       #0550ae;
-  --blue-lt:    #dbeafe;
-  --red:        #cf222e;
-  --red-lt:     #ffdce0;
-  --green:      #1a7f37;
-  --green-lt:   #d1f0d9;
-  --yellow:     #9a6700;
-  --yellow-lt:  #fff8c5;
-  --radius:     6px;
-  --shadow:     0 1px 3px rgba(0,0,0,.12);
-  --font:       'Inter', system-ui, sans-serif;
+  /* Colors — original palette (kept as-is; used across the whole file).
+     The new .stage-* / rail rules pick from the same tokens so the
+     dark-color leaks flagged in the redesign brief (#1a1d24, #6ee7a3,
+     #ff8080 inside .stage-card-*) can be swapped without repainting. */
+  --bg:               #f6f8fa;
+  --surface:          #ffffff;
+  --surface-2:        #f4f6f8;   /* subtle sunken zones (rail, quiet strips) */
+  --border:           #d0d7de;
+  --text:             #1f2328;
+  --text-muted:       #57606a;
+  --text-subtle:      #8a94a3;
+  --blue:             #0550ae;
+  --blue-lt:          #dbeafe;
+  --red:              #cf222e;
+  --red-lt:           #ffdce0;
+  --green:            #1a7f37;
+  --green-lt:         #d1f0d9;
+  --yellow:           #9a6700;
+  --yellow-lt:        #fff8c5;
+  --slate:            #64748b;   /* skipped/muted state pill color */
+  --slate-lt:         #f1f5f9;
+
+  /* Spacing — 4px base grid. Sweep all hardcoded 4/6/8/10/12/16/20/24/32
+     paddings and gaps to these tokens as a rule is touched. */
+  --space-1:          4px;
+  --space-2:          8px;
+  --space-3:          12px;
+  --space-4:          16px;
+  --space-5:          20px;
+  --space-6:          24px;
+  --space-8:          32px;
+  --space-10:         40px;
+  --space-12:         48px;
+
+  /* Typography — matches the 11/12/13/14/15/16/18/22 sizes already in use. */
+  --font:             'Inter', system-ui, sans-serif;
+  --font-mono:        ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+  --fs-xs:            11px;
+  --fs-sm:            13px;
+  --fs-base:          14px;
+  --fs-md:            15px;
+  --fs-lg:            18px;
+  --fs-xl:            22px;
+  --lh-tight:         1.25;
+  --lh-base:          1.5;
+  --fw-normal:        400;
+  --fw-medium:        500;
+  --fw-semibold:      600;
+  --fw-bold:          700;
+
+  /* Radii + shadows. --radius keeps its original value so no existing
+     card recomputes; the sm/lg/pill variants are additive. */
+  --radius-sm:        4px;
+  --radius:           6px;
+  --radius-lg:        10px;
+  --radius-pill:      999px;
+  --shadow-sm:        0 1px 2px rgba(15, 23, 42, 0.05);
+  --shadow:           0 1px 3px rgba(0, 0, 0, 0.12);
+  --shadow-md:        0 4px 12px rgba(15, 23, 42, 0.08);
+
+  /* Layout scaffolding — used by the two-column app-grid shell (commit 2)
+     and everything downstream. Kept in one place so responsive breakpoints
+     stay honest and future dark-mode/dense-mode overrides land cleanly. */
+  --header-h:         52px;
+  --content-max:      1200px;
+  --gutter:           var(--space-6);
+  --rail-w:           320px;
+  --bp-md:            960px;
+  --bp-lg:            1280px;
 }
 
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
-body { font-family: var(--font); background: var(--bg); color: var(--text); font-size: 14px; line-height: 1.5; }
-button { cursor: pointer; font-family: inherit; font-size: 13px; }
-textarea, input, select { font-family: inherit; font-size: 14px; }
+body {
+  font-family: var(--font);
+  background: var(--bg);
+  color: var(--text);
+  font-size: var(--fs-base);
+  line-height: var(--lh-base);
+}
+button { cursor: pointer; font-family: inherit; font-size: var(--fs-sm); }
+textarea, input, select { font-family: inherit; font-size: var(--fs-base); }
 
-.container { max-width: 1200px; margin: 0 auto; padding: 0 20px; }
-main { max-width: 1200px; margin: 0 auto; padding: 20px; display: flex; flex-direction: column; gap: 16px; }
+.container { max-width: var(--content-max); margin: 0 auto; padding: 0 var(--space-5); }
+
+/* Dashboard shell: left rail (pipeline tree) | main | right rail (activity).
+   Rails are empty scaffolds this commit; C4/C5 populate them. Rails stick
+   under the pipeline-bar and scroll independently on long runs. */
+.app-shell {
+  display: grid;
+  grid-template-columns: var(--rail-w) minmax(0, 1fr) var(--rail-w);
+  gap: var(--gutter);
+  padding: 0 var(--space-5);
+  align-items: start;
+}
+.app-shell > main {
+  min-width: 0;
+  padding: var(--space-5) 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+.rail {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: var(--space-4);
+  align-self: stretch;
+  position: sticky;
+  /* Desktop hides the horizontal pipeline-bar (see media query at bottom
+     of file), so rails stick just under the header. */
+  top: calc(var(--header-h) + var(--space-3));
+  max-height: calc(100vh - var(--header-h) - var(--space-6));
+  overflow-y: auto;
+  margin: var(--space-5) 0;
+}
+.rail:empty {
+  /* Empty scaffolds this commit — placeholder outline while C4/C5 fill them. */
+  min-height: 200px;
+  border-style: dashed;
+  opacity: 0.6;
+}
+
+/* Below the medium breakpoint the rails collapse and the horizontal
+   pipeline-bar (still sticky under the header) is the primary nav. */
+@media (max-width: 960px) {
+  .app-shell {
+    grid-template-columns: 1fr;
+    padding: 0 var(--space-4);
+  }
+  .rail {
+    display: none;
+  }
+}
+
+/* Legacy fallback: a bare <main> outside .app-shell (e.g. past-run replay
+   markup, if any) still gets the old centered constraint. */
+main:not(.app-shell > main) {
+  max-width: var(--content-max);
+  margin: 0 auto;
+  padding: var(--space-5);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
 
 header {
   background: var(--surface);
   border-bottom: 1px solid var(--border);
-  padding: 0 20px;
+  padding: 0 var(--space-5);
   position: sticky;
   top: 0;
   z-index: 100;
 }
 .header-inner {
-  max-width: 1200px;
+  max-width: var(--content-max);
   margin: 0 auto;
-  height: 52px;
+  height: var(--header-h);
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: var(--space-2);
 }
-.logo { font-weight: 700; font-size: 15px; }
+.logo { font-weight: var(--fw-bold); font-size: var(--fs-md); }
 .header-spacer { flex: 1; }
 
 .pipeline-bar {
   background: var(--surface);
   border-bottom: 1px solid var(--border);
-  padding: 0 20px;
+  padding: 0 var(--space-5);
+  /* Stick right under the header so the pipeline stays visible while
+     scrolling long report/lattice sections. z-index below the header so
+     the header shadow reads correctly on top. */
+  position: sticky;
+  top: var(--header-h);
+  z-index: 99;
 }
 .pipeline-inner {
-  max-width: 1200px;
+  max-width: var(--content-max);
   margin: 0 auto;
   display: flex;
   align-items: center;
-  height: 40px;
-  gap: 4px;
+  height: var(--space-10);
+  gap: var(--space-1);
   overflow-x: auto;
 }
 .pipe-step {
   font-size: 12px;
-  font-weight: 500;
+  font-weight: var(--fw-medium);
   color: var(--text-muted);
-  padding: 0 10px;
+  padding: 0 var(--space-3);
   border-bottom: 2px solid transparent;
   height: 100%;
   display: flex;
@@ -76,50 +201,704 @@ header {
 .pipe-step.done    { color: var(--green); border-color: var(--green); }
 .pipe-step.error   { color: var(--red); border-color: var(--red); }
 .pipe-step.warning { color: var(--yellow); border-color: var(--yellow); }
-/* LLM-in-flight indicator injected into the pipe-step pill by
-   showThinkingFor: a spinning circle and a rotating verb ("Thinking",
-   "Pondering", …) so the user can see which step is working. Cleared
-   by clearThinkingPlaceholders when the LLM returns. */
-.pipe-step.thinking { color: var(--blue); border-color: var(--blue); }
-.pipe-thinking {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  margin-left: 8px;
-  font-size: 11px;
-  color: var(--text-muted);
+/* LLM-in-flight indicator: a subtle pulsing 2px underline on the pill.
+   Kept width-neutral on purpose — an earlier design injected a spinner +
+   rotating verb inside the pill, which widened it enough to cover the
+   step name on narrower layouts. The blue color already signals which
+   step is active; the pulse animation communicates "still working" */
+.pipe-step.thinking {
+  color: var(--blue);
+  border-color: var(--blue);
+  animation: pipe-step-pulse 1.4s ease-in-out infinite;
 }
-.pipe-thinking .spinner {
-  width: 10px;
-  height: 10px;
-  border-width: 1.5px;
+@keyframes pipe-step-pulse {
+  0%, 100% { border-bottom-color: var(--blue); }
+  50%      { border-bottom-color: var(--blue-lt); }
 }
 /* Fast path: user uploaded the input for this step, so the LLM was skipped. */
 .pipe-step.skipped { color: var(--text-muted); border-color: var(--text-muted); border-style: dashed; }
 .pipe-arrow { color: var(--border); font-size: 12px; }
 
+/* Left-rail vertical pipeline tree — a second projection of STEPS driven
+   off the same _stepClass() calls the horizontal pipeline-bar uses. On
+   desktop this replaces the horizontal bar; on mobile the horizontal
+   bar comes back (rails hide via the media query in the shell block). */
+.rail-heading {
+  margin: 0 0 var(--space-3) 0;
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-semibold);
+  text-transform: uppercase;
+  letter-spacing: 0.6px;
+  color: var(--text-subtle);
+}
+.tree-steps {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  position: relative;
+}
+/* Vertical guide line through the dots. */
+.tree-steps::before {
+  content: "";
+  position: absolute;
+  left: calc(var(--space-3) + 4px);
+  top: 8px;
+  bottom: 8px;
+  width: 1px;
+  background: var(--border);
+  z-index: 0;
+}
+.tree-step {
+  display: grid;
+  grid-template-columns: auto auto 1fr auto;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-2);
+  border-radius: var(--radius-sm);
+  color: var(--text-muted);
+  cursor: pointer;
+  position: relative;
+  z-index: 1;
+  outline: none;
+}
+.tree-step:hover { background: var(--bg); color: var(--text); }
+.tree-step:focus-visible { box-shadow: 0 0 0 2px var(--blue); }
+.tree-num {
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  color: var(--text-subtle);
+  font-variant-numeric: tabular-nums;
+  min-width: 12px;
+  text-align: right;
+}
+.tree-label {
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-medium);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tree-meta {
+  font-size: var(--fs-xs);
+  color: var(--text-subtle);
+  font-variant-numeric: tabular-nums;
+}
+.tree-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--surface);
+  border: 1.5px solid var(--border);
+  flex-shrink: 0;
+}
+.tree-step.running > .tree-dot { border-color: var(--blue); background: var(--blue-lt); }
+.tree-step.running { color: var(--blue); }
+.tree-step.done    > .tree-dot { border-color: var(--green); background: var(--green); }
+.tree-step.done    { color: var(--text); }
+.tree-step.error   > .tree-dot { border-color: var(--red); background: var(--red); }
+.tree-step.error   { color: var(--red); }
+.tree-step.warning > .tree-dot { border-color: var(--yellow); background: var(--yellow-lt); }
+.tree-step.warning { color: var(--yellow); }
+.tree-step.skipped > .tree-dot { border-color: var(--text-muted); border-style: dashed; background: var(--surface); }
+.tree-step.skipped { color: var(--text-muted); font-style: italic; }
+.tree-step.thinking > .tree-dot {
+  border-color: var(--blue);
+  animation: tree-dot-pulse 1.4s ease-in-out infinite;
+}
+@keyframes tree-dot-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(5, 80, 174, 0.4); }
+  50%      { box-shadow: 0 0 0 4px rgba(5, 80, 174, 0); }
+}
+
+/* Nested stages under step-optimizer. */
+.tree-stages {
+  list-style: none;
+  padding: 0;
+  margin: var(--space-2) 0 0 var(--space-6);
+  grid-column: 1 / -1;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+.tree-stage {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+  cursor: pointer;
+  outline: none;
+}
+.tree-stage:hover { background: var(--bg); color: var(--text); }
+.tree-stage:focus-visible { box-shadow: 0 0 0 2px var(--blue); }
+.tree-stage.running > .tree-dot { border-color: var(--blue); background: var(--blue-lt); }
+.tree-stage.done    > .tree-dot { border-color: var(--green); background: var(--green); }
+.tree-stage.error   > .tree-dot { border-color: var(--red); background: var(--red); }
+.tree-stage.aborted > .tree-dot { border-color: var(--yellow); background: var(--yellow); }
+.tree-stage.skipped > .tree-dot { border-color: var(--text-muted); background: var(--surface); border-style: dashed; }
+
+/* Desktop hides the horizontal pipeline-bar; the tree is primary. */
+@media (min-width: 961px) {
+  .pipeline-bar { display: none; }
+  .rail:empty { display: block; }  /* keep dashed outline even without content */
+}
+
+/* Right-rail live activity feed. Every SSE handler that produces
+   user-visible activity calls pushActivity(), which prepends a compact
+   row here. FIFO-capped at 200 rows in app.js so long-running (hpc)
+   sessions can't grow the DOM without bound. */
+.rail-activity { display: block; }
+.activity-feed {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.activity-empty {
+  margin: 0;
+  padding: var(--space-3) 0;
+  color: var(--text-subtle);
+  font-size: var(--fs-xs);
+  font-style: italic;
+}
+.activity-empty.hidden { display: none; }
+.activity-row {
+  display: grid;
+  grid-template-columns: auto auto 1fr;
+  align-items: baseline;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-xs);
+  line-height: 1.35;
+  color: var(--text);
+  outline: none;
+}
+.activity-row:hover { background: var(--bg); }
+.activity-row:focus-visible { box-shadow: 0 0 0 2px var(--blue); }
+.activity-time {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-subtle);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.activity-icon {
+  width: 14px;
+  text-align: center;
+  color: var(--text-subtle);
+}
+.activity-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+}
+.activity-level-agent    > .activity-icon { color: var(--blue); }
+.activity-level-thinking > .activity-icon { color: var(--blue); }
+.activity-level-ok       > .activity-icon { color: var(--green); }
+.activity-level-warn     > .activity-icon { color: var(--yellow); }
+.activity-level-error    > .activity-icon { color: var(--red); }
+.activity-level-error {
+  background: var(--red-lt);
+}
+.activity-level-warn {
+  background: var(--yellow-lt);
+}
+
+/* Run header pill strip — sticks under the pipeline area, always visible
+   while a run is active. Autonomy is the emotional anchor: the AI is in
+   the driver's seat, running for days/weeks, and this strip tells you
+   what mode + backend it's using and how long it's been at it. */
+.run-header-strip {
+  position: sticky;
+  top: var(--header-h);
+  z-index: 90;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  padding: var(--space-2) var(--space-5);
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  font-size: var(--fs-xs);
+}
+.run-header-strip[hidden] { display: none; }
+.run-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  line-height: 1.4;
+  white-space: nowrap;
+}
+.run-pill-label {
+  color: var(--text-subtle);
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  font-size: 10px;
+}
+.run-pill-value {
+  color: var(--text);
+  font-weight: var(--fw-semibold);
+  font-variant-numeric: tabular-nums;
+}
+.run-pill-icon {
+  font-size: 12px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+}
+/* Autonomy is the marquee pill — filled blue so it reads as the primary
+   status: the AI is running, unattended. */
+.run-pill-autonomy {
+  background: var(--blue);
+  color: #fff;
+  border-color: var(--blue);
+}
+.run-pill-autonomy .run-pill-text {
+  font-weight: var(--fw-semibold);
+  letter-spacing: 0.3px;
+}
+.run-pill-elapsed .run-pill-value {
+  font-family: var(--font-mono);
+}
+.run-pill-heartbeat-dot,
+.run-pill-conn-dot {
+  color: var(--text-subtle);
+  transition: color 0.2s;
+  font-size: 10px;
+}
+.run-pill-heartbeat.pulse .run-pill-heartbeat-dot {
+  color: var(--green);
+  animation: hb-pulse 0.5s ease-out;
+}
+.run-pill-heartbeat.is-amber .run-pill-heartbeat-dot {
+  color: var(--yellow);
+}
+@keyframes hb-pulse {
+  0%   { transform: scale(1);   color: var(--green); }
+  50%  { transform: scale(1.6); color: var(--green); }
+  100% { transform: scale(1);   color: var(--green); }
+}
+.run-pill-connection[data-state="connected"]     .run-pill-conn-dot { color: var(--green); }
+.run-pill-connection[data-state="connecting"]    .run-pill-conn-dot { color: var(--yellow); }
+.run-pill-connection[data-state="reconnecting"]  .run-pill-conn-dot { color: var(--yellow); }
+.run-pill-connection[data-state="disconnected"]  .run-pill-conn-dot { color: var(--red); }
+.run-pill-connection .run-pill-value {
+  color: var(--text-muted);
+  font-weight: var(--fw-normal);
+  font-size: 11px;
+}
+
+/* Rails offset extra so the sticky pill strip doesn't overlap them. */
+@media (min-width: 961px) {
+  body:has(.run-header-strip:not([hidden])) .rail {
+    top: calc(var(--header-h) + 34px);
+    max-height: calc(100vh - var(--header-h) - 34px - var(--space-4));
+  }
+}
+
+/* Header mode picker (dev / test / hpc). The mode changes what the AI
+   is allowed to do — hpc uncorks autonomy + a 100k budget cap. Kept in
+   the header so switching is a first-class control, not buried in a
+   settings modal. */
+.mode-picker { position: relative; }
+.mode-picker-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  color: var(--text);
+  font-size: var(--fs-sm);
+  cursor: pointer;
+  transition: background 0.15s;
+}
+.mode-picker-button:hover { background: var(--bg); }
+.mode-picker-label {
+  color: var(--text-subtle);
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  font-size: 10px;
+}
+.mode-picker-value {
+  font-weight: var(--fw-semibold);
+  font-variant-numeric: tabular-nums;
+}
+.mode-picker-chevron {
+  color: var(--text-subtle);
+  font-size: 10px;
+}
+.mode-picker[data-mode="hpc"] .mode-picker-value {
+  color: var(--blue);
+}
+.mode-picker[data-mode="test"] .mode-picker-value {
+  color: var(--text-muted);
+}
+.mode-picker-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 200;
+  min-width: 320px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-md);
+  padding: var(--space-3);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+.mode-picker-popover[hidden] { display: none; }
+.mode-picker-help {
+  margin: 0 0 var(--space-2) 0;
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+}
+.mode-option {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  padding: var(--space-2) var(--space-3);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s;
+}
+.mode-option:hover { background: var(--bg); border-color: var(--text-subtle); }
+.mode-option.active {
+  background: var(--blue-lt);
+  border-color: var(--blue);
+}
+.mode-option-name {
+  font-weight: var(--fw-semibold);
+  font-size: var(--fs-sm);
+  color: var(--text);
+  text-transform: lowercase;
+  font-variant-numeric: tabular-nums;
+}
+.mode-option-desc {
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+  line-height: 1.4;
+}
+
+/* Loose-schema requirements header (C10). Above the beam form we now
+   render the goal + objectives/constraints/available_elements as chips,
+   so the user's declared intent is scannable at a glance. The beam form
+   below stays editable in dev/test for the pre-Confirm workflow. */
+.req-header {
+  padding-bottom: var(--space-3);
+  margin-bottom: var(--space-3);
+  border-bottom: 1px solid var(--border);
+}
+.req-goal {
+  margin: 0 0 var(--space-3) 0;
+  font-size: var(--fs-lg);
+  font-weight: var(--fw-semibold);
+  color: var(--text);
+  line-height: 1.35;
+}
+.req-goal-label {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--blue-lt);
+  color: var(--blue);
+  font-size: 10px;
+  font-weight: var(--fw-semibold);
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  margin-right: var(--space-2);
+  vertical-align: middle;
+}
+.req-chip-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: var(--space-3);
+}
+.req-chip-section h5 {
+  margin: 0 0 var(--space-2) 0;
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-semibold);
+  color: var(--text-subtle);
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+.req-chip-count {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-2);
+  color: var(--text-muted);
+  font-size: 10px;
+  font-weight: var(--fw-medium);
+  text-transform: none;
+  letter-spacing: 0;
+}
+.req-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+.req-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  font-size: var(--fs-xs);
+  color: var(--text);
+  line-height: 1.4;
+}
+.req-chip-empty {
+  margin: 0;
+  color: var(--text-subtle);
+  font-size: var(--fs-xs);
+  font-style: italic;
+}
+
+/* Incoming beam variants — described (editable), file (path readout),
+   periodic (notice with warn tag). */
+.req-incoming {
+  margin-top: var(--space-4);
+}
+.req-incoming h4 {
+  margin: 0 0 var(--space-2) 0;
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-semibold);
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+.req-incoming-tag {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 10px;
+  font-weight: var(--fw-medium);
+  text-transform: lowercase;
+  letter-spacing: 0.3px;
+}
+.req-incoming-tag-warn { background: var(--yellow-lt); color: var(--yellow); }
+.req-incoming-path { margin: 0; }
+.req-incoming-path code {
+  display: inline-block;
+  padding: 4px 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-xs);
+}
+.req-incoming-note {
+  margin: 0;
+  padding: var(--space-3);
+  background: var(--yellow-lt);
+  color: var(--text);
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-xs);
+}
+
+/* Fast-path source chips (C11). Shown in the prompt card when files
+   are uploaded, and mirrored into the run-header strip during the run
+   so the source stays visible after the prompt card is scrolled past. */
+.fast-path-preview {
+  display: flex;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  margin-top: var(--space-3);
+}
+.fast-path-preview[hidden] { display: none; }
+.fast-path-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 10px;
+  border-radius: var(--radius-pill);
+  font-size: var(--fs-xs);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--text);
+}
+.fast-path-chip-lattice { background: var(--blue-lt); border-color: var(--blue); color: var(--blue); }
+.fast-path-chip-beam    { background: var(--blue-lt); border-color: var(--blue); color: var(--blue); }
+.fast-path-chip-full    { background: var(--green-lt); border-color: var(--green); color: var(--green); font-weight: var(--fw-semibold); }
+
+.run-pill-fp {
+  background: var(--blue-lt);
+  color: var(--blue);
+  border-color: var(--blue);
+  text-transform: lowercase;
+  letter-spacing: 0.2px;
+}
+
+/* Advanced VOCS-override collapsible in the prompt card. Empty by
+   default so newcomers aren't overwhelmed. Power users open it to pin
+   variables + objectives before startRun. */
+.vocs-override {
+  margin-top: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: var(--space-3);
+  background: var(--surface-2);
+}
+.vocs-override > summary {
+  cursor: pointer;
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-semibold);
+  color: var(--text);
+  outline: none;
+  padding: var(--space-1) 0;
+}
+.vocs-override[open] > summary { margin-bottom: var(--space-3); }
+.vocs-help {
+  margin: 0 0 var(--space-3) 0;
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+}
+.vocs-help code {
+  background: var(--surface);
+  padding: 1px 4px;
+  border-radius: var(--radius-sm);
+  font-size: 11px;
+}
+.vocs-block { margin-bottom: var(--space-3); }
+.vocs-block:last-child { margin-bottom: 0; }
+.vocs-block-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: var(--space-2);
+}
+.vocs-block-head h5 {
+  margin: 0;
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-semibold);
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  color: var(--text-subtle);
+}
+.btn-sm { font-size: 11px; padding: 3px 8px; }
+.vocs-var-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--fs-xs);
+}
+.vocs-var-table th {
+  text-align: left;
+  padding: 3px 6px;
+  font-weight: var(--fw-medium);
+  color: var(--text-subtle);
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  border-bottom: 1px solid var(--border);
+}
+.vocs-var-table td { padding: 3px; }
+.vocs-var-table input {
+  width: 100%;
+  padding: 3px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-xs);
+  background: var(--surface);
+  color: var(--text);
+}
+.vocs-var-table .vocs-var-name { font-family: var(--font-mono); font-size: 11px; }
+.vocs-obj-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+.vocs-obj-row {
+  display: flex;
+  gap: var(--space-1);
+  align-items: center;
+}
+.vocs-obj-row input {
+  flex: 1;
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-xs);
+  background: var(--surface);
+  color: var(--text);
+}
+.vocs-remove {
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text-subtle);
+  padding: 2px 8px;
+  cursor: pointer;
+  font-size: 12px;
+}
+.vocs-remove:hover { background: var(--red-lt); color: var(--red); border-color: var(--red); }
+.vocs-empty {
+  margin: 0;
+  color: var(--text-subtle);
+  font-size: var(--fs-xs);
+  font-style: italic;
+}
+.vocs-empty[hidden] { display: none; }
+
 .card {
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  padding: 20px;
+  padding: var(--space-5);
   box-shadow: var(--shadow);
 }
 .card-title {
-  font-size: 13px;
-  font-weight: 600;
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-semibold);
   color: var(--text-muted);
   text-transform: uppercase;
   letter-spacing: .04em;
-  margin-bottom: 12px;
+  margin-bottom: var(--space-3);
 }
-.card-subtitle { font-size: 13px; color: var(--text-muted); margin-bottom: 12px; }
-.card-actions { display: flex; align-items: center; gap: 10px; margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--border); }
+.card-subtitle { font-size: var(--fs-sm); color: var(--text-muted); margin-bottom: var(--space-3); }
+.card-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  margin-top: var(--space-4);
+  padding-top: var(--space-4);
+  border-top: 1px solid var(--border);
+}
 
 .btn {
-  padding: 6px 14px;
+  padding: var(--space-1) var(--space-3);
   border-radius: var(--radius);
-  font-weight: 500;
+  font-weight: var(--fw-medium);
   border: 1px solid transparent;
   transition: opacity .15s;
 }
@@ -134,7 +913,7 @@ header {
 textarea#prompt-input {
   width: 100%;
   min-height: 100px;
-  padding: 10px;
+  padding: var(--space-3);
   border: 1px solid var(--border);
   border-radius: var(--radius);
   resize: vertical;
@@ -142,13 +921,80 @@ textarea#prompt-input {
 }
 textarea#prompt-input:focus { outline: none; border-color: var(--blue); box-shadow: 0 0 0 3px var(--blue-lt); }
 textarea#prompt-input:read-only { background: var(--bg); cursor: not-allowed; }
-.prompt-actions { display: flex; align-items: center; gap: 12px; margin-top: 10px; }
-.prompt-example { font-size: 12px; color: var(--text-muted); cursor: pointer; text-decoration: underline; }
+.prompt-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  margin-top: var(--space-3);
+}
+
+/* Upload rows in the prompt card. Users drop a .lte + beam.pkl to trigger
+   the LLM-free fast path; both are optional (a prompt-only run still
+   works when neither is set). */
+.upload-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  margin-top: var(--space-3);
+  padding-top: var(--space-3);
+  border-top: 1px dashed var(--border);
+}
+.upload-field {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--fs-sm);
+  color: var(--text);
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  cursor: pointer;
+}
+.upload-field:hover { background: var(--bg); }
+.upload-field input[type="file"] {
+  font-size: var(--fs-sm);
+  max-width: 220px;
+  color: var(--text-muted);
+}
+.upload-field-label {
+  font-weight: var(--fw-medium);
+  color: var(--text-muted);
+}
+.upload-field-status {
+  font-size: var(--fs-xs);
+  color: var(--green);
+  font-variant-numeric: tabular-nums;
+}
+.upload-clear {
+  background: transparent;
+  border: none;
+  color: var(--text-muted);
+  font-size: var(--fs-sm);
+  cursor: pointer;
+  padding: 0 var(--space-1);
+}
+.upload-clear:hover { color: var(--red); }
+.upload-hint {
+  flex: 1 1 100%;
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+  margin: 0;
+}
+.prompt-example {
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+  cursor: pointer;
+  text-decoration: underline;
+}
 .prompt-example:hover { color: var(--blue); }
 .thinking-placeholder {
-  display: flex; align-items: center; gap: 8px;
-  font-size: 13px; color: var(--text-muted);
-  padding: 4px 0;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--fs-sm);
+  color: var(--text-muted);
+  padding: var(--space-1) 0;
 }
 
 .section { display: none; }
@@ -593,6 +1439,30 @@ line.sim-plot-betay.best-tuned      { stroke: var(--red);  stroke-width: 2; }
   color: var(--green);
   border-radius: var(--radius);
   font-size: 13px;
+}
+.opt-budget-auto {
+  margin: 0;
+  padding: 10px 14px;
+  background: var(--blue-lt);
+  color: var(--text);
+  border: 1px solid var(--blue);
+  border-radius: var(--radius);
+  font-size: 13px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.opt-budget-auto-pill {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--blue);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  flex-shrink: 0;
 }
 
 .opt-progress { font-variant-numeric: tabular-nums; }
@@ -1061,49 +1931,52 @@ circle.opt-plot-dot    { fill: var(--text-muted); opacity: .55; }
 .pareto-row-recommended { background: var(--yellow-lt); }
 .pareto-row-recommended td { font-weight: 600; }
 
-/* -- Stage accordion (step 3 commit 5) -------------------------------- */
-.stage-accordion { display: flex; flex-direction: column; gap: 8px; }
+/* -- Stage accordion (step 3 commit 5) --------------------------------
+   Original rules used a dark-theme palette (#1a1d24 background, #6ee7a3
+   / #ff8080 status colors) that never matched the rest of the light UI.
+   Redesign commit 1 swaps to shared tokens so cards look native to the
+   surrounding cards. */
 .stage-card {
-  border: 1px solid var(--bg);
-  border-radius: 6px;
-  background: var(--card-bg, #1a1d24);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
   overflow: hidden;
 }
 .stage-card-header {
   display: flex;
   align-items: center;
-  gap: 12px;
-  padding: 8px 12px;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-3);
   cursor: pointer;
   user-select: none;
-  background: rgba(255, 255, 255, 0.02);
+  background: var(--surface-2);
 }
-.stage-card-header:hover { background: rgba(255, 255, 255, 0.04); }
+.stage-card-header:hover { background: var(--bg); }
 .stage-card-id {
   font-variant-numeric: tabular-nums;
-  font-weight: 600;
+  font-weight: var(--fw-semibold);
   color: var(--text-muted);
   min-width: 60px;
 }
 .stage-card-desc { flex: 1; }
 .stage-card-status {
-  font-size: 11px;
+  font-size: var(--fs-xs);
   text-transform: uppercase;
   letter-spacing: 0.04em;
-  padding: 2px 8px;
-  border-radius: 10px;
-  font-weight: 600;
+  padding: 2px var(--space-2);
+  border-radius: var(--radius-pill);
+  font-weight: var(--fw-semibold);
 }
 .stage-card-status.running { background: var(--yellow-lt); color: var(--yellow); }
-.stage-card-status.done    { background: rgba(0, 200, 100, 0.15); color: #6ee7a3; }
-.stage-card-status.error   { background: rgba(220, 60, 60, 0.15); color: #ff8080; }
+.stage-card-status.done    { background: var(--green-lt); color: var(--green); }
+.stage-card-status.error   { background: var(--red-lt); color: var(--red); }
 /* Step-6 abort: distinct from 'error' — the optimizer succeeded but the
    judge vetoed. Uses the yellow/warning palette rather than red. */
 .stage-card-status.aborted { background: var(--yellow-lt); color: var(--yellow); border: 1px dashed var(--yellow); }
 .stage-card-status.skipped { color: var(--text-muted); border: 1px dashed var(--text-muted); }
 .stage-card-body {
-  padding: 12px;
-  border-top: 1px solid var(--bg);
+  padding: var(--space-3);
+  border-top: 1px solid var(--border);
   font-size: 12px;
 }
 .stage-card-body.hidden { display: none; }
@@ -1117,62 +1990,116 @@ circle.opt-plot-dot    { fill: var(--text-muted); opacity: .55; }
 
 /* Per-stage report block appended by renderReport (step 4 commit 3) */
 .stage-report {
-  margin-top: 12px;
-  padding-top: 10px;
-  border-top: 1px dashed var(--bg);
+  margin-top: var(--space-3);
+  padding-top: var(--space-3);
+  border-top: 1px dashed var(--border);
   font-size: 12px;
 }
 .stage-report-notes {
   color: var(--text);
-  margin-bottom: 6px;
-  line-height: 1.5;
+  margin-bottom: var(--space-2);
+  line-height: var(--lh-base);
 }
 .stage-report-metrics { display: flex; flex-direction: column; gap: 2px; }
 
 /* Step-5 per-stage judge verdict chip (rendered inside .stage-card-body) */
 .stage-verdict-chip {
-  margin-top: 10px;
-  padding: 8px 10px;
-  border-radius: 6px;
+  margin-top: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius);
   font-size: 12px;
   line-height: 1.45;
-  border: 1px solid var(--bg);
+  border: 1px solid var(--border);
 }
-.stage-verdict-chip.pass    { background: rgba(0, 200, 100, 0.08); color: #6ee7a3; }
-.stage-verdict-chip.fail    { background: rgba(220, 60, 60, 0.08); color: #ff8080; }
-.stage-verdict-chip.neutral { color: var(--text-muted); }
-.stage-verdict-chip-label { font-weight: 600; text-transform: uppercase; letter-spacing: 0.4px; }
+.stage-verdict-chip.pass    { background: var(--green-lt); color: var(--green); border-color: var(--green); }
+.stage-verdict-chip.fail    { background: var(--red-lt); color: var(--red); border-color: var(--red); }
+.stage-verdict-chip.neutral { background: var(--surface-2); color: var(--text-muted); }
+.stage-verdict-chip-placeholder {
+  border-style: dashed;
+  background: var(--bg);
+  color: var(--text-subtle);
+  font-style: italic;
+}
+.stage-verdict-chip-label { font-weight: var(--fw-semibold); text-transform: uppercase; letter-spacing: 0.4px; }
 .stage-verdict-chip-conf  { color: var(--text-muted); font-variant-numeric: tabular-nums; }
 .stage-verdict-chip-reason {
   color: var(--text);
-  margin-top: 4px;
-  font-weight: 400;
+  margin-top: var(--space-1);
+  font-weight: var(--fw-normal);
+}
+
+/* Sense-aware MetricValue delta coloring (C12). */
+.stage-metric-row-full {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: 3px 0;
+  font-variant-numeric: tabular-nums;
+}
+.stage-metric-label { color: var(--text-muted); }
+.stage-metric-values {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+}
+.stage-metric-initial { color: var(--text-subtle); }
+.stage-metric-arrow   { color: var(--text-subtle); }
+.stage-metric-value   { color: var(--text); font-weight: var(--fw-semibold); }
+.stage-metric-delta { font-size: 11px; padding: 0 6px; border-radius: var(--radius-pill); }
+.metric-delta-better  { color: var(--green); background: var(--green-lt); }
+.metric-delta-worse   { color: var(--red); background: var(--red-lt); }
+.metric-delta-neutral { color: var(--text-subtle); background: var(--surface-2); }
+
+/* Deterministic-report badge on the report hero (C12). */
+.report-pill-deterministic {
+  background: var(--slate-lt);
+  color: var(--slate);
+  cursor: help;
+}
+
+/* Banners are now hosted inside the right rail (C13) so they don't push
+   the main content down and are always in the same place. Compact them
+   to match the rail chrome. */
+.rail #retry-banner, .rail #error-banner {
+  margin-bottom: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-xs);
+}
+.rail #error-banner { background: var(--red-lt); color: var(--red); border: 1px solid var(--red); }
+.rail #retry-banner {
+  background: var(--yellow-lt);
+  color: var(--yellow);
+  border: 1px solid var(--yellow);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
 }
 
 /* Step-6 attempt history (only rendered when prior_attempts is non-empty) */
 .stage-attempts {
-  margin-top: 10px;
-  padding: 8px 10px;
+  margin-top: var(--space-3);
+  padding: var(--space-2) var(--space-3);
   border: 1px dashed var(--border);
-  border-radius: 6px;
-  background: var(--bg);
+  border-radius: var(--radius);
+  background: var(--surface-2);
   font-size: 12px;
 }
 .stage-attempts-heading {
   color: var(--text-muted);
   text-transform: uppercase;
-  font-size: 11px;
+  font-size: var(--fs-xs);
   letter-spacing: 0.4px;
-  margin-bottom: 6px;
+  margin-bottom: var(--space-2);
 }
 .stage-attempt-row {
-  padding: 4px 0;
+  padding: var(--space-1) 0;
   border-top: 1px dotted var(--border);
 }
 .stage-attempt-row:first-of-type { border-top: none; }
 .stage-attempt-top {
   display: flex;
-  gap: 12px;
+  gap: var(--space-3);
   align-items: baseline;
   font-variant-numeric: tabular-nums;
 }
@@ -1180,7 +2107,7 @@ circle.opt-plot-dot    { fill: var(--text-muted); opacity: .55; }
 .stage-attempt-loss { color: var(--text); }
 .stage-attempt-action {
   color: var(--yellow);
-  font-size: 11px;
+  font-size: var(--fs-xs);
   text-transform: uppercase;
   letter-spacing: 0.3px;
   margin-left: auto;

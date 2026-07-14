@@ -199,6 +199,73 @@ def test_parser_use_directive_accepts_variant_syntaxes():
         assert parse_lte(text).lattice.name == "LINE1"
 
 
+def test_parser_use_directive_accepts_quoted_beamline_name():
+    """Regression: real Elegant decks often quote the USE argument (e.g.
+    `USE,"GUNTOYAGBEND"`). The pre-fix parser only matched `\\w+` and
+    rejected quoted names with 'malformed USE directive', which killed
+    every real-world lattice file dropped into the UI."""
+    for use_line in (
+        'USE,"GUNTOYAGBEND"',
+        'USE, "GUNTOYAGBEND"',
+        'USE = "GUNTOYAGBEND"',
+        'USE "GUNTOYAGBEND"',
+        "USE, 'GUNTOYAGBEND'",
+    ):
+        text = f"""
+        D: DRIF, L=1.0
+        GUNTOYAGBEND: LINE=(D, D)
+        {use_line}
+        """
+        assert parse_lte(text).lattice.name == "GUNTOYAGBEND"
+
+
+def test_parser_accepts_quoted_element_definition_names():
+    """Regression: real Elegant decks (e.g. Argonne ANL LTS) quote element
+    names that contain namespace separators like ':' — `"LTS:Q1": QUAD,...`.
+    The pre-fix def regex was `^(\\w+):(\\w+)` and silently skipped these
+    as 'unrecognized', which then broke every LINE reference to them
+    with 'unresolved element'. Both quoted and unquoted defs must work."""
+    text = """
+    "LTS:Q1": KQUAD, L=0.08, K1=100.0
+    "ExitQ1": DRIF, L=0.21
+    Q1Q2:    DRIF, L=0.017
+    MAIN: LINE=("ExitQ1", "LTS:Q1", Q1Q2)
+    USE, "MAIN"
+    """
+    parsed = parse_lte(text)
+    assert parsed.lattice.name == "MAIN"
+    assert [e.kind for e in parsed.lattice.elements] == ["drift", "quadrupole", "drift"]
+    # Names round-trip in uppercase per the parser's canonicalization.
+    assert [e.name for e in parsed.lattice.elements] == ["ExitQ1", "LTS:Q1", "Q1Q2"]
+
+
+def test_parser_accepts_quoted_beamline_definition_names():
+    text = """
+    D: DRIF, L=1.0
+    "MY:LINE": LINE=(D, D, D)
+    USE, "MY:LINE"
+    """
+    parsed = parse_lte(text)
+    assert parsed.lattice.name == "MY:LINE"
+    assert len(parsed.lattice.elements) == 3
+
+
+def test_parser_line_body_accepts_quoted_element_references():
+    """LINE=("QF", "D", "QD") — quoted refs should resolve to the same
+    element_defs entries as the unquoted definitions."""
+    text = """
+    QF: KQUAD, L=0.2, K1=1.0
+    QD: KQUAD, L=0.2, K1=-1.0
+    D:  DRIF,  L=1.0
+    RING: LINE=("QF", "D", "QD", "D")
+    USE, RING
+    """
+    parsed = parse_lte(text)
+    assert [e.kind for e in parsed.lattice.elements] == [
+        "quadrupole", "drift", "quadrupole", "drift",
+    ]
+
+
 def test_parser_use_of_unknown_beamline_raises():
     text = """
     D: DRIF, L=1.0
