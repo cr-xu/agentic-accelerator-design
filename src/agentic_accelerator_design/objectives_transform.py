@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Annotated, Any, Literal, Union
 
 from pydantic import BaseModel, Field, TypeAdapter
@@ -284,3 +286,169 @@ def transform_objectives_regex(
         typed.append(MinimizeFinalBeta())
 
     return typed
+
+
+# ---------------------------------------------------------------------------
+# ObjectiveProgram (M2): LLM writes a Python objective function; the four
+# typed classes above are the legacy path the consumer swap will delete. This
+# section adds the new machinery alongside — no consumer wires into it yet.
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ObjectiveProgram:
+    """LLM-written (or hand-authored fallback) objective function for BO.
+
+    ``source`` defines a callable ``def objective(sim_output) -> dict[str, float]``
+    whose returned dict is fed directly to Xopt as per-objective residuals to
+    MINIMIZE. All maximize/target/sign handling lives IN the source itself, not
+    in the surrounding pipeline — the transform (LLM or regex) is responsible
+    for baking those in.
+
+    ``name`` identifies the program in logs, reuse, and the M4 memory library;
+    ``rationale`` is a short physics explanation the reporter surfaces so a
+    physicist can sanity-check the translation (e.g. "|R_16|/σ_x proxy; assumes
+    no RF between injection and screen").
+    """
+
+    name: str
+    source: str
+    rationale: str = ""
+
+
+def compile_objective_program(
+    program: ObjectiveProgram,
+) -> Callable[[Any], dict[str, float] | None]:
+    """Compile the program's source once and return the ``objective(sim_output)``
+    callable. Raises ``SyntaxError`` if the source doesn't parse, ``ValueError``
+    if it doesn't define a callable named ``objective``."""
+    namespace: dict[str, Any] = {}
+    code = compile(program.source, f"<objective:{program.name}>", "exec")
+    exec(code, namespace)
+    fn = namespace.get("objective")
+    if fn is None or not callable(fn):
+        raise ValueError(
+            f"ObjectiveProgram {program.name!r} source did not define a "
+            "callable named `objective`"
+        )
+    return fn
+
+
+def run_objective_program(
+    fn: Callable[[Any], dict[str, float] | None], sim_output: Any
+) -> dict[str, float] | None:
+    """Invoke a compiled objective function and validate its return.
+
+    Returns ``None`` on any exception, or on a return that isn't a
+    ``dict[str, finite float]`` — the same signal :func:`evaluate_objectives`
+    uses for a failed simulation, so BO logs the iteration as infeasible and
+    keeps going instead of crashing the whole run.
+    """
+    try:
+        result = fn(sim_output)
+    except Exception as exc:
+        logger.warning("Objective function raised: %s", exc)
+        return None
+    if not isinstance(result, dict):
+        logger.warning(
+            "Objective function returned %s; expected dict[str, float]",
+            type(result).__name__,
+        )
+        return None
+    losses: dict[str, float] = {}
+    for key, value in result.items():
+        if not isinstance(key, str):
+            logger.warning("Objective residual key %r is not a string", key)
+            return None
+        try:
+            v = float(value)
+        except (TypeError, ValueError):
+            logger.warning(
+                "Objective residual %r has non-numeric value %r", key, value
+            )
+            return None
+        if not math.isfinite(v):
+            logger.warning("Objective residual %r is non-finite (%r)", key, v)
+            return None
+        losses[key] = v
+    return losses
+
+
+def transform_objectives_regex_to_program(
+    requirements: ParsedRequirements,
+) -> ObjectiveProgram:
+    """Regex-driven fallback that emits an :class:`ObjectiveProgram` whose
+    source hand-computes the same residuals today's typed-class evaluator
+    would — TwissMatch (β/α normalized/absolute residuals) and MinimizeFinalBeta.
+
+    Chromaticity match is intentionally NOT translated here: its residual needs
+    a three-energy re-track with access to the lattice, which lives outside the
+    ``sim_output`` surface an objective function can reach. A rationale note
+    records that so the caller (or M4 memory review) can see what was skipped.
+    """
+    typed = transform_objectives_regex(requirements)
+    lines: list[str] = [
+        "def objective(sim_output):",
+        '    """Auto-generated regex-fallback objective."""',
+        "    out = sim_output.result.outgoing",
+        "    losses = {}",
+    ]
+    notes: list[str] = []
+    scorable_emitted = False
+    for obj in typed:
+        if isinstance(obj, TwissMatch):
+            if obj.beta_x_m is not None:
+                lines.append(
+                    f'    losses["beta_x_match"] = '
+                    f"((out.beta_x_m - {obj.beta_x_m!r}) / {obj.beta_x_m!r}) ** 2"
+                )
+                scorable_emitted = True
+            if obj.beta_y_m is not None:
+                lines.append(
+                    f'    losses["beta_y_match"] = '
+                    f"((out.beta_y_m - {obj.beta_y_m!r}) / {obj.beta_y_m!r}) ** 2"
+                )
+                scorable_emitted = True
+            if obj.alpha_x is not None:
+                lines.append(
+                    f'    losses["alpha_x_match"] = '
+                    f"(out.alpha_x - {obj.alpha_x!r}) ** 2"
+                )
+                scorable_emitted = True
+            if obj.alpha_y is not None:
+                lines.append(
+                    f'    losses["alpha_y_match"] = '
+                    f"(out.alpha_y - {obj.alpha_y!r}) ** 2"
+                )
+                scorable_emitted = True
+        elif isinstance(obj, MinimizeFinalBeta):
+            planes = obj.planes or ["x", "y"]
+            if "x" in planes:
+                lines.append('    losses["final_beta_x"] = float(out.beta_x_m)')
+                scorable_emitted = True
+            if "y" in planes:
+                lines.append('    losses["final_beta_y"] = float(out.beta_y_m)')
+                scorable_emitted = True
+        elif isinstance(obj, ChromaticityMatch):
+            notes.append(
+                "chromaticity match not translated by regex fallback "
+                "(needs 3-energy re-track outside sim_output surface)"
+            )
+        elif isinstance(obj, FreeTextObjective):
+            notes.append(f"free-text objective not translated: {obj.description[:100]}")
+    if not scorable_emitted:
+        lines.extend(
+            [
+                '    losses["final_beta_x"] = float(out.beta_x_m)',
+                '    losses["final_beta_y"] = float(out.beta_y_m)',
+            ]
+        )
+        notes.append(
+            "no scorable objectives recognized; falling back to minimize final β"
+        )
+    lines.append("    return losses")
+    source = "\n".join(lines) + "\n"
+    rationale = " · ".join(notes) if notes else "regex-derived from free-text objectives"
+    return ObjectiveProgram(
+        name="regex_fallback", source=source, rationale=rationale
+    )
