@@ -22,7 +22,7 @@ from ..simulation import (
     total_energy_eV,
 )
 from . import register_backend
-from .output import CheetahOutput
+from .output import CheetahOutput, CheetahPerElement
 
 DEFAULT_NUM_PARTICLES = 2000
 
@@ -158,6 +158,58 @@ def _safe_dispersion(beam: Any, attr: str) -> float:
     return v if math.isfinite(v) else 0.0
 
 
+def _safe_moment(beam: Any, attr: str) -> float:
+    """Read a scalar beam moment as a finite float, coercing missing / non-finite
+    values to 0.0. Cheetah exposes sample moments that can be nan on tiny beams
+    or when a Cheetah version doesn't carry the attribute; either way we don't
+    want to poison an objective function with a nan."""
+    value = getattr(beam, attr, None)
+    if value is None:
+        return 0.0
+    v = _as_float(value)
+    return v if math.isfinite(v) else 0.0
+
+
+def _num_particles(beam: Any) -> int:
+    """Best-effort count of particles carried by the beam. Zero when the
+    attribute isn't there (ParameterBeam doesn't carry individual particles)."""
+    value = getattr(beam, "num_particles", None)
+    if value is None:
+        return 0
+    try:
+        return int(_as_float(value))
+    except (ValueError, TypeError):
+        return 0
+
+
+def _cheetah_per_element(beam: Any, s: float, src: Any | None) -> CheetahPerElement:
+    """Widened Cheetah per-element view exposing everything the tracked beam
+    computes for free — bunch length, momentum spread, trajectory centroid,
+    normalized emittances, particle-survival count. ``src`` is the source
+    lattice element the beam just exited (None for the initial-beam entry)."""
+    return CheetahPerElement(
+        s_m=float(s),
+        name=src.name if src is not None else None,
+        kind=src.kind if src is not None else None,
+        beta_x_m=_as_float(beam.beta_x),
+        beta_y_m=_as_float(beam.beta_y),
+        alpha_x=_as_float(beam.alpha_x),
+        alpha_y=_as_float(beam.alpha_y),
+        sigma_x_m=_as_float(beam.sigma_x),
+        sigma_y_m=_as_float(beam.sigma_y),
+        sigma_tau_m=_safe_moment(beam, "sigma_tau"),
+        sigma_p=_safe_moment(beam, "sigma_p"),
+        mu_x_m=_safe_moment(beam, "mu_x"),
+        mu_y_m=_safe_moment(beam, "mu_y"),
+        dispersion_x_m=_safe_dispersion(beam, "dispersion_x"),
+        dispersion_y_m=_safe_dispersion(beam, "dispersion_y"),
+        emittance_x_normalized_m_rad=_safe_moment(beam, "normalized_emittance_x"),
+        emittance_y_normalized_m_rad=_safe_moment(beam, "normalized_emittance_y"),
+        energy_eV=_as_float(beam.energy),
+        num_particles_alive=_num_particles(beam),
+    )
+
+
 _SUPPORTED_KINDS: set[str] = {
     "drift",
     "quadrupole",
@@ -257,6 +309,7 @@ class CheetahBackend:
                 warnings.append(warn)
 
         points = [_twiss_point(incoming, 0.0)]
+        full_points = [_cheetah_per_element(incoming, 0.0, None)]
         current = incoming
         s = 0.0
         for ch_el, src in zip(elements, lattice.elements):
@@ -272,11 +325,13 @@ class CheetahBackend:
                         total_length_m=s,
                         warnings=warnings,
                         error=f"Tracking failed at element {src.name!r}: {exc}",
-                    )
+                    ),
+                    per_element_full=full_points,
                 )
             s += src.length_m
             pt = _twiss_point(current, s)
             points.append(pt)
+            full_points.append(_cheetah_per_element(current, s, src))
             if not (math.isfinite(pt.beta_x_m) and math.isfinite(pt.beta_y_m)):
                 return CheetahOutput(
                     result=SimulationResult(
@@ -290,7 +345,8 @@ class CheetahBackend:
                             f"Beam envelope diverged after element {src.name!r} "
                             f"(beta_x={pt.beta_x_m}, beta_y={pt.beta_y_m})"
                         ),
-                    )
+                    ),
+                    per_element_full=full_points,
                 )
 
         return CheetahOutput(
@@ -301,7 +357,8 @@ class CheetahBackend:
                 per_element=points,
                 total_length_m=s,
                 warnings=warnings,
-            )
+            ),
+            per_element_full=full_points,
         )
 
 

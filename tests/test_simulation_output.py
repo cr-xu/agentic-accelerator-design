@@ -16,6 +16,7 @@ from agentic_accelerator_design.simulation import (
 )
 from agentic_accelerator_design.simulation_backends.output import (
     CheetahOutput,
+    CheetahPerElement,
     ElegantOutput,
     SimulationOutput,
 )
@@ -94,3 +95,39 @@ def test_simulate_design_full_returns_cheetah_output():
     output = simulate_design_full(_proton_beam(), _drift_lattice(), backend="cheetah")
     assert isinstance(output, CheetahOutput)
     assert output.result.status == "ok"
+
+
+def test_cheetah_output_carries_widened_per_element_view():
+    """CheetahOutput.per_element_full exposes bunch length, momentum spread,
+    trajectory centroid, normalized emittances, and particle survival — the
+    fields an LLM-written objective can read that the flat TwissPoint can't."""
+    output = simulate_design_full(_proton_beam(), _drift_lattice(), backend="cheetah")
+    assert isinstance(output, CheetahOutput)
+    # One entry before the drift + one after = 2 total.
+    assert len(output.per_element_full) == 2
+    initial, final = output.per_element_full
+    # Initial entry has no source element.
+    assert initial.name is None
+    assert initial.kind is None
+    # After the drift, name/kind identify the element we just exited.
+    assert final.name == "D1"
+    assert final.kind == "drift"
+    # Every widened field lands as a finite value on both entries.
+    for entry in (initial, final):
+        assert isinstance(entry, CheetahPerElement)
+        assert entry.num_particles_alive > 0
+        for attr in (
+            "beta_x_m",
+            "beta_y_m",
+            "sigma_x_m",
+            "sigma_y_m",
+            "sigma_tau_m",
+            "sigma_p",
+            "mu_x_m",
+            "mu_y_m",
+            "emittance_x_normalized_m_rad",
+            "emittance_y_normalized_m_rad",
+            "energy_eV",
+        ):
+            value = getattr(entry, attr)
+            assert isinstance(value, float)
