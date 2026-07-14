@@ -22,6 +22,7 @@ from ..simulation import (
     total_energy_eV,
 )
 from . import register_backend
+from .output import CheetahOutput
 
 DEFAULT_NUM_PARTICLES = 2000
 
@@ -195,7 +196,7 @@ class CheetahBackend:
         *,
         seed: int = 0,
         num_particles: int = DEFAULT_NUM_PARTICLES,
-    ) -> SimulationResult:
+    ) -> CheetahOutput:
         from ..simulation import MissingDependencyError
 
         try:
@@ -262,39 +263,45 @@ class CheetahBackend:
             try:
                 current = ch_el.track(current)
             except Exception as exc:
-                return SimulationResult(
-                    status="failed",
-                    incoming=points[0],
-                    outgoing=points[-1],
-                    per_element=points,
-                    total_length_m=s,
-                    warnings=warnings,
-                    error=f"Tracking failed at element {src.name!r}: {exc}",
+                return CheetahOutput(
+                    result=SimulationResult(
+                        status="failed",
+                        incoming=points[0],
+                        outgoing=points[-1],
+                        per_element=points,
+                        total_length_m=s,
+                        warnings=warnings,
+                        error=f"Tracking failed at element {src.name!r}: {exc}",
+                    )
                 )
             s += src.length_m
             pt = _twiss_point(current, s)
             points.append(pt)
             if not (math.isfinite(pt.beta_x_m) and math.isfinite(pt.beta_y_m)):
-                return SimulationResult(
-                    status="failed",
-                    incoming=points[0],
-                    outgoing=pt,
-                    per_element=points,
-                    total_length_m=s,
-                    warnings=warnings,
-                    error=(
-                        f"Beam envelope diverged after element {src.name!r} "
-                        f"(beta_x={pt.beta_x_m}, beta_y={pt.beta_y_m})"
-                    ),
+                return CheetahOutput(
+                    result=SimulationResult(
+                        status="failed",
+                        incoming=points[0],
+                        outgoing=pt,
+                        per_element=points,
+                        total_length_m=s,
+                        warnings=warnings,
+                        error=(
+                            f"Beam envelope diverged after element {src.name!r} "
+                            f"(beta_x={pt.beta_x_m}, beta_y={pt.beta_y_m})"
+                        ),
+                    )
                 )
 
-        return SimulationResult(
-            status="ok",
-            incoming=points[0],
-            outgoing=points[-1],
-            per_element=points,
-            total_length_m=s,
-            warnings=warnings,
+        return CheetahOutput(
+            result=SimulationResult(
+                status="ok",
+                incoming=points[0],
+                outgoing=points[-1],
+                per_element=points,
+                total_length_m=s,
+                warnings=warnings,
+            )
         )
 
 

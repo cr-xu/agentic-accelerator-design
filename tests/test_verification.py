@@ -99,7 +99,12 @@ class _StubBackend:
     def simulate(self, beam, lattice, *, seed, num_particles):
         if self._raises is not None:
             raise self._raises
-        return self._response
+        # Backend contract post-M1: return a SimulationOutput wrapping the
+        # flat SimulationResult; simulate_design unwraps at the boundary.
+        from agentic_accelerator_design.simulation_backends.output import (
+            SimulationOutput,
+        )
+        return SimulationOutput(result=self._response)
 
 
 @pytest.fixture

@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from typing import Protocol, runtime_checkable
 
-from ..models import BeamInput, LatticeDesign, SimulationResult
+from ..models import BeamInput, LatticeDesign
+from .output import SimulationOutput
 
 
 @runtime_checkable
@@ -13,10 +14,13 @@ class SimulationBackend(Protocol):
 
     Backends are singletons registered under a stable string name
     (e.g. "cheetah", "elegant") and reached through
-    simulate_design(..., backend=...). Every backend returns
-    SimulationResult in the schema defined by models.py, so downstream
-    consumers (loss functions, chromaticity, reporting) never branch
-    on which backend produced the result.
+    simulate_design(..., backend=...). Every backend returns a
+    SimulationOutput subclass carrying the flat SimulationResult plus
+    any backend-native handles (segments, SDDS file paths, ...) an
+    objective function might want to read. Callers that only need the
+    flat schema use simulate_design(...) which unwraps .result; callers
+    that want the backend view use simulate_design_full(...) and
+    isinstance-narrow.
     """
 
     name: str
@@ -45,6 +49,7 @@ class SimulationBackend(Protocol):
         *,
         seed: int,
         num_particles: int,
-    ) -> SimulationResult:
-        """Track the beam through the lattice; return per-element Twiss."""
+    ) -> SimulationOutput:
+        """Track the beam through the lattice; return a per-backend
+        SimulationOutput wrapping the per-element Twiss."""
         ...

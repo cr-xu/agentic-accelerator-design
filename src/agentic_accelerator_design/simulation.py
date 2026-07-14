@@ -177,7 +177,33 @@ def simulate_design(
     num_particles: int = DEFAULT_NUM_PARTICLES,
     backend: str = "cheetah",
 ) -> SimulationResult:
-    """Track BeamInput through LatticeDesign using the named simulation backend."""
+    """Track BeamInput through LatticeDesign using the named simulation backend.
+
+    Returns the flat SimulationResult so today's downstream consumers
+    (reporter, verification, artifact writer) keep working unchanged.
+    Callers that need the backend-native view (segments, SDDS handles)
+    use simulate_design_full instead.
+    """
+    return simulate_design_full(
+        beam, lattice, seed=seed, num_particles=num_particles, backend=backend
+    ).result
+
+
+def simulate_design_full(
+    beam: BeamInput,
+    lattice: LatticeDesign,
+    *,
+    seed: int = 0,
+    num_particles: int = DEFAULT_NUM_PARTICLES,
+    backend: str = "cheetah",
+):
+    """Track BeamInput through LatticeDesign and return the backend-native
+    SimulationOutput subclass.
+
+    Objective functions and any code that wants to reach backend-specific
+    handles (Cheetah segment, Elegant SDDS files) call this instead of
+    simulate_design and isinstance-narrow the result.
+    """
     # Lazy import so simulation.py stays importable in environments that
     # don't have every backend's runtime deps at module-load time.
     from .simulation_backends import get_backend

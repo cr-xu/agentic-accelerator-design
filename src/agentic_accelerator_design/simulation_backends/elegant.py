@@ -15,6 +15,7 @@ from ._elegant_run import (
     elegant_binary_available,
     run_elegant_subprocess,
 )
+from .output import ElegantOutput
 
 _LTE_FILENAME = "lattice.lte"
 _ELE_FILENAME = "run.ele"
@@ -46,7 +47,7 @@ class ElegantBackend:
         *,
         seed: int = 0,  # accepted for interface parity; twiss_output is deterministic
         num_particles: int = 0,  # accepted for interface parity; not used here
-    ) -> SimulationResult:
+    ) -> ElegantOutput:
         available, reason = self.is_available()
         if not available:
             raise ElegantMissingError(reason)
@@ -99,20 +100,22 @@ class ElegantBackend:
             )
 
         total_length = points[-1].s_m - points[0].s_m
-        return SimulationResult(
-            status="ok",
-            incoming=points[0],
-            outgoing=points[-1],
-            per_element=points,
-            total_length_m=total_length,
-            warnings=lte_warnings,
+        return ElegantOutput(
+            result=SimulationResult(
+                status="ok",
+                incoming=points[0],
+                outgoing=points[-1],
+                per_element=points,
+                total_length_m=total_length,
+                warnings=lte_warnings,
+            )
         )
 
 
 def _empty_failed(
     beam: BeamInput, *, warnings: list[str], error: str
-) -> SimulationResult:
-    """Build a status='failed' SimulationResult with a zero-length placeholder."""
+) -> ElegantOutput:
+    """Build a status='failed' ElegantOutput with a zero-length placeholder."""
     from ..models import TwissPoint
     from ..simulation import total_energy_eV
 
@@ -128,14 +131,16 @@ def _empty_failed(
         dispersion_x_m=beam.twiss_x.dispersion_m,
         dispersion_y_m=beam.twiss_y.dispersion_m,
     )
-    return SimulationResult(
-        status="failed",
-        incoming=placeholder,
-        outgoing=placeholder,
-        per_element=[placeholder],
-        total_length_m=0.0,
-        warnings=warnings,
-        error=error,
+    return ElegantOutput(
+        result=SimulationResult(
+            status="failed",
+            incoming=placeholder,
+            outgoing=placeholder,
+            per_element=[placeholder],
+            total_length_m=0.0,
+            warnings=warnings,
+            error=error,
+        )
     )
 
 
