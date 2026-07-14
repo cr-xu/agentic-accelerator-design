@@ -24,8 +24,11 @@ from .objectives_transform import (
     ChromaticityMatch,
     FreeTextObjective,
     MinimizeFinalBeta,
+    ObjectiveProgram,
     TwissMatch,
     TypedObjective,
+    compile_objective_program,
+    run_objective_program,
     transform_objectives_regex,
 )
 from .simulation import (
@@ -33,6 +36,7 @@ from .simulation import (
     MissingDependencyError,
     simulate_design,
 )
+from .simulation_backends.output import SimulationOutput
 
 # Public alias kept until commit 3 of the objectives-transform sequence renames
 # call sites (server.py, tests, exploratory). New code should call
@@ -384,10 +388,38 @@ def evaluate_objectives(
     lattice: LatticeDesign | None = None,
     seed: int = 0,
     typed_objectives: list[TypedObjective] | None = None,
+    objective_program: ObjectiveProgram | None = None,
+    _compiled_program_fn: Callable[[Any], dict[str, float] | None] | None = None,
 ) -> dict[str, float] | None:
-    """Per-objective residuals at this evaluation, or None when the simulation failed/diverged. Chromaticity objectives need ``lattice`` to recompute ξ via three-energy tracking; if ``lattice`` is omitted they're silently dropped (matches the legacy scalar behavior). ``typed_objectives`` is the loose→typed transform result; the server pre-computes it once per run so the LLM transform doesn't re-fire on every Xopt evaluation."""
+    """Per-objective residuals at this evaluation, or None when the simulation failed/diverged.
+
+    Chromaticity objectives need ``lattice`` to recompute ξ via three-energy
+    tracking; if ``lattice`` is omitted they're silently dropped (matches the
+    legacy scalar behavior). ``typed_objectives`` is the loose→typed transform
+    result; the server pre-computes it once per run so the LLM transform doesn't
+    re-fire on every Xopt evaluation.
+
+    When ``objective_program`` (or the pre-compiled ``_compiled_program_fn``)
+    is provided, the new path runs — the SimulationResult is wrapped in a
+    base :class:`SimulationOutput` and the program's ``objective(sim_output)``
+    callable produces the residual dict. Returned residuals are filtered to
+    ``problem.objectives.keys()`` so MOBO gets exactly the objectives it
+    knows about; a program that returns none of the expected keys is treated
+    as infeasible (returns None) the same way a sim failure is.
+    """
     if result.status != "ok":
         return None
+    if objective_program is not None or _compiled_program_fn is not None:
+        fn = _compiled_program_fn
+        if fn is None:
+            fn = compile_objective_program(objective_program)
+        program_losses = run_objective_program(fn, SimulationOutput(result=result))
+        if program_losses is None:
+            return None
+        filtered = {
+            k: v for k, v in program_losses.items() if k in problem.objectives
+        }
+        return filtered if filtered else None
     out = result.outgoing
     losses: dict[str, float] = {}
     chrom_target: ChromaticityMatch | None = None

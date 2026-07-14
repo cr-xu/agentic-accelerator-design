@@ -249,3 +249,123 @@ def test_regex_program_matches_evaluator_on_minimize_final_beta_default():
     # No target → both paths inject MinimizeFinalBeta and emit {final_beta_x, final_beta_y}.
     old, new = _equivalence_pair("", _twiss(3.5, 4.5))
     assert new == old
+
+
+# --- Dual-mode evaluate_objectives: the ObjectiveProgram path threads through
+# the real evaluator entry-point without breaking the typed-class path.
+
+
+def _sim_result(outgoing: TwissPoint) -> SimulationResult:
+    return SimulationResult(
+        status="ok",
+        incoming=outgoing,
+        outgoing=outgoing,
+        per_element=[outgoing],
+        total_length_m=1.0,
+    )
+
+
+def test_evaluate_objectives_program_path_matches_typed_class_path_on_beta_target():
+    """Feeding the ObjectiveProgram through evaluate_objectives produces the
+    same residual dict as feeding typed_objectives — proving the swap won't
+    change BO's loss surface for a standard TwissMatch objective."""
+    reqs = _requirements(["match beta_x = 3.0 m and beta_y = 5.0 m"])
+    problem = build_optimization_problem(_two_quad_lattice(), reqs)
+    result = _sim_result(_twiss(3.0, 5.0))
+    program = transform_objectives_regex_to_program(reqs)
+    old = evaluate_objectives(result, problem, reqs)
+    new = evaluate_objectives(result, problem, reqs, objective_program=program)
+    assert new == old
+
+
+def test_evaluate_objectives_program_path_matches_typed_class_path_on_minimize_final_beta():
+    reqs = _requirements([])
+    problem = build_optimization_problem(_two_quad_lattice(), reqs)
+    result = _sim_result(_twiss(2.5, 1.8))
+    program = transform_objectives_regex_to_program(reqs)
+    old = evaluate_objectives(result, problem, reqs)
+    new = evaluate_objectives(result, problem, reqs, objective_program=program)
+    assert new == old
+
+
+def test_evaluate_objectives_program_path_returns_none_on_sim_failure():
+    reqs = _requirements(["match beta_x = 3.0 m"])
+    problem = build_optimization_problem(_two_quad_lattice(), reqs)
+    failed = SimulationResult(
+        status="failed",
+        incoming=_twiss(1.0, 1.0),
+        outgoing=_twiss(float("nan"), float("nan")),
+        per_element=[],
+        total_length_m=0.0,
+        error="diverged",
+    )
+    program = transform_objectives_regex_to_program(reqs)
+    assert (
+        evaluate_objectives(failed, problem, reqs, objective_program=program) is None
+    )
+
+
+def test_evaluate_objectives_program_path_filters_to_problem_objectives():
+    """Program returns keys that aren't in problem.objectives → those are
+    dropped so MOBO only sees the declared objective set."""
+    reqs = _requirements(["match beta_x = 3.0 m"])
+    problem = build_optimization_problem(_two_quad_lattice(), reqs)
+    result = _sim_result(_twiss(3.0, 5.0))
+    # Hand-crafted program returns a legitimate key plus a stray one.
+    program = ObjectiveProgram(
+        name="test",
+        source=(
+            "def objective(sim_output):\n"
+            "    return {'beta_x_match': 0.42, 'not_in_problem': 99.9}\n"
+        ),
+    )
+    losses = evaluate_objectives(result, problem, reqs, objective_program=program)
+    assert losses == {"beta_x_match": pytest.approx(0.42)}
+
+
+def test_evaluate_objectives_program_path_returns_none_when_no_expected_keys():
+    """Program returns only unexpected keys → treated as infeasible so BO
+    logs the iteration and keeps going."""
+    reqs = _requirements(["match beta_x = 3.0 m"])
+    problem = build_optimization_problem(_two_quad_lattice(), reqs)
+    result = _sim_result(_twiss(3.0, 5.0))
+    program = ObjectiveProgram(
+        name="test",
+        source="def objective(sim_output):\n    return {'wrong_key': 1.0}\n",
+    )
+    assert (
+        evaluate_objectives(result, problem, reqs, objective_program=program) is None
+    )
+
+
+def test_evaluate_objectives_program_path_returns_none_when_program_raises():
+    reqs = _requirements(["match beta_x = 3.0 m"])
+    problem = build_optimization_problem(_two_quad_lattice(), reqs)
+    result = _sim_result(_twiss(3.0, 5.0))
+    program = ObjectiveProgram(
+        name="test",
+        source=(
+            "def objective(sim_output):\n"
+            "    raise RuntimeError('objective blew up')\n"
+        ),
+    )
+    assert (
+        evaluate_objectives(result, problem, reqs, objective_program=program) is None
+    )
+
+
+def test_evaluate_objectives_prefers_precompiled_over_uncompiled():
+    """Passing _compiled_program_fn skips the compile step every iteration —
+    caller uses this to hoist compilation out of the per-iteration BO loop."""
+    reqs = _requirements(["match beta_x = 3.0 m"])
+    problem = build_optimization_problem(_two_quad_lattice(), reqs)
+    result = _sim_result(_twiss(3.0, 5.0))
+    program = transform_objectives_regex_to_program(reqs)
+    fn = compile_objective_program(program)
+    with_precompiled = evaluate_objectives(
+        result, problem, reqs, _compiled_program_fn=fn
+    )
+    without_precompiled = evaluate_objectives(
+        result, problem, reqs, objective_program=program
+    )
+    assert with_precompiled == without_precompiled
