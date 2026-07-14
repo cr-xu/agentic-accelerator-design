@@ -615,11 +615,13 @@ def _deterministic_report_body(
     lat = os.path.basename(lattice_file_path) if lattice_file_path else "user lattice"
     beam = os.path.basename(beam_file_path) if beam_file_path else "user beam"
     lines.append(
-        f"Optimized user-supplied lattice `{lat}` against beam `{beam}` "
-        "using Bayesian optimization; no LLM was invoked on this run."
+        f"Bayesian optimization of the user-supplied lattice `{lat}` "
+        f"against the ingested beam distribution `{beam}`. "
+        "This report was generated deterministically from the run artifacts; "
+        "no LLM was invoked."
     )
     lines.append("")
-    lines.append(f"**Goal:** {requirements.goal}")
+    lines.append(f"**Goal.** {requirements.goal}")
 
     if requirements.objectives:
         lines.append("")
@@ -636,25 +638,23 @@ def _deterministic_report_body(
     if optimization is not None:
         lines.append("")
         lines.append("## Optimization")
-        init_v = _fmt_float(optimization.initial_loss)
-        best_v = _fmt_float(optimization.best_loss)
         lines.append(
-            f"{optimization.total_iterations} evaluations; "
-            f"loss {init_v} → {best_v} (L∞ to ideal-zero)."
+            f"{optimization.total_iterations} evaluations. "
+            f"{_describe_loss_change(optimization.initial_loss, optimization.best_loss)}"
         )
         residuals = _per_objective_residuals(optimization)
         if residuals:
             lines.append("")
-            lines.append("| objective | initial | recommended |")
-            lines.append("| --- | ---: | ---: |")
+            lines.append("| objective | initial | tuned | change |")
+            lines.append("| --- | ---: | ---: | ---: |")
             lines.extend(residuals)
 
     twiss_rows = _twiss_rows(simulation, tuned_simulation)
     if twiss_rows:
         lines.append("")
         lines.append("## Twiss at exit")
-        lines.append("| metric | initial | tuned |")
-        lines.append("| --- | ---: | ---: |")
+        lines.append("| parameter | initial | tuned | change |")
+        lines.append("| --- | ---: | ---: | ---: |")
         lines.extend(twiss_rows)
 
     if chromaticity is not None:
@@ -670,19 +670,29 @@ def _deterministic_report_body(
     if stage_results:
         lines.append("")
         lines.append("## Stages")
+        lines.append(
+            "| stage | status | iterations | initial loss | tuned loss | change |"
+        )
+        lines.append("| --- | :---: | ---: | ---: | ---: | ---: |")
         for sr in stage_results:
             if sr.status == "ok" and sr.optimization_result is not None:
-                init_v = _fmt_float(sr.optimization_result.initial_loss)
-                best_v = _fmt_float(sr.optimization_result.best_loss)
+                init_v = sr.optimization_result.initial_loss
+                best_v = sr.optimization_result.best_loss
                 iters = sr.optimization_result.total_iterations
                 lines.append(
-                    f"- **{sr.stage_id}** — done — {init_v} → {best_v} ({iters} iters)"
+                    f"| **{sr.stage_id}** | done | {iters} | "
+                    f"{_fmt_precise(init_v)} | {_fmt_precise(best_v)} | "
+                    f"{_fmt_change(init_v, best_v)} |"
                 )
             elif sr.status == "skipped":
-                lines.append(f"- **{sr.stage_id}** — skipped")
+                lines.append(
+                    f"| **{sr.stage_id}** | skipped | — | — | — | — |"
+                )
             else:
-                err = sr.error or "unknown error"
-                lines.append(f"- **{sr.stage_id}** — error — {err}")
+                err = (sr.error or "unknown error").replace("|", r"\|")[:80]
+                lines.append(
+                    f"| **{sr.stage_id}** | error | — | — | — | {err} |"
+                )
 
     return "\n".join(lines).strip() + "\n"
 
@@ -698,6 +708,69 @@ def _fmt_float(x: float | None) -> str:
     return "n/a" if x is None else f"{x:.3g}"
 
 
+def _fmt_precise(x: float | None) -> str:
+    """Same shape as ``_fmt_float`` but with one more significant digit so
+    a small tuned-vs-initial delta doesn't collapse to a same-looking pair
+    (e.g. 2.5723 → 2.5698 would both print as "2.57" under .3g and read
+    as "nothing happened")."""
+    if x is None:
+        return "n/a"
+    if x == 0:
+        return "0"
+    ax = abs(x)
+    if ax >= 1000 or ax < 0.001:
+        return f"{x:.4g}"
+    return f"{x:.4g}"
+
+
+def _fmt_change(init_v: float | None, tuned_v: float | None) -> str:
+    """Human description of the initial→tuned move for a table cell.
+
+    - Both None → em-dash.
+    - Exactly equal → "unchanged".
+    - Otherwise → signed absolute delta plus percent when initial is nonzero
+      (e.g. "−0.42 (−16%)"), signed absolute delta only when initial is 0."""
+    if init_v is None or tuned_v is None:
+        return "—"
+    if init_v == tuned_v:
+        return "unchanged"
+    delta = tuned_v - init_v
+    sign = "−" if delta < 0 else "+"
+    magnitude = _fmt_precise(abs(delta))
+    if abs(init_v) > 1e-12:
+        pct = abs(delta / init_v) * 100
+        return f"{sign}{magnitude} ({sign}{pct:.1f}%)"
+    return f"{sign}{magnitude}"
+
+
+def _describe_loss_change(init_v: float | None, tuned_v: float | None) -> str:
+    """One-sentence prose describing the top-line loss trajectory. Used
+    in place of the older cryptic "loss X → Y (L∞ to ideal-zero)" line so
+    an operator can read the outcome without knowing the scoring metric."""
+    if init_v is None or tuned_v is None:
+        return "Optimization did not report a loss trajectory."
+    if init_v == tuned_v:
+        return (
+            f"Loss began and finished at {_fmt_precise(init_v)} — "
+            "the optimizer did not improve on the initial point."
+        )
+    delta = tuned_v - init_v
+    if abs(init_v) > 1e-12:
+        pct = abs(delta / init_v) * 100
+        pct_txt = f" ({pct:.1f}%)"
+    else:
+        pct_txt = ""
+    if delta < 0:
+        return (
+            f"Loss reduced from {_fmt_precise(init_v)} to "
+            f"{_fmt_precise(tuned_v)}{pct_txt} improvement."
+        )
+    return (
+        f"Loss rose from {_fmt_precise(init_v)} to "
+        f"{_fmt_precise(tuned_v)}{pct_txt} — the initial point was the best."
+    )
+
+
 def _per_objective_residuals(optimization: OptimizationResult) -> list[str]:
     if not (optimization.initial_losses and optimization.best_losses):
         return []
@@ -707,7 +780,10 @@ def _per_objective_residuals(optimization: OptimizationResult) -> list[str]:
         best_v = optimization.best_losses.get(name)
         if init_v is None or best_v is None:
             continue
-        rows.append(f"| {name} | {init_v:.3g} | {best_v:.3g} |")
+        rows.append(
+            f"| {name} | {_fmt_precise(init_v)} | {_fmt_precise(best_v)} | "
+            f"{_fmt_change(init_v, best_v)} |"
+        )
     return rows
 
 
@@ -732,7 +808,10 @@ def _twiss_rows(
         # in a report about what the optimizer actually did.
         if abs(init_v) < 1e-9 and abs(tuned_v) < 1e-9:
             continue
-        rows.append(f"| {label} | {init_v:.3g} | {tuned_v:.3g} |")
+        rows.append(
+            f"| {label} | {_fmt_precise(init_v)} | {_fmt_precise(tuned_v)} | "
+            f"{_fmt_change(init_v, tuned_v)} |"
+        )
     return rows
 
 

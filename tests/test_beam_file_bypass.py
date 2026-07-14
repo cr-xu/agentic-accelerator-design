@@ -49,7 +49,7 @@ def test_requirements_from_beam_file_produces_parsed_requirements(tmp_path):
     beam = resolved_beam(req)
     assert beam.particle == "electron"
     assert beam.twiss_x.beta_m > 0
-    assert "from file" in req.notes.beam
+    assert "Beam file:" in req.notes.beam
     # The prompt is stashed as an entry in the loose objectives list so
     # derive_bo_objectives / the LLM reporter still see the user's intent.
     assert req.objectives == ["ingest my beam please"]

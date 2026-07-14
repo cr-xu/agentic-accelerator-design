@@ -803,11 +803,15 @@ def _requirements_from_beam_file(run: Run) -> ParsedRequirements | None:
             {"message": f"failed to ingest beam file {run.beam_file_path!r}: {exc}"},
         )
         return None
+    beam_name = Path(run.beam_file_path).name
     return ParsedRequirements(
-        goal=f"beam ingested from {Path(run.beam_file_path).name}",
+        goal=(
+            f"Optimize the user-supplied lattice against the ingested beam "
+            f"distribution `{beam_name}`."
+        ),
         incoming=BeamDescription(beam=beam),
         objectives=[run.prompt] if run.prompt else [],
-        notes=NotesBundle(beam=f"from file: {run.beam_file_path}"),
+        notes=NotesBundle(beam=f"Beam file: {run.beam_file_path}"),
     )
 
 
