@@ -35,6 +35,7 @@ from .simulation import (
     DEFAULT_NUM_PARTICLES,
     MissingDependencyError,
     simulate_design,
+    simulate_design_full,
 )
 from .simulation_backends.output import SimulationOutput
 
@@ -390,6 +391,7 @@ def evaluate_objectives(
     typed_objectives: list[TypedObjective] | None = None,
     objective_program: ObjectiveProgram | None = None,
     _compiled_program_fn: Callable[[Any], dict[str, float] | None] | None = None,
+    sim_output: SimulationOutput | None = None,
 ) -> dict[str, float] | None:
     """Per-objective residuals at this evaluation, or None when the simulation failed/diverged.
 
@@ -400,12 +402,17 @@ def evaluate_objectives(
     re-fire on every Xopt evaluation.
 
     When ``objective_program`` (or the pre-compiled ``_compiled_program_fn``)
-    is provided, the new path runs — the SimulationResult is wrapped in a
-    base :class:`SimulationOutput` and the program's ``objective(sim_output)``
-    callable produces the residual dict. Returned residuals are filtered to
-    ``problem.objectives.keys()`` so MOBO gets exactly the objectives it
-    knows about; a program that returns none of the expected keys is treated
-    as infeasible (returns None) the same way a sim failure is.
+    is provided, the new path runs — the program's ``objective(sim_output)``
+    callable produces the residual dict. When ``sim_output`` is also
+    provided it's passed to the program AS-IS so programs can reach
+    backend-native fields (CheetahOutput.per_element_full,
+    ElegantOutput.per_element_full / matrix_R_cumulative / twiss_scalars);
+    when only ``result`` is available we wrap it in a bare
+    :class:`SimulationOutput` and programs can only read ``.result``.
+    Returned residuals are filtered to ``problem.objectives.keys()`` so
+    MOBO gets exactly the objectives it knows about; a program that
+    returns none of the expected keys is treated as infeasible (returns
+    None) the same way a sim failure is.
     """
     if result.status != "ok":
         return None
@@ -413,11 +420,15 @@ def evaluate_objectives(
         fn = _compiled_program_fn
         if fn is None:
             fn = compile_objective_program(objective_program)
-        # Pre-compute chromaticity and stuff it on the sim_output wrapper when
-        # the problem asks for a ξ objective — the program's source has no way
+        # Prefer the real backend output when available (Cheetah/Elegant
+        # subclass with per_element_full / matrix_R_cumulative / twiss_scalars)
+        # so programs can reach backend-native fields; otherwise wrap the
+        # flat SimulationResult in a bare SimulationOutput as before.
+        wrapper = sim_output if sim_output is not None else SimulationOutput(result=result)
+        # Pre-compute chromaticity and stuff it on the wrapper when the
+        # problem asks for a ξ objective — the program's source has no way
         # to run a three-energy re-track itself, so we do it once per iteration
         # outside the sandbox and hand the result in via sim_output.chromaticity.
-        wrapper = SimulationOutput(result=result)
         needs_chrom = (
             _CHROM_X_OBJ in problem.objectives or _CHROM_Y_OBJ in problem.objectives
         )
@@ -677,15 +688,22 @@ def run_optimization(
 
     def evaluate_at(params: dict[str, float]) -> dict[str, float] | None:
         tuned = apply_parameters(lattice, params)
-        sim = simulate_design(beam, tuned, seed=seed, num_particles=num_particles)
+        # Reach for the full backend output so LLM-written objective functions
+        # can read backend-native fields (Cheetah per_element_full, Elegant
+        # matrix_R_cumulative / twiss_scalars). Fall back to the flat result
+        # for the typed-class path via .result.
+        sim_output = simulate_design_full(
+            beam, tuned, seed=seed, num_particles=num_particles
+        )
         return evaluate_objectives(
-            sim,
+            sim_output.result,
             problem,
             requirements,
             lattice=tuned,
             seed=seed,
             typed_objectives=typed_objectives,
             _compiled_program_fn=compiled_program_fn,
+            sim_output=sim_output,
         )
 
     initial_params = {k: float(v) for k, v in problem.initial_point.items()}

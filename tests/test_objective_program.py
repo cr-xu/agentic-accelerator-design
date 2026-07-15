@@ -386,6 +386,49 @@ def test_evaluate_objectives_prefers_precompiled_over_uncompiled():
 # at run start, threaded through every iteration via evaluate_objectives).
 
 
+def test_run_optimization_program_reads_cheetah_per_element_full():
+    """Full BO loop where the ObjectiveProgram reads a CheetahOutput field
+    that only exists on the backend subclass — proves run_optimization passes
+    the real sim_output (not a bare SimulationOutput wrapper) into the
+    program on every iteration."""
+    reqs = _requirements(["match beta_x = 3.0 m and beta_y = 3.0 m"])
+    lattice = _two_quad_lattice()
+    problem = build_optimization_problem(lattice, reqs)
+    # Custom program: reads mu_x_m from CheetahPerElement (a field the flat
+    # TwissPoint doesn't carry). If sim_output were the bare wrapper, this
+    # would raise AttributeError and evaluate_objectives would return None
+    # → BO would starve.
+    program = ObjectiveProgram(
+        name="reads_cheetah_field",
+        source=(
+            "def objective(sim_output):\n"
+            "    exit = sim_output.per_element_full[-1]\n"
+            "    return {\n"
+            "        'beta_x_match': ((exit.beta_x_m - 3.0) / 3.0) ** 2,\n"
+            "        'beta_y_match': ((exit.beta_y_m - 3.0) / 3.0) ** 2,\n"
+            "    }\n"
+        ),
+    )
+    result = run_optimization(
+        problem=problem,
+        beam=resolved_beam(reqs),
+        lattice=lattice,
+        requirements=reqs,
+        random_evaluations=3,
+        bayes_evaluations=3,
+        seed=1,
+        objective_program=program,
+    )
+    assert result.status == "ok"
+    assert result.best_loss is not None
+    # The program's dict is the loss surface — best_loss = the L∞ of the
+    # squared residuals, so finite non-None proves the program produced
+    # real residuals every iteration (no starvation).
+    import math
+
+    assert math.isfinite(result.best_loss)
+
+
 def test_run_optimization_drives_bo_loop_with_objective_program():
     """Full BO loop uses the ObjectiveProgram's residuals for its loss surface;
     result.best_loss is at least as good as result.initial_loss — proves the
