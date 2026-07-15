@@ -25,6 +25,11 @@ from pydantic import BaseModel, Field, TypeAdapter
 
 from .config import LLMRuntimeConfig
 from .models import ParsedRequirements
+from .objective_memory import (
+    format_memory_for_prompt,
+    load_memory,
+    save_program,
+)
 from .simulation import MissingDependencyError
 
 logger = logging.getLogger(__name__)
@@ -619,6 +624,15 @@ def transform_objectives_to_program(
     if not any(text.strip() for text in requirements.objectives):
         return transform_objectives_regex_to_program(requirements)
 
+    # Load the memory library so the transform prompt can teach the LLM
+    # by example. Empty on first run; grows as programs save themselves
+    # after a successful LLM transform below.
+    memory_entries = load_memory()
+    memory_block = format_memory_for_prompt(memory_entries)
+    user_prompt = _build_user_prompt(requirements)
+    if memory_block:
+        user_prompt = f"{memory_block}\n\n{user_prompt}"
+
     try:
         client = completion_client or _load_litellm_completion()
         response = client(
@@ -627,7 +641,7 @@ def transform_objectives_to_program(
             api_base=str(config.api_base),
             messages=[
                 {"role": "system", "content": _PROGRAM_SYSTEM_PROMPT},
-                {"role": "user", "content": _build_user_prompt(requirements)},
+                {"role": "user", "content": user_prompt},
             ],
         )
         text = _response_text(response)
@@ -647,6 +661,14 @@ def transform_objectives_to_program(
             exc,
         )
         return transform_objectives_regex_to_program(requirements)
+
+    # Save the successful program to the memory library so the next run
+    # can see it as a reuse example. Same source → same filename →
+    # idempotent write.
+    try:
+        save_program(program.name, program.source)
+    except OSError as exc:
+        logger.warning("could not save objective program to memory: %s", exc)
 
     return program
 
