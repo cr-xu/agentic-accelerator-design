@@ -1995,6 +1995,7 @@ def _stages_step(run: Run) -> None:
         runtime=stage_runtime,
         judge=stage_judge_fn,
         max_stage_retries=max_stage_retries(run.config),
+        objective_program=_program_kwarg_for(run, run.optimization_problem),
     )
     run.stage_results = stage_results
 

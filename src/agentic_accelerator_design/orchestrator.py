@@ -60,6 +60,7 @@ from .objectives_transform import (
     ChromaticityMatch,
     FreeTextObjective,
     MinimizeFinalBeta,
+    ObjectiveProgram,
     TwissMatch,
     TypedObjective,
 )
@@ -225,6 +226,7 @@ def run_stage_plan(
     completion_client: Any | None = None,
     judge: JudgeCallable | None = None,
     max_stage_retries: int = 0,
+    objective_program: ObjectiveProgram | None = None,
 ) -> list[StageResult]:
     """Sequentially drive each ``StageSpec``, feeding tuned lattices forward.
 
@@ -355,6 +357,7 @@ def run_stage_plan(
                 stop_event=stop_event,
                 num_particles=num_particles,
                 typed_objectives=stage_objectives,
+                objective_program=objective_program,
             )
 
             if opt_result.status == "failed":
