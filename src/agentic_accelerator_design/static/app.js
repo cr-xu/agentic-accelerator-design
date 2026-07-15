@@ -395,10 +395,12 @@ function renderRunHeaderStrip() {
   const meta = state.runMeta;
   if (!strip || !meta) return;
   strip.hidden = false;
-  // Autonomy is per-run — actively HIDE the pill when the current run
-  // isn't autonomous, otherwise a prior hpc run leaves it stuck on.
+  // Autonomy pill is meaningful only for hpc (a.k.a. prod) runs where the
+  // pipeline runs unattended — actively HIDE it in dev/test even if
+  // meta.autonomous is truthy, and hide it for any non-autonomous hpc run
+  // so a prior hpc run doesn't leave it stuck on the next start.
   const autonomyPill = document.getElementById('run-pill-autonomy');
-  if (autonomyPill) autonomyPill.hidden = !meta.autonomous;
+  if (autonomyPill) autonomyPill.hidden = !(meta.autonomous && meta.mode === 'hpc');
   _setPillText('run-pill-mode-value', meta.mode || '—');
   _showPill('run-pill-mode');
   const backendText = meta.primary_backend
