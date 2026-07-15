@@ -27,6 +27,7 @@ from .objectives_transform import (
     ChromaticityMatch,
     FreeTextObjective,
     MinimizeFinalBeta,
+    ObjectiveProgram,
     TwissMatch,
     TypedObjective,
 )
@@ -78,6 +79,7 @@ def generate_report(
     stage_results: list[StageResult] | None = None,
     stage_plan: StagePlan | None = None,
     typed_objectives: list[TypedObjective] | None = None,
+    objective_program: ObjectiveProgram | None = None,
 ) -> ReportOutput:
     client = completion_client or _load_litellm_completion()
     response = client(
@@ -99,6 +101,7 @@ def generate_report(
                     stage_results,
                     stage_plan,
                     typed_objectives,
+                    objective_program,
                 ),
             },
         ],
@@ -170,6 +173,7 @@ def _build_v2_prompt(
     stage_results: list[StageResult] | None = None,
     stage_plan: StagePlan | None = None,
     typed_objectives: list[TypedObjective] | None = None,
+    objective_program: ObjectiveProgram | None = None,
 ) -> str:
     parts = [
         "Requirements:\n" + requirements.model_dump_json(indent=2),
@@ -178,6 +182,16 @@ def _build_v2_prompt(
         f"outgoing β_x={simulation.outgoing.beta_x_m:.3g} m, "
         f"β_y={simulation.outgoing.beta_y_m:.3g} m.",
     ]
+    if objective_program is not None:
+        parts.append(
+            "The optimizer scored evaluations against an LLM-generated Python "
+            "objective function.\n"
+            f"Program: {objective_program.name}\n"
+            f"Rationale: {objective_program.rationale or '(none provided)'}\n"
+            f"Source:\n{objective_program.source}\n"
+            "Reference the rationale in your summary so the physicist sees how "
+            "their free-text objective was translated into executable code."
+        )
     if sparse_verdict is not None:
         parts.append(
             f"Sparse pre-eval verdict: feasible={sparse_verdict.feasible}, "

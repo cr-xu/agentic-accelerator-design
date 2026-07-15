@@ -2283,6 +2283,7 @@ def _report_step(run: Run) -> None:
                 stage_results=run.stage_results or None,
                 stage_plan=run.stage_plan,
                 typed_objectives=run.typed_objectives,
+                objective_program=run.objective_program,
             )
         except Exception as exc:
             run.push("step", {"step": "step-reporter", "status": "error"})
