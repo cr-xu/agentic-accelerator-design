@@ -94,16 +94,26 @@ class ElegantPerElement:
     Superset of :class:`~agentic_accelerator_design.models.TwissPoint`
     with the fields Elegant's ``&twiss_output`` block already emits but
     the flat TwissPoint drops — phase advances (ψ_x, ψ_y), dispersion
-    derivatives (η'_x, η'_y), and the element name / type at each boundary.
-    LLM-written objective functions read these to compute quantities the
-    common TwissPoint projection can't express (per-element phase, chromatic
-    footprint proxies, per-name lookups).
+    derivatives (η'_x, η'_y), the element name / type at each boundary,
+    and the cumulative 6×6 linear transfer matrix from beamline origin
+    to this element boundary (from ``&matrix_output``, ``None`` if that
+    file failed to parse). LLM-written objective functions read these
+    to compute quantities the common TwissPoint projection can't express
+    (per-element phase, chromatic footprint proxies, per-name lookups,
+    momentum resolution via |R_16|/σ_x, chicane R_56 for compression).
 
     Indexed the same as :attr:`SimulationResult.per_element`: entry ``[0]``
     is the initial state at s=0, entry ``[i+1]`` is the state after
     element i. ``name`` / ``kind`` come from Elegant's ``ElementName`` /
     ``ElementType`` columns; both fall back to an empty string when the
     SDDS row doesn't carry them (older Elegant, malformed files).
+
+    ``matrix_R_cumulative`` is a 6×6 nested list (Elegant's convention:
+    ``[[R11..R16], [R21..R26], ..., [R61..R66]]``) mapping the reference
+    canonical variables ``(x, x', y, y', z, δp/p)`` from beamline origin
+    to this s-position. ``None`` when the matrix SDDS was absent or
+    malformed — objective functions should ``if entry.matrix_R_cumulative
+    is None: return None`` to signal infeasible.
     """
 
     s_m: float
@@ -122,6 +132,7 @@ class ElegantPerElement:
     psi_x: float
     psi_y: float
     energy_eV: float
+    matrix_R_cumulative: list[list[float]] | None = None
 
 
 @dataclass

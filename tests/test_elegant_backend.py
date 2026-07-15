@@ -141,6 +141,46 @@ def test_elegant_output_carries_widened_per_element_view():
     assert any(n.upper().startswith("QF") for n in names_seen), names_seen
 
 
+def test_elegant_output_carries_cumulative_transfer_matrix():
+    """ElegantOutput.per_element_full[i].matrix_R_cumulative is the 6×6
+    linear transfer matrix from beamline origin to element i. First row
+    is identity; a downstream drift makes R_12 = drift length. This is
+    the seam LLM-written momentum-resolution objectives read for R_16."""
+    from agentic_accelerator_design.simulation import simulate_design_full
+    from agentic_accelerator_design.simulation_backends.output import (
+        ElegantOutput,
+    )
+
+    beam = _electron_beam(beta=5.0)
+    lattice = LatticeDesign(
+        name="two-drifts",
+        description="one 1 m drift then another 1 m drift",
+        elements=[
+            Drift(name="d1", length_m=1.0),
+            Drift(name="d2", length_m=1.0),
+        ],
+    )
+    output = simulate_design_full(beam, lattice, backend="elegant")
+    assert isinstance(output, ElegantOutput)
+    assert output.result.status == "ok"
+    entries = output.per_element_full
+    # Every element boundary got a matrix (three: _BEG_, after d1, after d2).
+    for e in entries:
+        assert e.matrix_R_cumulative is not None
+        assert len(e.matrix_R_cumulative) == 6
+        for row in e.matrix_R_cumulative:
+            assert len(row) == 6
+    # Initial row is the identity matrix (Elegant convention for s=0).
+    identity = entries[0].matrix_R_cumulative
+    for i in range(6):
+        for j in range(6):
+            expected = 1.0 if i == j else 0.0
+            assert abs(identity[i][j] - expected) < 1e-9, (i, j, identity[i][j])
+    # After 2 m of drift: R_12 (x' → x coupling) = 2.0 m.
+    end_matrix = entries[-1].matrix_R_cumulative
+    assert abs(end_matrix[0][1] - 2.0) < 1e-6, end_matrix[0][1]
+
+
 def test_elegant_bad_lattice_returns_failed_status_not_crash():
     # Elegant rejects zero-length CSBEND with nonzero angle; use it as a
     # deterministic failure trigger to prove the backend surfaces failures

@@ -22,6 +22,7 @@ class ElegantRunResult:
     stdout: str
     stderr: str
     twiss_output_path: Path
+    matrix_output_path: Path
 
 
 class ElegantMissingError(RuntimeError):
@@ -40,13 +41,16 @@ def build_ele_body(
     *,
     lattice_filename: str,
     twiss_output_filename: str,
+    matrix_output_filename: str,
     beam: BeamInput,
 ) -> str:
-    """Return the full text of the `.ele` file for a twiss-output run.
+    """Return the full text of the `.ele` file for a twiss + matrix run.
 
     Uses matched=0 with explicit initial Twiss so Elegant treats the
     lattice as a transport line, not a ring. p_central_mev sets the
-    reference momentum from the beam's total energy.
+    reference momentum from the beam's total energy. ``&matrix_output``
+    always fires — the cost is negligible and the resulting R matrices
+    unlock momentum-resolution / R_56 objectives without a second run.
     """
     total_e = total_energy_eV(beam.particle, beam.energy_eV)
     p_MeV_per_c = momentum_eV_over_c(total_e, beam.particle) / 1.0e6
@@ -71,6 +75,11 @@ def build_ele_body(
         f"    alpha_y = {beam.twiss_y.alpha:.12g},\n"
         f"    eta_y = {beam.twiss_y.dispersion_m:.12g},\n"
         f"    etap_y = {beam.twiss_y.dispersion_prime:.12g},\n"
+        "&end\n"
+        "\n"
+        "&matrix_output\n"
+        f'    SDDS_output = "{matrix_output_filename}",\n'
+        "    SDDS_output_order = 1,\n"
         "&end\n"
     )
 
@@ -107,4 +116,5 @@ def run_elegant_subprocess(*, run_dir: Path, ele_filename: str) -> ElegantRunRes
         stdout=proc.stdout,
         stderr=proc.stderr,
         twiss_output_path=run_dir / "elegant.twi",
+        matrix_output_path=run_dir / "elegant.mat",
     )

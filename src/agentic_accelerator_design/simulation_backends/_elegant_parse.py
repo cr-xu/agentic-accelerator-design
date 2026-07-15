@@ -31,6 +31,50 @@ _TWISS_OPTIONAL_COLUMNS: tuple[str, ...] = (
     "ElementType",
 )
 
+# Matrix SDDS columns Elegant's &matrix_output writes when order = 1 —
+# every R element of the 6×6 transfer matrix from beamline origin to each
+# element boundary. Row-major: R{i}{j} = cumulative_matrix[i-1][j-1].
+_MATRIX_COLUMNS: tuple[str, ...] = tuple(
+    f"R{i}{j}" for i in range(1, 7) for j in range(1, 7)
+)
+
+
+def parse_matrix_sdds(matrix_path: Path) -> list[list[list[float]]] | None:
+    """Read an Elegant matrix SDDS and return one 6×6 nested list per row,
+    representing the cumulative linear transfer matrix from beamline origin
+    to that s-position. Returns ``None`` when the file is missing, empty,
+    or lacks the required ``R11..R66`` columns — the caller degrades every
+    ``matrix_R_cumulative`` to ``None`` in that case rather than raising.
+    """
+    if not matrix_path.exists():
+        return None
+    try:
+        import sdds
+    except ImportError:  # pragma: no cover - depends on uv sync.
+        return None
+    try:
+        sdds_file = sdds.read(str(matrix_path))
+    except Exception:
+        return None
+    columns = sdds_file.values
+    for name in _MATRIX_COLUMNS:
+        if name not in columns:
+            return None
+    if sdds_file.pages < 1:
+        return None
+    page = 0
+    n_rows = len(columns["R11"][page])
+    if n_rows == 0:
+        return None
+    matrices: list[list[list[float]]] = []
+    for row in range(n_rows):
+        m = [[0.0] * 6 for _ in range(6)]
+        for i in range(1, 7):
+            for j in range(1, 7):
+                m[i - 1][j - 1] = float(columns[f"R{i}{j}"][page][row])
+        matrices.append(m)
+    return matrices
+
 
 class ElegantParseError(RuntimeError):
     """Raised when SDDS output is malformed, missing columns, or empty."""
@@ -48,18 +92,28 @@ def parse_twiss_sdds(twiss_path: Path, beam: BeamInput) -> list[TwissPoint]:
 
 
 def parse_twiss_sdds_widened(
-    twiss_path: Path, beam: BeamInput
+    twiss_path: Path,
+    beam: BeamInput,
+    matrix_path: Path | None = None,
 ) -> tuple[list[TwissPoint], list[ElegantPerElement]]:
     """Return both the flat TwissPoints (backend-agnostic view) AND the
     widened ElegantPerElement list (Elegant-native, includes ψ, η', name,
-    kind) from a single pass over the SDDS file. ElegantBackend uses this
-    to populate both ``ElegantOutput.result.per_element`` and
-    ``ElegantOutput.per_element_full``."""
-    return _parse_twiss_sdds_full(twiss_path, beam)
+    kind, cumulative transfer matrix) from a single pass over the SDDS
+    files. ElegantBackend uses this to populate both
+    ``ElegantOutput.result.per_element`` and
+    ``ElegantOutput.per_element_full``.
+
+    ``matrix_path`` is the ``&matrix_output`` SDDS. When it's missing or
+    malformed, every ``ElegantPerElement.matrix_R_cumulative`` stays
+    ``None`` — the twiss half of the widened view still populates cleanly.
+    """
+    return _parse_twiss_sdds_full(twiss_path, beam, matrix_path)
 
 
 def _parse_twiss_sdds_full(
-    twiss_path: Path, beam: BeamInput
+    twiss_path: Path,
+    beam: BeamInput,
+    matrix_path: Path | None = None,
 ) -> tuple[list[TwissPoint], list[ElegantPerElement]]:
     # Late import — the module must remain importable when soliday.sdds
     # isn't installed so is_available() can report the miss cleanly.
@@ -104,6 +158,10 @@ def _parse_twiss_sdds_full(
     etayp = _opt_col("etayp")
     element_names = _opt_col("ElementName")
     element_types = _opt_col("ElementType")
+
+    # Load cumulative transfer matrices once — a missing/malformed matrix
+    # file just means every ElegantPerElement.matrix_R_cumulative stays None.
+    matrices = parse_matrix_sdds(matrix_path) if matrix_path is not None else None
 
     points: list[TwissPoint] = []
     full_points: list[ElegantPerElement] = []
@@ -152,6 +210,7 @@ def _parse_twiss_sdds_full(
                 psi_x=float(psix[i]) if psix is not None else 0.0,
                 psi_y=float(psiy[i]) if psiy is not None else 0.0,
                 energy_eV=total_e,
+                matrix_R_cumulative=matrices[i] if matrices and i < len(matrices) else None,
             )
         )
     return points, full_points

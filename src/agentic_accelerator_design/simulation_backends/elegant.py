@@ -20,6 +20,7 @@ from .output import ElegantOutput
 _LTE_FILENAME = "lattice.lte"
 _ELE_FILENAME = "run.ele"
 _TWISS_FILENAME = "elegant.twi"
+_MATRIX_FILENAME = "elegant.mat"
 
 
 class ElegantBackend:
@@ -62,6 +63,7 @@ class ElegantBackend:
                 build_ele_body(
                     lattice_filename=_LTE_FILENAME,
                     twiss_output_filename=_TWISS_FILENAME,
+                    matrix_output_filename=_MATRIX_FILENAME,
                     beam=beam,
                 )
             )
@@ -89,7 +91,9 @@ class ElegantBackend:
 
             try:
                 points, full_points = parse_twiss_sdds_widened(
-                    run.twiss_output_path, beam
+                    run.twiss_output_path,
+                    beam,
+                    matrix_path=run.matrix_output_path,
                 )
             except ElegantParseError as exc:
                 return _empty_failed(
