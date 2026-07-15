@@ -23,7 +23,17 @@ from agentic_accelerator_design.objectives_transform import (
     ObjectiveProgram,
     TwissMatch,
 )
-from agentic_accelerator_design.server import Run, _populate_typed_objectives
+from agentic_accelerator_design.models import (
+    DesignVariable,
+    OptimizationProblem,
+    SimulationResult,
+    TwissPoint,
+)
+from agentic_accelerator_design.server import (
+    Run,
+    _populate_typed_objectives,
+    _program_kwarg_for,
+)
 
 
 def _run(objectives: list[str] | None = None) -> Run:
@@ -185,3 +195,107 @@ def test_populates_objective_program_alongside_typed_objectives(monkeypatch, tmp
     assert payload["name"] == "regex_fallback"
     assert "def objective(sim_output)" in payload["source"]
     assert isinstance(payload["rationale"], str)
+
+
+# --- _program_kwarg_for: the caller-side gate that decides whether a run's
+# objective_program flows through to run_optimization or gets dropped in
+# favor of the typed-class evaluator.
+
+
+def _twiss(beta_x: float = 1.0, beta_y: float = 1.0) -> TwissPoint:
+    return TwissPoint(
+        s_m=0.0,
+        beta_x_m=beta_x,
+        alpha_x=0.0,
+        beta_y_m=beta_y,
+        alpha_y=0.0,
+        sigma_x_m=0.0,
+        sigma_y_m=0.0,
+        energy_eV=1.0e9,
+    )
+
+
+def _problem(*obj_names: str) -> OptimizationProblem:
+    """Minimal OptimizationProblem with the given objective names."""
+    return OptimizationProblem(
+        variables={
+            "el.field": DesignVariable(
+                initial=0.0, lower=-1.0, upper=1.0, bound_source="user"
+            )
+        },
+        objectives={name: "MINIMIZE" for name in obj_names},
+        reference_point={name: 1.0 for name in obj_names},
+        objective_description="test",
+        single_objective_fallback=len(obj_names) <= 1,
+    )
+
+
+def test_program_kwarg_for_returns_none_when_program_absent():
+    run = _run()
+    assert run.objective_program is None
+    run.simulation_result = SimulationResult(
+        status="ok",
+        incoming=_twiss(),
+        outgoing=_twiss(),
+        per_element=[_twiss()],
+        total_length_m=1.0,
+    )
+    assert _program_kwarg_for(run, _problem("beta_x_match")) is None
+
+
+def test_program_kwarg_for_returns_none_when_sim_result_absent():
+    """Program on Run but no simulation_result yet → dry-run has no sample,
+    caller falls back to typed evaluator."""
+    run = _run()
+    run.objective_program = ObjectiveProgram(
+        name="test",
+        source="def objective(sim_output):\n    return {'beta_x_match': 0.0}\n",
+    )
+    assert run.simulation_result is None
+    assert _program_kwarg_for(run, _problem("beta_x_match")) is None
+
+
+def test_program_kwarg_for_returns_program_when_coverage_matches():
+    """Program produces every key the problem needs → gate approves and the
+    program flows into run_optimization."""
+    run = _run()
+    run.simulation_result = SimulationResult(
+        status="ok",
+        incoming=_twiss(),
+        outgoing=_twiss(3.0, 5.0),
+        per_element=[_twiss(3.0, 5.0)],
+        total_length_m=1.0,
+    )
+    run.objective_program = ObjectiveProgram(
+        name="test",
+        source=(
+            "def objective(sim_output):\n"
+            "    out = sim_output.result.outgoing\n"
+            "    return {'beta_x_match': float(out.beta_x_m), 'beta_y_match': float(out.beta_y_m)}\n"
+        ),
+    )
+    got = _program_kwarg_for(run, _problem("beta_x_match", "beta_y_match"))
+    assert got is run.objective_program
+
+
+def test_program_kwarg_for_returns_none_when_coverage_incomplete():
+    """Problem needs chrom_x_match but program (regex fallback for a β-only
+    objective) only produces beta_x_match — the gate rejects, caller falls
+    back to typed evaluator so BO isn't starved."""
+    run = _run()
+    run.simulation_result = SimulationResult(
+        status="ok",
+        incoming=_twiss(),
+        outgoing=_twiss(3.0, 5.0),
+        per_element=[_twiss(3.0, 5.0)],
+        total_length_m=1.0,
+    )
+    run.objective_program = ObjectiveProgram(
+        name="test",
+        source=(
+            "def objective(sim_output):\n"
+            "    return {'beta_x_match': 0.0}\n"
+        ),
+    )
+    got = _program_kwarg_for(run, _problem("beta_x_match", "chrom_x_match"))
+    assert got is None
