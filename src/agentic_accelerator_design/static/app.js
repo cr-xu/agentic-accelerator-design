@@ -395,12 +395,10 @@ function renderRunHeaderStrip() {
   const meta = state.runMeta;
   if (!strip || !meta) return;
   strip.hidden = false;
-  // Autonomy pill is meaningful only for hpc (a.k.a. prod) runs where the
-  // pipeline runs unattended — actively HIDE it in dev/test even if
-  // meta.autonomous is truthy, and hide it for any non-autonomous hpc run
-  // so a prior hpc run doesn't leave it stuck on the next start.
+  // Autonomy pill is meaningful only in hpc mode — dev/test are always
+  // human-attended, so a stray autonomous flag there just clutters the UI.
   const autonomyPill = document.getElementById('run-pill-autonomy');
-  if (autonomyPill) autonomyPill.hidden = !(meta.autonomous && meta.mode === 'hpc');
+  if (autonomyPill) autonomyPill.hidden = meta.mode !== 'hpc';
   _setPillText('run-pill-mode-value', meta.mode || '—');
   _showPill('run-pill-mode');
   const backendText = meta.primary_backend
@@ -1573,6 +1571,20 @@ function connectSSE(runId) {
         sectionId: STEP_TO_SECTION[step],
       });
     }
+    // When objectives get translated to a Python program, surface the
+    // rationale so the physicist can see how their free-text objective
+    // became executable code — 'regex_fallback' means the LLM path didn't
+    // fire, otherwise the LLM generated fresh source.
+    if (step === 'step-objectives' && status === 'done' && payload.program_rationale) {
+      const via = payload.program_name === 'regex_fallback'
+        ? 'via deterministic fallback'
+        : 'via LLM';
+      pushActivity({
+        level: 'agent',
+        text: `Objective translated to Python (${via}): ${payload.program_rationale}`,
+        sectionId: STEP_TO_SECTION[step],
+      });
+    }
   });
 
   src.addEventListener('thinking', e => {
@@ -2460,11 +2472,12 @@ function renderBudgetCard(payload) {
     ? `You asked for <strong>${parsed_from_prompt}</strong> evaluations in the prompt.`
     : `AI suggests <strong>${suggested}</strong> evaluations for ${num_variables} tunable variable${num_variables === 1 ? '' : 's'}.`;
 
-  // Autonomous run (hpc/prod): the pipeline already adopted the suggested
+  // Autonomous run (hpc-only): the pipeline already adopted the suggested
   // budget and moved on — render as a read-only receipt so the user can
   // see what the AI chose without a stale input field asking for a click
-  // that will never come.
-  if (autonomous) {
+  // that will never come. Gate on runMode too so a stray autonomous flag in
+  // dev/test doesn't flash the receipt pill (matches the header autonomy pill).
+  if (autonomous && runMode === 'hpc') {
     const modeText = runMode ? ` in <code>${esc(runMode)}</code> mode` : '';
     const capText = maxBudget ? ` (mode cap: ${maxBudget})` : '';
     body.innerHTML = `
