@@ -20,6 +20,7 @@ from agentic_accelerator_design.models import (
 )
 from agentic_accelerator_design.objectives_transform import (
     MinimizeFinalBeta,
+    ObjectiveProgram,
     TwissMatch,
 )
 from agentic_accelerator_design.server import Run, _populate_typed_objectives
@@ -101,8 +102,18 @@ def test_populates_via_llm_when_config_available(monkeypatch):
         calls.append({"n_obj": len(requirements.objectives)})
         return [TwissMatch(beta_x_m=3.0)]
 
+    def _fake_program_transform(requirements, config):
+        # Mirror _fake_transform for the ObjectiveProgram path so the test
+        # doesn't make a real HTTP call to LiteLLM.
+        return ObjectiveProgram(
+            name="test", source="def objective(sim_output):\n    return {}\n"
+        )
+
     monkeypatch.setattr(server_module, "resolve_report_llm_config", _ok_config)
     monkeypatch.setattr(server_module, "transform_objectives", _fake_transform)
+    monkeypatch.setattr(
+        server_module, "transform_objectives_to_program", _fake_program_transform
+    )
 
     run = _run(objectives=["match beta_x = 3.0 m"])
     _populate_typed_objectives(run)
@@ -111,6 +122,8 @@ def test_populates_via_llm_when_config_available(monkeypatch):
     assert run.typed_objectives is not None
     assert len(run.typed_objectives) == 1
     assert isinstance(run.typed_objectives[0], TwissMatch)
+    assert run.objective_program is not None
+    assert run.objective_program.name == "test"
 
     events = _step_events(run, "step-objectives")
     assert len(events) == 1
@@ -143,3 +156,32 @@ def test_populates_deterministic_true_when_objectives_empty_even_with_config(
     # The regex fallback injected MinimizeFinalBeta so BO always has a
     # scalar surface.
     assert any(isinstance(o, MinimizeFinalBeta) for o in run.typed_objectives)
+
+
+def test_populates_objective_program_alongside_typed_objectives(monkeypatch, tmp_path):
+    """M2 seam: run.objective_program is populated on the same call as
+    run.typed_objectives, and the source is persisted to
+    runs/<id>/objective_program.json so past-run replay + the reporter can
+    surface the LLM's translation."""
+
+    def _no_config(*_a, **_kw):
+        raise RuntimeError("no env vars set")
+
+    monkeypatch.setattr(server_module, "resolve_report_llm_config", _no_config)
+    monkeypatch.setattr(server_module, "_runs_dir", tmp_path)
+
+    run = _run(objectives=["match beta_x = 3.0 m"])
+    _populate_typed_objectives(run)
+
+    assert run.objective_program is not None
+    assert run.objective_program.name == "regex_fallback"
+    assert "beta_x_match" in run.objective_program.source
+    # Artifact was written next to requirements.json / stage_plan.json etc.
+    artifact_path = tmp_path / run.run_id / "objective_program.json"
+    assert artifact_path.exists()
+    import json
+
+    payload = json.loads(artifact_path.read_text())
+    assert payload["name"] == "regex_fallback"
+    assert "def objective(sim_output)" in payload["source"]
+    assert isinstance(payload["rationale"], str)

@@ -51,10 +51,13 @@ from .models import (
 )
 from .objectives_transform import (
     ChromaticityMatch,
+    ObjectiveProgram,
     TwissMatch,
     TypedObjective,
     transform_objectives,
     transform_objectives_regex,
+    transform_objectives_regex_to_program,
+    transform_objectives_to_program,
 )
 from .optimization import (
     apply_parameters,
@@ -166,6 +169,11 @@ class Run:
         # the parser + beam guard, before _design_loop) so the LLM-driven
         # loose→typed transform doesn't re-fire on every Xopt evaluation.
         self.typed_objectives: list[TypedObjective] | None = None
+        # Populated alongside typed_objectives — the M2 LLM-writes-Python
+        # objective the eventual evaluator swap will consume. Held on Run
+        # so downstream consumers can opt into the program path once the
+        # migration lands; today's evaluator still reads typed_objectives.
+        self.objective_program: ObjectiveProgram | None = None
         # Populated by _stages_step: the derived multi-stage plan (None
         # when derive_stage_plan can't produce one — e.g. only
         # FreeTextObjective entries — in which case the legacy single-stage
@@ -726,7 +734,12 @@ def _populate_typed_objectives(run: Run) -> None:
     """Compute the loose→typed objectives transform once per run and cache
     the result on Run so downstream Xopt evaluators (which run 25×N times
     inside sparse-eval and again during the real optimization) don't re-fire
-    the LLM transform on every iteration."""
+    the LLM transform on every iteration.
+
+    Also computes the M2 :class:`ObjectiveProgram` alongside — same config
+    resolution, same fail-open regex fallback pattern — so downstream code
+    can opt into the LLM-writes-Python path without a second transform pass.
+    """
     assert run.confirmed_requirements is not None
     deterministic = True
     try:
@@ -738,8 +751,14 @@ def _populate_typed_objectives(run: Run) -> None:
         # back on LLM errors, but config-resolution errors happen first and
         # must degrade the same way.
         run.typed_objectives = transform_objectives_regex(run.confirmed_requirements)
+        run.objective_program = transform_objectives_regex_to_program(
+            run.confirmed_requirements
+        )
     else:
         run.typed_objectives = transform_objectives(run.confirmed_requirements, config)
+        run.objective_program = transform_objectives_to_program(
+            run.confirmed_requirements, config
+        )
         # transform_objectives is opaque about whether the LLM path or the
         # internal fallback produced the result; if the user's objectives are
         # non-empty the LLM path was attempted, so flag the event accordingly.
@@ -748,6 +767,15 @@ def _populate_typed_objectives(run: Run) -> None:
         # best-effort signal for the frontend.)
         if any(text.strip() for text in run.confirmed_requirements.objectives):
             deterministic = False
+    _save_artifact(
+        run,
+        "objective_program.json",
+        {
+            "name": run.objective_program.name,
+            "source": run.objective_program.source,
+            "rationale": run.objective_program.rationale,
+        },
+    )
     run.push(
         "step",
         {
