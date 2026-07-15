@@ -805,6 +805,11 @@ def _populate_typed_objectives(run: Run) -> None:
             "step": "step-objectives",
             "status": "done",
             "deterministic": deterministic,
+            # Program metadata so the frontend can surface the LLM's
+            # translation without a second fetch — physicists want to see
+            # how their free-text objective became executable code.
+            "program_name": run.objective_program.name,
+            "program_rationale": run.objective_program.rationale,
         },
     )
 
