@@ -601,10 +601,16 @@ def run_optimization(
     stop_event: threading.Event | None = None,
     num_particles: int = DEFAULT_NUM_PARTICLES,
     typed_objectives: list[TypedObjective] | None = None,
+    objective_program: ObjectiveProgram | None = None,
 ) -> OptimizationResult:
-    """`seed` is reused for every per-evaluation simulation so the particle realization is fixed across BO steps; otherwise sampling noise drowns the real signal in the BO surface. ``typed_objectives`` is the pre-computed loose→typed transform result; when omitted the deterministic regex path runs once here and is reused for every evaluation."""
+    """`seed` is reused for every per-evaluation simulation so the particle realization is fixed across BO steps; otherwise sampling noise drowns the real signal in the BO surface. ``typed_objectives`` is the pre-computed loose→typed transform result; when omitted the deterministic regex path runs once here and is reused for every evaluation. When ``objective_program`` is set, it wins: the program is compiled once at run start and its callable is threaded through evaluate_objectives on every iteration, so BO's loss surface is defined by the LLM-written Python source rather than the typed-class dispatch."""
     if typed_objectives is None:
         typed_objectives = transform_objectives_regex(requirements)
+    compiled_program_fn = (
+        compile_objective_program(objective_program)
+        if objective_program is not None
+        else None
+    )
     objective_names = list(problem.objectives.keys())
     state: dict[str, Any] = {
         "i": 0,
@@ -663,6 +669,7 @@ def run_optimization(
             lattice=tuned,
             seed=seed,
             typed_objectives=typed_objectives,
+            _compiled_program_fn=compiled_program_fn,
         )
 
     initial_params = {k: float(v) for k, v in problem.initial_point.items()}

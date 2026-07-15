@@ -27,9 +27,11 @@ from agentic_accelerator_design.objectives_transform import (
     run_objective_program,
     transform_objectives_regex_to_program,
 )
+from agentic_accelerator_design.models import resolved_beam
 from agentic_accelerator_design.optimization import (
     build_optimization_problem,
     evaluate_objectives,
+    run_optimization,
 )
 
 
@@ -369,3 +371,32 @@ def test_evaluate_objectives_prefers_precompiled_over_uncompiled():
         result, problem, reqs, objective_program=program
     )
     assert with_precompiled == without_precompiled
+
+
+# --- End-to-end BO run driven by an ObjectiveProgram (program compiled once
+# at run start, threaded through every iteration via evaluate_objectives).
+
+
+def test_run_optimization_drives_bo_loop_with_objective_program():
+    """Full BO loop uses the ObjectiveProgram's residuals for its loss surface;
+    result.best_loss is at least as good as result.initial_loss — proves the
+    program path is functional end-to-end, not just at the evaluator entry."""
+    reqs = _requirements(["match beta_x = 3.0 m and beta_y = 3.0 m"])
+    lattice = _two_quad_lattice()
+    problem = build_optimization_problem(lattice, reqs)
+    program = transform_objectives_regex_to_program(reqs)
+
+    result = run_optimization(
+        problem=problem,
+        beam=resolved_beam(reqs),
+        lattice=lattice,
+        requirements=reqs,
+        random_evaluations=3,
+        bayes_evaluations=3,
+        seed=1,
+        objective_program=program,
+    )
+
+    assert result.status == "ok"
+    assert result.best_loss is not None
+    assert result.best_loss <= result.initial_loss
