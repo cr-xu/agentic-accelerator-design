@@ -54,11 +54,13 @@ from .objectives_transform import (
     ObjectiveProgram,
     TwissMatch,
     TypedObjective,
+    program_covers_problem,
     transform_objectives,
     transform_objectives_regex,
     transform_objectives_regex_to_program,
     transform_objectives_to_program,
 )
+from .simulation_backends.output import SimulationOutput
 from .optimization import (
     apply_parameters,
     build_optimization_problem,
@@ -728,6 +730,27 @@ def _apply_user_objectives(run: Run) -> None:
     )
     run.push("requirements", run.confirmed_requirements.model_dump(mode="json"))
     _populate_typed_objectives(run)
+
+
+def _program_kwarg_for(run: Run, problem: OptimizationProblem) -> ObjectiveProgram | None:
+    """Return ``run.objective_program`` when it can score every objective the
+    problem declares, else ``None`` (silently falls back to the typed-class
+    evaluator). The gate is critical for runs whose problem includes
+    chromaticity objectives: the current regex fallback deliberately skips ξ
+    (needs a three-energy re-track outside sim_output's surface), so passing
+    the program to run_optimization would starve BO with per-iteration Nones.
+
+    Uses ``run.simulation_result`` as the dry-run sample — that's the initial
+    simulation the pipeline already computed before either optimization step.
+    """
+    if run.objective_program is None or run.simulation_result is None:
+        return None
+    sample = SimulationOutput(result=run.simulation_result)
+    if program_covers_problem(
+        run.objective_program, set(problem.objectives.keys()), sample
+    ):
+        return run.objective_program
+    return None
 
 
 def _populate_typed_objectives(run: Run) -> None:
@@ -1562,6 +1585,7 @@ def _run_sparse_pass(run: Run) -> bool:
         seed=run.seed,
         stop_event=run.stop_event,
         typed_objectives=run.typed_objectives,
+        objective_program=_program_kwarg_for(run, problem),
     )
     run.sparse_eval_result = sparse
     _save_artifact(run, "sparse_eval.json", sparse.model_dump(mode="json"))
@@ -1775,6 +1799,7 @@ def _optimization_step(run: Run) -> None:
         seed=run.seed,
         stop_event=run.stop_event,
         typed_objectives=run.typed_objectives,
+        objective_program=_program_kwarg_for(run, problem),
     )
     run.optimization_result = result
     _save_artifact(run, "optimization.json", result.model_dump(mode="json"))
