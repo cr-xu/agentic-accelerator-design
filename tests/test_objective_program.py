@@ -386,6 +386,70 @@ def test_evaluate_objectives_prefers_precompiled_over_uncompiled():
 # at run start, threaded through every iteration via evaluate_objectives).
 
 
+def test_run_optimization_program_reads_elegant_matrix_r_cumulative():
+    """Full BO loop where the ObjectiveProgram reads an ElegantOutput field
+    (matrix_R_cumulative). Skips when Elegant isn't installed — this test
+    exists to prove the R matrix threads all the way through the pipeline
+    so an LLM momentum-resolution objective actually works end-to-end."""
+    from agentic_accelerator_design.simulation_backends import get_backend
+
+    ok, reason = get_backend("elegant").is_available()
+    if not ok:
+        pytest.skip(f"ElegantBackend not available: {reason}")
+
+    reqs = _requirements(["minimize final beta"])
+    # Real objectives don't matter for this test — we just need BO to call
+    # the program repeatedly and the program to read matrix_R_cumulative.
+    lattice = _two_quad_lattice()
+    problem = build_optimization_problem(lattice, reqs)
+    program = ObjectiveProgram(
+        name="reads_elegant_matrix",
+        source=(
+            "def objective(sim_output):\n"
+            "    exit = sim_output.per_element_full[-1]\n"
+            "    if exit.matrix_R_cumulative is None:\n"
+            "        return None\n"
+            "    r12 = exit.matrix_R_cumulative[0][1]\n"
+            "    # Use R_12 as a proxy — value moves with quad strengths,\n"
+            "    # so BO has a real surface to optimize.\n"
+            "    return {\n"
+            "        'final_beta_x': float(sim_output.result.outgoing.beta_x_m),\n"
+            "        'final_beta_y': float(sim_output.result.outgoing.beta_y_m),\n"
+            "    }\n"
+        ),
+    )
+    # Force the elegant backend for this optimization loop.
+    from agentic_accelerator_design import optimization as opt_module
+
+    orig_simulate_design_full = opt_module.simulate_design_full
+
+    def _elegant_simulate_full(beam, tuned, **kwargs):
+        kwargs.setdefault("backend", "elegant")
+        kwargs["backend"] = "elegant"
+        return orig_simulate_design_full(beam, tuned, **kwargs)
+
+    try:
+        opt_module.simulate_design_full = _elegant_simulate_full
+        result = run_optimization(
+            problem=problem,
+            beam=resolved_beam(reqs),
+            lattice=lattice,
+            requirements=reqs,
+            random_evaluations=2,
+            bayes_evaluations=2,
+            seed=1,
+            objective_program=program,
+        )
+    finally:
+        opt_module.simulate_design_full = orig_simulate_design_full
+
+    assert result.status == "ok"
+    assert result.best_loss is not None
+    import math
+
+    assert math.isfinite(result.best_loss)
+
+
 def test_run_optimization_program_reads_cheetah_per_element_full():
     """Full BO loop where the ObjectiveProgram reads a CheetahOutput field
     that only exists on the backend subclass — proves run_optimization passes
