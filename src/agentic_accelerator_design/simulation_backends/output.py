@@ -88,10 +88,50 @@ class CheetahOutput(SimulationOutput):
 
 
 @dataclass
+class ElegantPerElement:
+    """Widened per-element view Elegant writes to its twiss SDDS for free.
+
+    Superset of :class:`~agentic_accelerator_design.models.TwissPoint`
+    with the fields Elegant's ``&twiss_output`` block already emits but
+    the flat TwissPoint drops — phase advances (ψ_x, ψ_y), dispersion
+    derivatives (η'_x, η'_y), and the element name / type at each boundary.
+    LLM-written objective functions read these to compute quantities the
+    common TwissPoint projection can't express (per-element phase, chromatic
+    footprint proxies, per-name lookups).
+
+    Indexed the same as :attr:`SimulationResult.per_element`: entry ``[0]``
+    is the initial state at s=0, entry ``[i+1]`` is the state after
+    element i. ``name`` / ``kind`` come from Elegant's ``ElementName`` /
+    ``ElementType`` columns; both fall back to an empty string when the
+    SDDS row doesn't carry them (older Elegant, malformed files).
+    """
+
+    s_m: float
+    name: str
+    kind: str
+    beta_x_m: float
+    beta_y_m: float
+    alpha_x: float
+    alpha_y: float
+    sigma_x_m: float
+    sigma_y_m: float
+    dispersion_x_m: float
+    dispersion_y_m: float
+    dispersion_x_prime: float
+    dispersion_y_prime: float
+    psi_x: float
+    psi_y: float
+    energy_eV: float
+
+
+@dataclass
 class ElegantOutput(SimulationOutput):
     """Elegant backend output.
 
-    Empty today; extended with per-element twiss (from the SDDS ``twi``
-    columns the parser already reads), the linear transfer matrix, and
-    an opt-in tracked-beam handle in M3.
+    Carries the widened :class:`ElegantPerElement` per-element view
+    alongside the flat :class:`SimulationResult`. ``per_element_full``
+    defaults to an empty list only so hand-constructed instances in tests
+    don't have to supply it.
     """
+
+    per_element_full: list[ElegantPerElement] = field(default_factory=list)

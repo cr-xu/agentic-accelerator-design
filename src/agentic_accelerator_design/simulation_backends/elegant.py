@@ -8,7 +8,7 @@ from pathlib import Path
 from ..models import BeamInput, LatticeDesign, SimulationResult
 from . import register_backend
 from ._elegant_lattice import FULLY_MAPPED_KINDS, write_lte
-from ._elegant_parse import ElegantParseError, parse_twiss_sdds
+from ._elegant_parse import ElegantParseError, parse_twiss_sdds_widened
 from ._elegant_run import (
     ElegantMissingError,
     build_ele_body,
@@ -88,7 +88,9 @@ class ElegantBackend:
                 )
 
             try:
-                points = parse_twiss_sdds(run.twiss_output_path, beam)
+                points, full_points = parse_twiss_sdds_widened(
+                    run.twiss_output_path, beam
+                )
             except ElegantParseError as exc:
                 return _empty_failed(
                     beam, warnings=lte_warnings, error=f"SDDS parse failed: {exc}"
@@ -108,7 +110,8 @@ class ElegantBackend:
                 per_element=points,
                 total_length_m=total_length,
                 warnings=lte_warnings,
-            )
+            ),
+            per_element_full=full_points,
         )
 
 

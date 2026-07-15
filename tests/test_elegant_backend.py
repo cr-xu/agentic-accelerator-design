@@ -98,6 +98,49 @@ def test_elegant_lattice_ordering_matches_cheetah_per_element_count():
     assert len(r_el.per_element) == len(r_ch.per_element)
 
 
+def test_elegant_output_carries_widened_per_element_view():
+    """ElegantOutput.per_element_full exposes ψ, η', name, kind — fields the
+    flat TwissPoint drops but which Elegant's twiss SDDS writes for free.
+    LLM-written objective functions read these for per-element phase and
+    per-name lookups."""
+    from agentic_accelerator_design.simulation import simulate_design_full
+    from agentic_accelerator_design.simulation_backends.output import (
+        ElegantOutput,
+        ElegantPerElement,
+    )
+
+    beam = _electron_beam(beta=5.0)
+    lattice = LatticeDesign(
+        name="quad-drift",
+        description="one quad + one drift",
+        elements=[
+            Quadrupole(name="qf", length_m=0.2, k1_1_per_m2=1.0),
+            Drift(name="d1", length_m=0.5),
+        ],
+    )
+    output = simulate_design_full(beam, lattice, backend="elegant")
+    assert isinstance(output, ElegantOutput)
+    assert output.result.status == "ok"
+    # Every row in the twiss SDDS becomes an ElegantPerElement.
+    assert len(output.per_element_full) == len(output.result.per_element)
+    for entry in output.per_element_full:
+        assert isinstance(entry, ElegantPerElement)
+        # Widened fields at least populate as floats (0.0 when the SDDS
+        # didn't carry them, real values when it did).
+        assert isinstance(entry.psi_x, float)
+        assert isinstance(entry.psi_y, float)
+        assert isinstance(entry.dispersion_x_prime, float)
+        assert isinstance(entry.dispersion_y_prime, float)
+        # name / kind are strings — Elegant emits ElementName / ElementType
+        # for every row so at least the post-element entries should be non-empty.
+        assert isinstance(entry.name, str)
+        assert isinstance(entry.kind, str)
+    # At least one row should have picked up the quad's name (Elegant tacks
+    # a `_<occurrence>` suffix, so match on the prefix).
+    names_seen = {e.name for e in output.per_element_full}
+    assert any(n.upper().startswith("QF") for n in names_seen), names_seen
+
+
 def test_elegant_bad_lattice_returns_failed_status_not_crash():
     # Elegant rejects zero-length CSBEND with nonzero angle; use it as a
     # deterministic failure trigger to prove the backend surfaces failures
