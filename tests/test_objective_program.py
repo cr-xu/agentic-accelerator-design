@@ -25,6 +25,7 @@ from agentic_accelerator_design.config import LLMRuntimeConfig
 from agentic_accelerator_design.objectives_transform import (
     ObjectiveProgram,
     compile_objective_program,
+    program_covers_problem,
     run_objective_program,
     transform_objectives_regex_to_program,
     transform_objectives_to_program,
@@ -508,3 +509,64 @@ def test_llm_path_skips_llm_when_requirements_have_no_objectives():
     )
     assert program.name == "regex_fallback"
     assert "final_beta_x" in program.source
+
+
+# --- program_covers_problem: consumer gate for the program path — dry-runs the
+# program to confirm it emits every objective name the problem needs before
+# BO gets a starve-diet of Nones.
+
+
+def test_program_covers_problem_true_when_all_keys_present():
+    program = transform_objectives_regex_to_program(
+        _requirements(["match beta_x = 3.0 m and beta_y = 5.0 m"])
+    )
+    sample = _fake_sim_output(beta_x_m=3.0, beta_y_m=5.0, alpha_x=0.0, alpha_y=0.0)
+    assert (
+        program_covers_problem(program, {"beta_x_match", "beta_y_match"}, sample)
+        is True
+    )
+
+
+def test_program_covers_problem_false_when_missing_chromaticity():
+    """Regex fallback deliberately skips ξ (needs a re-track outside
+    sim_output); a chromaticity problem's expected keys aren't produced, so the
+    gate returns False and consumers fall back to the typed-class evaluator."""
+    program = transform_objectives_regex_to_program(
+        _requirements(["match beta_x = 3.0 m and correct chromaticity"])
+    )
+    sample = _fake_sim_output(beta_x_m=3.0, beta_y_m=5.0, alpha_x=0.0, alpha_y=0.0)
+    assert (
+        program_covers_problem(
+            program, {"beta_x_match", "chrom_x_match", "chrom_y_match"}, sample
+        )
+        is False
+    )
+
+
+def test_program_covers_problem_false_when_program_raises():
+    program = ObjectiveProgram(
+        name="test",
+        source="def objective(sim_output):\n    raise RuntimeError('boom')\n",
+    )
+    sample = _fake_sim_output(beta_x_m=0.0)
+    assert program_covers_problem(program, {"beta_x_match"}, sample) is False
+
+
+def test_program_covers_problem_false_when_source_wont_compile():
+    program = ObjectiveProgram(name="test", source="def objective(:\n    pass\n")
+    sample = _fake_sim_output(beta_x_m=0.0)
+    assert program_covers_problem(program, {"beta_x_match"}, sample) is False
+
+
+def test_program_covers_problem_true_when_program_returns_extra_keys():
+    """Extras don't disqualify — evaluate_objectives filters them out. What
+    matters is that every expected key is present."""
+    program = ObjectiveProgram(
+        name="test",
+        source=(
+            "def objective(sim_output):\n"
+            "    return {'beta_x_match': 0.1, 'bonus_key': 99.0}\n"
+        ),
+    )
+    sample = _fake_sim_output(beta_x_m=0.0)
+    assert program_covers_problem(program, {"beta_x_match"}, sample) is True

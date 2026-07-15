@@ -586,3 +586,32 @@ def transform_objectives_to_program(
         return transform_objectives_regex_to_program(requirements)
 
     return program
+
+
+def program_covers_problem(
+    program: ObjectiveProgram,
+    expected_objective_names: set[str],
+    sample_sim_output: Any,
+) -> bool:
+    """Dry-run ``program`` on ``sample_sim_output`` and report whether the
+    returned residual dict includes every name in ``expected_objective_names``.
+
+    Consumers call this before opting into the program path so a program that
+    doesn't cover the current problem (e.g. the regex fallback for a run with
+    chromaticity objectives — the regex path deliberately skips ξ, which needs
+    a three-energy re-track outside sim_output) silently falls back to today's
+    typed-class evaluator instead of returning ``None`` on every iteration and
+    starving BO.
+
+    Returns ``False`` when the program fails to compile, raises during the dry
+    run, returns a non-dict / non-finite value, or produces a residual set that
+    doesn't include every expected key.
+    """
+    try:
+        fn = compile_objective_program(program)
+        losses = run_objective_program(fn, sample_sim_output)
+    except Exception:
+        return False
+    if losses is None:
+        return False
+    return expected_objective_names.issubset(losses.keys())
