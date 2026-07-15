@@ -272,6 +272,53 @@ def test_generate_report_includes_chromaticity_in_prompt_when_present():
     assert "-0.7" in user_msg
 
 
+def test_generate_report_includes_objective_program_in_prompt_when_present():
+    """M2 seam: when an ObjectiveProgram is passed, the v2 prompt gains a
+    block naming the program and quoting its rationale + source so the
+    report narrator can explain the LLM's physics translation."""
+    from agentic_accelerator_design.objectives_transform import ObjectiveProgram
+
+    requirements, lattice, sim, opt = _v2_inputs()
+    config = LLMRuntimeConfig(
+        model="p/m", provider=None, api_key="k", api_base="https://x/v1"
+    )
+    captured = {}
+
+    def fake(**kwargs):
+        captured["messages"] = kwargs["messages"]
+        return {
+            "choices": [
+                {"message": {"content": json.dumps({"name": "x", "report": "y"})}}
+            ]
+        }
+
+    program = ObjectiveProgram(
+        name="llm_generated",
+        source=(
+            '"""Momentum resolution proxy via |η_x|/σ_x."""\n'
+            "def objective(sim_output):\n"
+            "    out = sim_output.result.outgoing\n"
+            "    return {'resolution': -abs(out.dispersion_x_m) / out.sigma_x_m}\n"
+        ),
+        rationale="Momentum resolution ≈ |R_16|/σ_x at the screen; approximated R_16 by η_x.",
+    )
+    generate_report(
+        requirements,
+        lattice,
+        sim,
+        opt,
+        sim,
+        config,
+        fake,
+        objective_program=program,
+    )
+
+    user_msg = captured["messages"][1]["content"]
+    assert "llm_generated" in user_msg
+    assert "Momentum resolution" in user_msg
+    assert "-abs(out.dispersion_x_m) / out.sigma_x_m" in user_msg
+
+
 def test_judge_sparse_eval_receives_chromaticity_in_prompt():
     requirements, lattice, sim, opt = _v2_inputs()
     config = LLMRuntimeConfig(
