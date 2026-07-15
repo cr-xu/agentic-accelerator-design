@@ -413,7 +413,23 @@ def evaluate_objectives(
         fn = _compiled_program_fn
         if fn is None:
             fn = compile_objective_program(objective_program)
-        program_losses = run_objective_program(fn, SimulationOutput(result=result))
+        # Pre-compute chromaticity and stuff it on the sim_output wrapper when
+        # the problem asks for a ξ objective — the program's source has no way
+        # to run a three-energy re-track itself, so we do it once per iteration
+        # outside the sandbox and hand the result in via sim_output.chromaticity.
+        wrapper = SimulationOutput(result=result)
+        needs_chrom = (
+            _CHROM_X_OBJ in problem.objectives or _CHROM_Y_OBJ in problem.objectives
+        )
+        if needs_chrom and lattice is not None:
+            from .chromaticity import compute_chromaticity
+
+            wrapper.chromaticity = compute_chromaticity(
+                requirements, lattice, seed=seed
+            )
+        else:
+            wrapper.chromaticity = None
+        program_losses = run_objective_program(fn, wrapper)
         if program_losses is None:
             return None
         filtered = {

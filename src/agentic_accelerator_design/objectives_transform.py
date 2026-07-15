@@ -394,6 +394,7 @@ def transform_objectives_regex_to_program(
         "    out = sim_output.result.outgoing",
         "    losses = {}",
     ]
+    chrom_lines: list[str] = []
     notes: list[str] = []
     scorable_emitted = False
     for obj in typed:
@@ -431,10 +432,26 @@ def transform_objectives_regex_to_program(
                 lines.append('    losses["final_beta_y"] = float(out.beta_y_m)')
                 scorable_emitted = True
         elif isinstance(obj, ChromaticityMatch):
-            notes.append(
-                "chromaticity match not translated by regex fallback "
-                "(needs 3-energy re-track outside sim_output surface)"
-            )
+            # ξ is computed by evaluate_objectives via three-energy tracking
+            # and attached to sim_output.chromaticity before the program runs;
+            # we emit source that reads it (guarded on well_defined) and
+            # matches the typed-class residual formula bit-for-bit.
+            if obj.chromaticity_x is not None:
+                chrom_lines.append(
+                    f"    if chrom.xi_x is not None:\n"
+                    f'        losses["chrom_x_match"] = ('
+                    f"(chrom.xi_x - {obj.chromaticity_x!r}) / "
+                    f"max(abs({obj.chromaticity_x!r}), 0.1)) ** 2"
+                )
+                scorable_emitted = True
+            if obj.chromaticity_y is not None:
+                chrom_lines.append(
+                    f"    if chrom.xi_y is not None:\n"
+                    f'        losses["chrom_y_match"] = ('
+                    f"(chrom.xi_y - {obj.chromaticity_y!r}) / "
+                    f"max(abs({obj.chromaticity_y!r}), 0.1)) ** 2"
+                )
+                scorable_emitted = True
         elif isinstance(obj, FreeTextObjective):
             notes.append(f"free-text objective not translated: {obj.description[:100]}")
     if not scorable_emitted:
@@ -447,6 +464,16 @@ def transform_objectives_regex_to_program(
         notes.append(
             "no scorable objectives recognized; falling back to minimize final β"
         )
+    if chrom_lines:
+        # Guard: chromaticity may not be attached (evaluate_objectives only
+        # computes it when the problem includes a ξ objective) OR the lattice
+        # may be unstable (well_defined False). Either way, treat the whole
+        # evaluation as infeasible — matches the typed-class evaluator, which
+        # returns None from evaluate_objectives on unstable chromaticity.
+        lines.append('    chrom = getattr(sim_output, "chromaticity", None)')
+        lines.append("    if chrom is None or not chrom.well_defined:")
+        lines.append("        return None")
+        lines.extend(chrom_lines)
     lines.append("    return losses")
     source = "\n".join(lines) + "\n"
     rationale = " · ".join(notes) if notes else "regex-derived from free-text objectives"

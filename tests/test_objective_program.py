@@ -154,11 +154,17 @@ def test_regex_to_program_falls_back_to_final_beta_when_nothing_recognized():
     assert losses == {"final_beta_x": 2.5, "final_beta_y": 1.5}
 
 
-def test_regex_to_program_records_untranslated_chromaticity_in_rationale():
+def test_regex_to_program_emits_chromaticity_when_target_only_named():
+    """"correct chromaticity" (no value) → both ξ_x and ξ_y default to 0.0
+    target; the emitted source references chrom.xi_x / chrom.xi_y and computes
+    residuals against those defaults."""
     program = transform_objectives_regex_to_program(
         _requirements(["correct chromaticity"])
     )
-    assert "chromaticity" in program.rationale.lower()
+    assert "chrom.xi_x" in program.source
+    assert "chrom.xi_y" in program.source
+    assert "chrom_x_match" in program.source
+    assert "chrom_y_match" in program.source
 
 
 def test_regex_to_program_records_free_text_in_rationale():
@@ -570,3 +576,90 @@ def test_program_covers_problem_true_when_program_returns_extra_keys():
     )
     sample = _fake_sim_output(beta_x_m=0.0)
     assert program_covers_problem(program, {"beta_x_match"}, sample) is True
+
+
+# --- Chromaticity in the regex fallback: source reads sim_output.chromaticity
+# (attached by evaluate_objectives via three-energy tracking) and produces the
+# same residual formula the typed-class evaluator uses. When ξ can't be
+# computed, source returns None → run_objective_program returns None → BO
+# logs the iteration as infeasible.
+
+
+def _fake_sim_output_with_chrom(chrom, **outgoing):
+    ns = _fake_sim_output(**outgoing)
+    ns.chromaticity = chrom
+    return ns
+
+
+def test_regex_to_program_emits_chromaticity_when_target_present():
+    program = transform_objectives_regex_to_program(
+        _requirements(["correct chromaticity_x = 0.0 and chromaticity_y = 0.0"])
+    )
+    assert "chrom_x_match" in program.source
+    assert "chrom_y_match" in program.source
+    # Source reaches for the chromaticity attribute the evaluator attaches
+    # before invoking; guarded on well_defined so an unstable lattice yields
+    # None (infeasible) rather than a spurious residual.
+    assert 'getattr(sim_output, "chromaticity"' in program.source
+    assert "well_defined" in program.source
+
+
+def test_regex_program_returns_none_when_chromaticity_undefined():
+    program = transform_objectives_regex_to_program(
+        _requirements(["correct chromaticity"])
+    )
+    fn = compile_objective_program(program)
+    unstable_chrom = SimpleNamespace(xi_x=None, xi_y=None, well_defined=False)
+    losses = run_objective_program(
+        fn,
+        _fake_sim_output_with_chrom(
+            unstable_chrom,
+            beta_x_m=1.0,
+            beta_y_m=1.0,
+            alpha_x=0.0,
+            alpha_y=0.0,
+        ),
+    )
+    assert losses is None
+
+
+def test_regex_program_matches_typed_evaluator_on_chromaticity_residual():
+    """Same target → the emitted source computes bit-identical residuals to
+    what evaluate_objectives would return via the typed-class ChromaticityMatch
+    branch. Uses target=0.5 so both the denom-floor (max(|0.5|, 0.1) = 0.5)
+    and the actual xi values differ from zero for a meaningful residual."""
+    program = transform_objectives_regex_to_program(
+        _requirements(["chromaticity_x = 0.5"])
+    )
+    fn = compile_objective_program(program)
+    chrom = SimpleNamespace(xi_x=1.0, xi_y=None, well_defined=True)
+    losses = run_objective_program(
+        fn,
+        _fake_sim_output_with_chrom(
+            chrom, beta_x_m=1.0, beta_y_m=1.0, alpha_x=0.0, alpha_y=0.0
+        ),
+    )
+    # ((1.0 - 0.5) / max(0.5, 0.1)) ** 2 = (0.5/0.5) ** 2 = 1.0
+    assert losses is not None
+    assert losses["chrom_x_match"] == pytest.approx(1.0)
+
+
+def test_regex_program_evaluates_chromaticity_via_evaluate_objectives_path():
+    """End-to-end through evaluate_objectives: it pre-computes chromaticity
+    via three-energy tracking, attaches it to sim_output, then runs the
+    program — the whole chain has to produce a finite residual."""
+    reqs = _requirements(["match beta_x = 1.0 m and chromaticity_x = 0.0"])
+    lattice = _two_quad_lattice()
+    problem = build_optimization_problem(lattice, reqs)
+    program = transform_objectives_regex_to_program(reqs)
+    result = _sim_result(_twiss(1.0, 5.0))
+    losses = evaluate_objectives(
+        result, problem, reqs, lattice=lattice, objective_program=program
+    )
+    # Beta-match on-target → beta residual is 0. Chromaticity residual is
+    # some finite value (depends on the two-quad lattice's actual ξ).
+    assert losses is not None
+    assert "beta_x_match" in losses
+    assert losses["beta_x_match"] == pytest.approx(0.0)
+    assert "chrom_x_match" in losses
+    assert isinstance(losses["chrom_x_match"], float)
