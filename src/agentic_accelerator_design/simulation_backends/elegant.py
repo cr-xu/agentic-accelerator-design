@@ -90,7 +90,7 @@ class ElegantBackend:
                 )
 
             try:
-                points, full_points = parse_twiss_sdds_widened(
+                points, full_points, twiss_scalars = parse_twiss_sdds_widened(
                     run.twiss_output_path,
                     beam,
                     matrix_path=run.matrix_output_path,
@@ -116,6 +116,7 @@ class ElegantBackend:
                 warnings=lte_warnings,
             ),
             per_element_full=full_points,
+            twiss_scalars=twiss_scalars,
         )
 
 

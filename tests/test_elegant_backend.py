@@ -181,6 +181,39 @@ def test_elegant_output_carries_cumulative_transfer_matrix():
     assert abs(end_matrix[0][1] - 2.0) < 1e-6, end_matrix[0][1]
 
 
+def test_elegant_output_carries_twiss_scalars():
+    """ElegantOutput.twiss_scalars carries the whole-line SDDS parameters
+    (tunes, ξ, α_c, damping) — a transport-line run (matched=0) still
+    populates ν and phase-derived ξ; ring-only fields (ex0, U0, damping
+    times) may stay None, and objectives that read them should guard."""
+    from agentic_accelerator_design.simulation import simulate_design_full
+    from agentic_accelerator_design.simulation_backends.output import (
+        ElegantOutput,
+        ElegantTwissScalars,
+    )
+
+    beam = _electron_beam(beta=5.0)
+    lattice = LatticeDesign(
+        name="quad-drift",
+        description="one quad + one drift",
+        elements=[
+            Quadrupole(name="qf", length_m=0.2, k1_1_per_m2=1.0),
+            Drift(name="d1", length_m=0.5),
+        ],
+    )
+    output = simulate_design_full(beam, lattice, backend="elegant")
+    assert isinstance(output, ElegantOutput)
+    assert isinstance(output.twiss_scalars, ElegantTwissScalars)
+    # nu_x / nu_y populate for any transport line (Elegant writes them as
+    # accumulated phase / 2π); non-None + finite is the invariant.
+    assert output.twiss_scalars.nu_x is not None
+    assert output.twiss_scalars.nu_y is not None
+    import math
+
+    assert math.isfinite(output.twiss_scalars.nu_x)
+    assert math.isfinite(output.twiss_scalars.nu_y)
+
+
 def test_elegant_bad_lattice_returns_failed_status_not_crash():
     # Elegant rejects zero-length CSBEND with nonzero angle; use it as a
     # deterministic failure trigger to prove the backend surfaces failures

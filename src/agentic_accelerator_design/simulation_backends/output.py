@@ -136,13 +136,46 @@ class ElegantPerElement:
 
 
 @dataclass
+class ElegantTwissScalars:
+    """Whole-line twiss scalars Elegant writes as SDDS parameters (not
+    columns) on every ``&twiss_output`` — tunes, chromaticities, momentum
+    compaction, equilibrium emittance, radiation damping times. Every field
+    is ``None`` when Elegant didn't emit the corresponding parameter
+    (transport-line runs with ``matched=0`` don't produce ring quantities,
+    older Elegant releases omit some).
+
+    LLM-written objective functions read these for ring-flavored objectives
+    (match ν, correct ξ to zero, equilibrium-ε design targets, damping-time
+    minimization for injection efficiency). For transport lines, most are
+    ``None`` and objectives should guard accordingly.
+    """
+
+    nu_x: float | None = None
+    nu_y: float | None = None
+    chromaticity_x: float | None = None  # dnux/dp
+    chromaticity_y: float | None = None  # dnuy/dp
+    momentum_compaction: float | None = None  # alphac
+    equilibrium_emittance_x: float | None = None  # ex0
+    equilibrium_energy_spread: float | None = None  # Sdelta0
+    energy_loss_per_turn_eV: float | None = None  # U0
+    tau_x: float | None = None
+    tau_y: float | None = None
+    tau_delta: float | None = None
+    damping_partition_x: float | None = None  # Jx
+    damping_partition_y: float | None = None  # Jy
+    damping_partition_delta: float | None = None  # JDelta
+    p_central: float | None = None  # reference momentum (units: mc)
+
+
+@dataclass
 class ElegantOutput(SimulationOutput):
     """Elegant backend output.
 
-    Carries the widened :class:`ElegantPerElement` per-element view
-    alongside the flat :class:`SimulationResult`. ``per_element_full``
-    defaults to an empty list only so hand-constructed instances in tests
-    don't have to supply it.
+    Carries the widened :class:`ElegantPerElement` per-element view AND the
+    whole-line :class:`ElegantTwissScalars` alongside the flat
+    :class:`SimulationResult`. Both default to empty / all-None so
+    hand-constructed instances in tests don't have to supply them.
     """
 
     per_element_full: list[ElegantPerElement] = field(default_factory=list)
+    twiss_scalars: ElegantTwissScalars = field(default_factory=ElegantTwissScalars)

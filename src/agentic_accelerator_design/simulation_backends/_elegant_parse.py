@@ -7,7 +7,7 @@ from pathlib import Path
 
 from ..models import BeamInput, TwissPoint
 from ..simulation import REST_MASS_eV, total_energy_eV
-from .output import ElegantPerElement
+from .output import ElegantPerElement, ElegantTwissScalars
 
 TWISS_COLUMNS: tuple[str, ...] = (
     "s",
@@ -87,7 +87,7 @@ def parse_twiss_sdds(twiss_path: Path, beam: BeamInput) -> list[TwissPoint]:
     subsequent row is the state after one element. That layout matches
     what CheetahBackend produces, so callers can treat both identically.
     """
-    points, _ = _parse_twiss_sdds_full(twiss_path, beam)
+    points, _, _ = _parse_twiss_sdds_full(twiss_path, beam)
     return points
 
 
@@ -95,17 +95,16 @@ def parse_twiss_sdds_widened(
     twiss_path: Path,
     beam: BeamInput,
     matrix_path: Path | None = None,
-) -> tuple[list[TwissPoint], list[ElegantPerElement]]:
-    """Return both the flat TwissPoints (backend-agnostic view) AND the
-    widened ElegantPerElement list (Elegant-native, includes ψ, η', name,
-    kind, cumulative transfer matrix) from a single pass over the SDDS
-    files. ElegantBackend uses this to populate both
-    ``ElegantOutput.result.per_element`` and
-    ``ElegantOutput.per_element_full``.
+) -> tuple[list[TwissPoint], list[ElegantPerElement], ElegantTwissScalars]:
+    """Return the flat TwissPoints, the widened ElegantPerElement list,
+    AND the whole-line ElegantTwissScalars (tunes / chromaticities /
+    damping) from a single pass over the SDDS files. ElegantBackend uses
+    this to populate ``ElegantOutput.{result.per_element, per_element_full,
+    twiss_scalars}`` in one shot.
 
     ``matrix_path`` is the ``&matrix_output`` SDDS. When it's missing or
     malformed, every ``ElegantPerElement.matrix_R_cumulative`` stays
-    ``None`` — the twiss half of the widened view still populates cleanly.
+    ``None`` — the twiss halves of the widened view still populate cleanly.
     """
     return _parse_twiss_sdds_full(twiss_path, beam, matrix_path)
 
@@ -114,7 +113,7 @@ def _parse_twiss_sdds_full(
     twiss_path: Path,
     beam: BeamInput,
     matrix_path: Path | None = None,
-) -> tuple[list[TwissPoint], list[ElegantPerElement]]:
+) -> tuple[list[TwissPoint], list[ElegantPerElement], ElegantTwissScalars]:
     # Late import — the module must remain importable when soliday.sdds
     # isn't installed so is_available() can report the miss cleanly.
     try:
@@ -213,7 +212,66 @@ def _parse_twiss_sdds_full(
                 matrix_R_cumulative=matrices[i] if matrices and i < len(matrices) else None,
             )
         )
-    return points, full_points
+    scalars = _extract_twiss_scalars(sdds_file, page)
+    return points, full_points, scalars
+
+
+# Elegant twiss SDDS parameter names → ElegantTwissScalars field. All
+# optional — a transport-line run (matched=0) omits ring quantities, and
+# older Elegant releases skip damping partitions.
+_TWISS_PARAMETER_MAP: dict[str, str] = {
+    "nux": "nu_x",
+    "nuy": "nu_y",
+    "dnux/dp": "chromaticity_x",
+    "dnuy/dp": "chromaticity_y",
+    "alphac": "momentum_compaction",
+    "ex0": "equilibrium_emittance_x",
+    "Sdelta0": "equilibrium_energy_spread",
+    "U0": "energy_loss_per_turn_eV",
+    "taux": "tau_x",
+    "tauy": "tau_y",
+    "taudelta": "tau_delta",
+    "Jx": "damping_partition_x",
+    "Jy": "damping_partition_y",
+    "Jdelta": "damping_partition_delta",
+    "pCentral": "p_central",
+}
+
+
+def _extract_twiss_scalars(sdds_file, page: int) -> ElegantTwissScalars:
+    """Pull whole-line twiss parameters off the twiss SDDS.
+
+    sdds.soliday stores both columns AND parameters in ``sdds_file.values``,
+    distinguished by the entry shape at ``values[name][page]``: columns are
+    lists (one entry per row), parameters are scalars. The optional
+    ``definitions`` dict maps each name to a ``Parameter`` / ``Column``
+    marker — we use it to skip columns cleanly. Every scalar stays ``None``
+    when the SDDS didn't emit it (transport lines omit ring quantities,
+    older Elegant skips damping partitions).
+    """
+    values = getattr(sdds_file, "values", None)
+    if not isinstance(values, dict):
+        return ElegantTwissScalars()
+    definitions = getattr(sdds_file, "definitions", None) or {}
+
+    kwargs: dict[str, float] = {}
+    for sdds_name, field_name in _TWISS_PARAMETER_MAP.items():
+        raw = values.get(sdds_name)
+        if raw is None:
+            continue
+        # Skip columns that happen to collide with a parameter name.
+        def_type = type(definitions.get(sdds_name)).__name__
+        if def_type == "Column":
+            continue
+        try:
+            scalar = raw[page]
+        except (IndexError, TypeError):
+            continue
+        try:
+            kwargs[field_name] = float(scalar)
+        except (TypeError, ValueError):
+            continue
+    return ElegantTwissScalars(**kwargs)
 
 
 def _geometric_emittances(beam: BeamInput) -> tuple[float, float]:
