@@ -21,11 +21,13 @@ from agentic_accelerator_design.models import (
     TwissPlane,
     TwissPoint,
 )
+from agentic_accelerator_design.config import LLMRuntimeConfig
 from agentic_accelerator_design.objectives_transform import (
     ObjectiveProgram,
     compile_objective_program,
     run_objective_program,
     transform_objectives_regex_to_program,
+    transform_objectives_to_program,
 )
 from agentic_accelerator_design.models import resolved_beam
 from agentic_accelerator_design.optimization import (
@@ -400,3 +402,109 @@ def test_run_optimization_drives_bo_loop_with_objective_program():
     assert result.status == "ok"
     assert result.best_loss is not None
     assert result.best_loss <= result.initial_loss
+
+
+# --- LLM path: transform_objectives_to_program calls the completion client,
+# extracts the Python source, wraps it in an ObjectiveProgram, and falls
+# back to the regex path on any failure.
+
+
+def _llm_config() -> LLMRuntimeConfig:
+    return LLMRuntimeConfig(
+        model="test-model", api_key="test-key", api_base="http://localhost:9999"
+    )
+
+
+def _mock_completion(source_text: str):
+    """Return a fake litellm completion client that responds with `source_text`."""
+
+    def client(**_kwargs):
+        return {"choices": [{"message": {"content": source_text}}]}
+
+    return client
+
+
+def test_llm_path_returns_program_with_llm_written_source():
+    llm_source = (
+        '"""Match beta_x to 3.0 at the exit."""\n'
+        "def objective(sim_output):\n"
+        "    out = sim_output.result.outgoing\n"
+        "    return {'beta_x_match': ((out.beta_x_m - 3.0) / 3.0) ** 2}\n"
+    )
+    program = transform_objectives_to_program(
+        _requirements(["match beta_x = 3.0"]),
+        _llm_config(),
+        completion_client=_mock_completion(llm_source),
+    )
+    assert program.name == "llm_generated"
+    assert "beta_x_match" in program.source
+    assert program.rationale == "Match beta_x to 3.0 at the exit."
+
+
+def test_llm_path_strips_python_code_fences():
+    llm_source = (
+        "```python\n"
+        "def objective(sim_output):\n"
+        "    return {'x': 1.0}\n"
+        "```"
+    )
+    program = transform_objectives_to_program(
+        _requirements(["something"]),
+        _llm_config(),
+        completion_client=_mock_completion(llm_source),
+    )
+    assert program.source.startswith("def objective")
+    assert "```" not in program.source
+    # Compiles cleanly after fence-stripping.
+    fn = compile_objective_program(program)
+    assert fn(None) == {"x": 1.0}
+
+
+def test_llm_path_falls_back_to_regex_on_client_exception():
+    def failing_client(**_kwargs):
+        raise RuntimeError("upstream 503")
+
+    program = transform_objectives_to_program(
+        _requirements(["match beta_x = 3.0"]),
+        _llm_config(),
+        completion_client=failing_client,
+    )
+    # Regex fallback fires — name identifies which path produced this program.
+    assert program.name == "regex_fallback"
+    assert "beta_x_match" in program.source
+
+
+def test_llm_path_falls_back_when_source_has_syntax_error():
+    program = transform_objectives_to_program(
+        _requirements(["match beta_x = 3.0"]),
+        _llm_config(),
+        completion_client=_mock_completion("def objective(:\n    pass\n"),
+    )
+    assert program.name == "regex_fallback"
+
+
+def test_llm_path_falls_back_when_source_does_not_define_objective():
+    program = transform_objectives_to_program(
+        _requirements(["match beta_x = 3.0"]),
+        _llm_config(),
+        completion_client=_mock_completion(
+            "def some_other_function(sim_output):\n    return {}\n"
+        ),
+    )
+    assert program.name == "regex_fallback"
+
+
+def test_llm_path_skips_llm_when_requirements_have_no_objectives():
+    """Empty objectives list → skip the LLM call entirely, go straight to
+    regex fallback (which will inject minimize-final-β)."""
+
+    def should_not_be_called(**_kwargs):
+        raise AssertionError("LLM must not be called when objectives are empty")
+
+    program = transform_objectives_to_program(
+        _requirements([]),
+        _llm_config(),
+        completion_client=should_not_be_called,
+    )
+    assert program.name == "regex_fallback"
+    assert "final_beta_x" in program.source

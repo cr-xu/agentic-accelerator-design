@@ -12,6 +12,7 @@ typed output classes below are the fixed contract both variants produce.
 
 from __future__ import annotations
 
+import ast
 import json
 import logging
 import math
@@ -452,3 +453,136 @@ def transform_objectives_regex_to_program(
     return ObjectiveProgram(
         name="regex_fallback", source=source, rationale=rationale
     )
+
+
+_PROGRAM_SYSTEM_PROMPT = (
+    "You write Python objective functions for a Bayesian-optimization loop "
+    "that tunes accelerator lattices. Given free-text design objectives, "
+    "return exactly one Python function:\n"
+    "\n"
+    "    def objective(sim_output) -> dict[str, float]:\n"
+    "        ...\n"
+    "\n"
+    "The dict's values are treated as MINIMIZE residuals by the BO layer. "
+    "Bake ALL sign/scale/target logic INTO the function:\n"
+    "  - Hit a target T: return ((actual - T) / max(abs(T), 1e-6)) ** 2  "
+    "(normalized squared residual; 0 when on target)\n"
+    "  - MAXIMIZE a quantity Q: return -Q  (BO minimizes → effect is maximize)\n"
+    "  - Enforce constraint X >= T: return max(T - X, 0.0) ** 2  "
+    "(zero when satisfied, positive penalty otherwise)\n"
+    "  - Multiple independent objectives → multiple dict keys; MOBO Pareto-optimizes them.\n"
+    "\n"
+    "sim_output fields you can read:\n"
+    "  sim_output.result.status: 'ok' | 'failed'\n"
+    "  sim_output.result.outgoing: TwissPoint at exit with fields:\n"
+    "    beta_x_m, beta_y_m, alpha_x, alpha_y  (Twiss)\n"
+    "    sigma_x_m, sigma_y_m  (RMS beam size, metres)\n"
+    "    dispersion_x_m, dispersion_y_m  (η, metres)\n"
+    "    energy_eV\n"
+    "  sim_output.result.incoming: same shape at entrance\n"
+    "  sim_output.result.per_element: list[TwissPoint] — one per element boundary "
+    "(per_element[0] is entrance, per_element[-1] is exit)\n"
+    "  sim_output.result.total_length_m\n"
+    "  sim_output.result.warnings: list[str]\n"
+    "\n"
+    "If sim_output is a CheetahOutput (backend='cheetah'), sim_output.per_element_full "
+    "is also available: list[CheetahPerElement] with the widened fields:\n"
+    "    s_m, name, kind  (per-element identifiers; name/kind are None for the "
+    "entrance entry)\n"
+    "    sigma_tau_m  (bunch length)\n"
+    "    sigma_p  (relative momentum spread)\n"
+    "    mu_x_m, mu_y_m  (trajectory centroid position)\n"
+    "    emittance_x_normalized_m_rad, emittance_y_normalized_m_rad\n"
+    "    num_particles_alive\n"
+    "    (plus every TwissPoint field)\n"
+    "\n"
+    "Rules:\n"
+    "  - Include a top-of-file docstring naming the physics quantity and any "
+    "load-bearing assumptions.\n"
+    "  - Use only stdlib + `math`. Do not import numpy/scipy/sdds (those come later).\n"
+    "  - Do not raise; if a required field is missing/nan, return a large positive "
+    "residual (e.g. 1e6).\n"
+    "  - Do not print, log, read files, spawn subprocesses, or import anything "
+    "the user didn't name.\n"
+    "\n"
+    "Return only the Python source (optional ```python fences). No prose "
+    "outside the code."
+)
+
+
+_CODE_FENCE_RE = re.compile(r"^```(?:python)?\s*\n(.*?)\n```\s*$", re.DOTALL)
+
+
+def _parse_program_response(text: str) -> tuple[str, str]:
+    """Extract Python source and rationale from an LLM response.
+
+    Strips optional ```python fences. Rationale comes from the source's
+    module docstring when present (LLM is told to include one). Returns
+    ``(source, rationale)``; rationale is ``""`` when the LLM didn't add
+    a docstring. The returned source always ends with a newline so
+    :func:`compile` doesn't complain.
+    """
+    text = text.strip()
+    match = _CODE_FENCE_RE.match(text)
+    source = match.group(1) if match else text
+    source = source.strip() + "\n"
+    rationale = ""
+    try:
+        tree = ast.parse(source)
+        docstring = ast.get_docstring(tree)
+        if docstring:
+            rationale = docstring.strip()[:400]
+    except SyntaxError:
+        # Let compile_objective_program surface the syntax error at the
+        # caller so it can fall back to the regex path with a clear log.
+        pass
+    return source, rationale
+
+
+def transform_objectives_to_program(
+    requirements: ParsedRequirements,
+    config: LLMRuntimeConfig,
+    completion_client: CompletionClient | None = None,
+) -> ObjectiveProgram:
+    """LLM-driven loose-text → :class:`ObjectiveProgram`.
+
+    Falls back to :func:`transform_objectives_regex_to_program` on any
+    failure (LLM outage, unparseable source, source that doesn't define
+    a callable ``objective``) so an LLM problem never blocks a run. The
+    fallback is deliberate — the multi-stage orchestrator will call this
+    once per stage and a transient LLM issue should degrade to the
+    deterministic path rather than kill the pipeline.
+    """
+    if not any(text.strip() for text in requirements.objectives):
+        return transform_objectives_regex_to_program(requirements)
+
+    try:
+        client = completion_client or _load_litellm_completion()
+        response = client(
+            model=config.litellm_model,
+            api_key=config.api_key,
+            api_base=str(config.api_base),
+            messages=[
+                {"role": "system", "content": _PROGRAM_SYSTEM_PROMPT},
+                {"role": "user", "content": _build_user_prompt(requirements)},
+            ],
+        )
+        text = _response_text(response)
+        source, rationale = _parse_program_response(text)
+        program = ObjectiveProgram(
+            name="llm_generated", source=source, rationale=rationale
+        )
+        # Compile once to validate the source parses and defines a callable
+        # `objective`; the caller will re-compile at run start (that's cheap
+        # and lets each caller cache the compiled fn), but if the source
+        # itself is broken we want to fall back before returning.
+        compile_objective_program(program)
+    except Exception as exc:
+        logger.warning(
+            "LLM objective-program transform failed (%s); falling back to "
+            "regex path",
+            exc,
+        )
+        return transform_objectives_regex_to_program(requirements)
+
+    return program
