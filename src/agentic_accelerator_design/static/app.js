@@ -1741,6 +1741,33 @@ function connectSSE(runId) {
     });
   });
 
+  src.addEventListener('stage_program', e => {
+    // Per-stage ObjectiveProgram: fires between stage_started and
+    // stage_iter with the LLM- or regex-generated residual function that
+    // will define BO's loss surface for THIS stage (may differ from the
+    // whole-run program the step-objectives event surfaced). Store on the
+    // stage so renderStageCard can show its rationale next to the metrics.
+    const evt = JSON.parse(e.data);
+    upsertStage(evt.stage_id, {
+      program: {
+        name: evt.payload.program_name,
+        rationale: evt.payload.program_rationale,
+        source: evt.payload.program_source,
+      },
+    });
+    renderStages();
+    if (evt.payload.program_rationale) {
+      const via = evt.payload.program_name === 'regex_fallback'
+        ? 'via deterministic fallback'
+        : 'via LLM';
+      pushActivity({
+        level: 'agent',
+        text: `Stage ${evt.stage_id} objective (${via}): ${evt.payload.program_rationale}`,
+        stageId: evt.stage_id,
+      });
+    }
+  });
+
   src.addEventListener('stage_iter', e => {
     _bumpAlive();
     const evt = JSON.parse(e.data);
@@ -2720,6 +2747,41 @@ function renderStageCard(stageId, stage) {
     body.appendChild(wrap);
   }
 
+  // Per-stage ObjectiveProgram (f8bb7a5): shows WHICH residual formula
+  // this stage's optimizer is minimizing. 'llm_generated' means the LLM
+  // wrote it fresh for this stage; 'regex_fallback' means the deterministic
+  // template was used (LLM outage OR fast-path). Rendered as a small block
+  // with the rationale text and an expandable source view — physicists
+  // want to see the actual math BO ran against.
+  if (stage.program && stage.program.name) {
+    const wrap = document.createElement('div');
+    wrap.className = 'stage-program';
+    const label = document.createElement('div');
+    label.className = 'stage-program-label';
+    const via = stage.program.name === 'regex_fallback'
+      ? 'via deterministic fallback'
+      : 'via LLM';
+    label.textContent = `Objective program (${via})`;
+    wrap.appendChild(label);
+    if (stage.program.rationale) {
+      const rat = document.createElement('div');
+      rat.className = 'stage-program-rationale';
+      rat.textContent = stage.program.rationale;
+      wrap.appendChild(rat);
+    }
+    if (stage.program.source) {
+      const details = document.createElement('details');
+      details.className = 'stage-program-source';
+      const summary = document.createElement('summary');
+      summary.textContent = 'Show source';
+      const pre = document.createElement('pre');
+      pre.textContent = stage.program.source;
+      details.append(summary, pre);
+      wrap.appendChild(details);
+    }
+    body.appendChild(wrap);
+  }
+
   // Step-5 verdict chip. Hydrate from live SSE (stage.verdict) or from
   // persisted result.json (stage.result.verdict). Confidence 0.0 is the
   // placeholder emitted when no LLM was configured (fast path) — drop
@@ -2808,6 +2870,17 @@ function hydrateStagesFromRun(runData) {
   for (const bundle of stages) {
     const result = bundle.artifacts?.result || {};
     const spec = bundle.artifacts?.spec || {};
+    // Per-stage ObjectiveProgram artifact (f8bb7a5) — hydrate so past-run
+    // replay shows the same program block a live run does. The artifact
+    // shape matches the stage_program SSE payload's inner fields.
+    const objProg = bundle.artifacts?.objective_program;
+    const program = objProg && objProg.name
+      ? {
+          name: objProg.name,
+          rationale: objProg.rationale,
+          source: objProg.source,
+        }
+      : undefined;
     // Past-run replay: an aborted stage's reason lives on verdict.reason
     // (persisted inside result.json) rather than on a separate SSE
     // payload. Thread it through so renderStageCard's 'Aborted' row
@@ -2819,6 +2892,7 @@ function hydrateStagesFromRun(runData) {
       spec,
       status: result.status || 'done',
       result,
+      ...(program !== undefined ? { program } : {}),
       ...(reason !== undefined ? { reason } : {}),
     });
   }

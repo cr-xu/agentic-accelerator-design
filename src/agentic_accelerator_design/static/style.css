@@ -2002,6 +2002,50 @@ circle.opt-plot-dot    { fill: var(--text-muted); opacity: .55; }
 }
 .stage-report-metrics { display: flex; flex-direction: column; gap: 2px; }
 
+/* Per-stage ObjectiveProgram block (f8bb7a5): shows the residual formula
+ * BO used for this stage. Rendered inside .stage-card-body, above the
+ * verdict chip. */
+.stage-program {
+  margin-top: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.stage-program-label {
+  color: var(--text-muted);
+  font-weight: var(--fw-semibold);
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  font-size: 11px;
+}
+.stage-program-rationale {
+  color: var(--text);
+  margin-top: var(--space-1);
+}
+.stage-program-source {
+  margin-top: var(--space-2);
+}
+.stage-program-source summary {
+  cursor: pointer;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+.stage-program-source pre {
+  margin: var(--space-2) 0 0;
+  padding: var(--space-2);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm, 4px);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, monospace);
+  font-size: 11px;
+  line-height: 1.45;
+  overflow-x: auto;
+  white-space: pre;
+}
+
 /* Step-5 per-stage judge verdict chip (rendered inside .stage-card-body) */
 .stage-verdict-chip {
   margin-top: var(--space-3);
