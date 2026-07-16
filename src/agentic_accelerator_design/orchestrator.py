@@ -17,8 +17,9 @@ have one contract::
         "stage_index": int,     # 0-based
         "total_stages": int,
         "event": Literal[
-            "stage_started", "stage_iter",
-            "stage_done", "stage_failed", "stage_skipped"
+            "stage_started", "stage_program", "stage_iter",
+            "stage_verdict", "stage_done", "stage_failed",
+            "stage_aborted", "stage_skipped",
         ],
         "payload": dict,        # per-event fields, see below
     }
@@ -26,6 +27,9 @@ have one contract::
 Per-event ``payload``:
 
     stage_started: {"spec": StageSpec.model_dump(mode="json")}
+    stage_program: {"program_name": str | None,
+                    "program_rationale": str | None,
+                    "program_source":    str | None}
     stage_iter:    <the iter dict run_optimization's on_iteration passes>
     stage_verdict: {"stage_id": str,
                     "verdict": StageVerdict.model_dump(mode="json")}
@@ -63,6 +67,7 @@ from .objectives_transform import (
     ObjectiveProgram,
     TwissMatch,
     TypedObjective,
+    transform_stage_typed_to_program,
 )
 from .optimization import (
     TUNABLE_FIELDS,
@@ -76,6 +81,7 @@ logger = logging.getLogger(__name__)
 
 StageEvent = Literal[
     "stage_started",
+    "stage_program",
     "stage_iter",
     "stage_verdict",
     "stage_done",
@@ -320,6 +326,40 @@ def run_stage_plan(
             _skip_remaining(plan.stages, index + 1, stage.id, results, memory, _emit)
             return results
 
+        # Per-stage ObjectiveProgram: when a runtime is available AND this
+        # stage has scorable typed objectives, ask the LLM to write a program
+        # scoped to THIS stage's sub-goal only (rather than reusing the
+        # whole-run objective_program, which describes every stage's targets
+        # tangled together). Falls back to the whole-run program on any
+        # failure OR when no runtime was passed — matches the pre-per-stage
+        # behavior for fast-path/test callers.
+        stage_program = objective_program
+        if runtime is not None and stage_objectives:
+            try:
+                stage_program = transform_stage_typed_to_program(
+                    stage_objectives, requirements, runtime, completion_client
+                )
+            except Exception as exc:
+                logger.warning(
+                    "per-stage program transform for %s failed (%s); reusing "
+                    "whole-run objective_program",
+                    stage.id,
+                    exc,
+                )
+                stage_program = objective_program
+        _emit(
+            "stage_program",
+            stage,
+            index,
+            {
+                "program_name": stage_program.name if stage_program else None,
+                "program_rationale": (
+                    stage_program.rationale if stage_program else None
+                ),
+                "program_source": stage_program.source if stage_program else None,
+            },
+        )
+
         def _on_iter(iter_event: dict, *, sid=stage.id, sidx=index) -> None:
             _emit_iter = on_event
             if _emit_iter is None:
@@ -350,7 +390,7 @@ def run_stage_plan(
                 beam=beam,
                 lattice=starting_lattice,
                 requirements=requirements,
-                objective_program=objective_program,
+                objective_program=stage_program,
                 on_iteration=_on_iter,
                 random_evaluations=random_evaluations,
                 bayes_evaluations=bayes_evaluations,

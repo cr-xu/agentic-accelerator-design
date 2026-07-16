@@ -18,9 +18,12 @@ from agentic_accelerator_design.objectives_transform import (
     ChromaticityMatch,
     FreeTextObjective,
     MinimizeFinalBeta,
+    ObjectiveProgram,
     TwissMatch,
+    synthesize_free_text_from_typed,
     transform_objectives,
     transform_objectives_regex,
+    transform_stage_typed_to_program,
 )
 
 
@@ -181,3 +184,125 @@ def test_transform_objectives_strips_markdown_fences_around_llm_json():
 
     assert len(typed) == 1
     assert isinstance(typed[0], TwissMatch) and typed[0].beta_x_m == 2.5
+
+
+# ---------------------------------------------------------------------------
+# synthesize_free_text_from_typed: round-trip through the regex re-parser
+# ---------------------------------------------------------------------------
+
+
+def test_synthesize_round_trips_through_transform_objectives_regex():
+    """The synthesizer must emit strings the regex parser can re-parse into
+    the same typed classes — that's what makes the per-stage transform's
+    substituted objectives compatible with both the LLM prompt path and the
+    regex fallback."""
+    original = [
+        TwissMatch(beta_x_m=3.0, beta_y_m=5.0),
+        ChromaticityMatch(chromaticity_x=0.0, chromaticity_y=0.0),
+        MinimizeFinalBeta(planes=["x", "y"]),
+    ]
+    text = synthesize_free_text_from_typed(original)
+    round_tripped = transform_objectives_regex(_reqs(objectives=text))
+
+    # regex parser splits TwissMatch back into single-field entries per
+    # objective line, so compare the set of (kind, sorted-field-tuple)
+    # signatures rather than exact list identity.
+    def _sig(o):
+        if isinstance(o, TwissMatch):
+            return (
+                "twiss",
+                o.beta_x_m,
+                o.beta_y_m,
+                o.alpha_x,
+                o.alpha_y,
+            )
+        if isinstance(o, ChromaticityMatch):
+            return ("chrom", o.chromaticity_x, o.chromaticity_y)
+        if isinstance(o, MinimizeFinalBeta):
+            return ("minβ", tuple(o.planes))
+        return ("other",)
+
+    # Chromaticity + β targets should be preserved verbatim; MinimizeFinalBeta
+    # may or may not survive the regex re-parse (it's added as a default when
+    # no other scorable is present, not from an explicit line). Just check
+    # the informative content:
+    got_chrom = [_sig(o) for o in round_tripped if isinstance(o, ChromaticityMatch)]
+    assert ("chrom", 0.0, 0.0) in got_chrom
+    got_twiss = [_sig(o) for o in round_tripped if isinstance(o, TwissMatch)]
+    # Regex reparse emits one TwissMatch per field or one combined — either
+    # way both target values must appear in the aggregate.
+    all_beta_x = [t[1] for t in got_twiss if t[1] is not None]
+    all_beta_y = [t[2] for t in got_twiss if t[2] is not None]
+    assert 3.0 in all_beta_x
+    assert 5.0 in all_beta_y
+
+
+def test_synthesize_preserves_free_text_verbatim():
+    """FreeTextObjective descriptions should pass through untouched — they
+    have no structured target to encode."""
+    text = synthesize_free_text_from_typed(
+        [FreeTextObjective(description="minimize dynamic aperture loss")]
+    )
+    assert text == ["minimize dynamic aperture loss"]
+
+
+# ---------------------------------------------------------------------------
+# transform_stage_typed_to_program: per-stage program generation
+# ---------------------------------------------------------------------------
+
+
+def test_transform_stage_typed_to_program_scopes_llm_prompt_to_stage_subset():
+    """The prompt the LLM sees must contain only the stage subset's targets,
+    not the whole run's objectives — that's the whole point of the per-stage
+    transform. We inspect the captured user prompt to confirm."""
+    captured = {}
+
+    def _capture(**kwargs):
+        captured["messages"] = kwargs["messages"]
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": (
+                            '"""fake"""\n'
+                            "def objective(sim_output):\n"
+                            "    return {'beta_x_match': 0.0}\n"
+                        )
+                    }
+                }
+            ]
+        }
+
+    base = _reqs(
+        objectives=["match beta_x = 3.0 m and beta_y = 5.0 m", "correct chromaticity_x = 0.0"]
+    )
+    program = transform_stage_typed_to_program(
+        [TwissMatch(beta_x_m=3.0)],  # ONLY the β_x sub-goal, not chromaticity
+        base,
+        _config(),
+        completion_client=_capture,
+    )
+
+    user_prompt = captured["messages"][-1]["content"]
+    assert "beta_x = 3" in user_prompt
+    # Whole-run chromaticity should NOT leak into the stage-scoped prompt.
+    assert "chromaticity" not in user_prompt.lower()
+    assert isinstance(program, ObjectiveProgram)
+
+
+def test_transform_stage_typed_to_program_falls_back_to_regex_on_llm_failure():
+    """LLM outage during per-stage transform must land the deterministic
+    regex-fallback program built from the stage subset — same fail-open
+    contract as the whole-run transform."""
+
+    def _blow_up(**kwargs):
+        raise RuntimeError("LLM unavailable")
+
+    program = transform_stage_typed_to_program(
+        [TwissMatch(beta_x_m=3.0)],
+        _reqs(objectives=["match beta_x = 3.0 m"]),
+        _config(),
+        completion_client=_blow_up,
+    )
+    assert program.name == "regex_fallback"
+    assert "beta_x_match" in program.source

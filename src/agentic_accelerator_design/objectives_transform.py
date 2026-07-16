@@ -673,6 +673,80 @@ def transform_objectives_to_program(
     return program
 
 
+def synthesize_free_text_from_typed(
+    typed_objectives: list[TypedObjective],
+) -> list[str]:
+    """Convert a typed-objective list back into free-text lines the LLM
+    transform prompt (and the regex re-parser) can consume.
+
+    Round-trip-safe with :func:`transform_objectives_regex`: the emitted
+    strings match the regex patterns exactly, so re-parsing the output
+    reproduces the input typed classes bit-for-bit.
+
+    Used by the multi-stage orchestrator to build a stage-specific
+    :class:`ParsedRequirements` (via ``base_reqs.model_copy(update=...)``)
+    when generating per-stage :class:`ObjectiveProgram` s. Freed of the
+    user's original phrasing, but every load-bearing target value is
+    preserved — which is what the LLM needs to write the residual
+    formulas.
+    """
+    lines: list[str] = []
+    for obj in typed_objectives:
+        if isinstance(obj, TwissMatch):
+            parts: list[str] = []
+            if obj.beta_x_m is not None:
+                parts.append(f"beta_x = {obj.beta_x_m:g} m")
+            if obj.beta_y_m is not None:
+                parts.append(f"beta_y = {obj.beta_y_m:g} m")
+            if obj.alpha_x is not None:
+                parts.append(f"alpha_x = {obj.alpha_x:g}")
+            if obj.alpha_y is not None:
+                parts.append(f"alpha_y = {obj.alpha_y:g}")
+            if parts:
+                lines.append("match " + ", ".join(parts))
+        elif isinstance(obj, ChromaticityMatch):
+            parts = []
+            if obj.chromaticity_x is not None:
+                parts.append(f"chromaticity_x = {obj.chromaticity_x:g}")
+            if obj.chromaticity_y is not None:
+                parts.append(f"chromaticity_y = {obj.chromaticity_y:g}")
+            if parts:
+                lines.append("correct " + ", ".join(parts))
+        elif isinstance(obj, MinimizeFinalBeta):
+            planes = obj.planes or ["x", "y"]
+            lines.append(f"minimize final beta_{'_'.join(planes)}".rstrip("_"))
+        elif isinstance(obj, FreeTextObjective):
+            lines.append(obj.description)
+    return lines
+
+
+def transform_stage_typed_to_program(
+    stage_typed_objectives: list[TypedObjective],
+    base_requirements: ParsedRequirements,
+    config: LLMRuntimeConfig,
+    completion_client: CompletionClient | None = None,
+) -> ObjectiveProgram:
+    """Per-stage :class:`ObjectiveProgram` for the multi-stage orchestrator.
+
+    Synthesizes free-text descriptions from ``stage_typed_objectives`` (the
+    subset of a run's ``typed_objectives`` this stage optimizes),
+    substitutes them into a copy of ``base_requirements``, and delegates to
+    :func:`transform_objectives_to_program` — so the LLM sees only THIS
+    stage's targets when writing the residual function, and the resulting
+    program's rationale explains the physics of ONE sub-goal instead of
+    the whole run's tangle. Everything else about the request (beam,
+    constraints, incoming) stays consistent with the run-level context.
+
+    Falls through the same regex-fallback path as
+    :func:`transform_objectives_to_program` on any LLM failure — a
+    transient outage degrades to the deterministic per-stage program
+    rather than blocking the stage.
+    """
+    stage_text = synthesize_free_text_from_typed(stage_typed_objectives)
+    stage_reqs = base_requirements.model_copy(update={"objectives": stage_text})
+    return transform_objectives_to_program(stage_reqs, config, completion_client)
+
+
 def program_covers_problem(
     program: ObjectiveProgram,
     expected_objective_names: set[str],

@@ -1893,6 +1893,24 @@ def _stages_step(run: Run) -> None:
             # Mirror the current optimization_problem event so existing
             # sec-optimization renders the per-stage problem too.
             run.push("stage_started", event)
+        elif kind == "stage_program":
+            # Persist the per-stage ObjectiveProgram as a stage artifact so
+            # past-run replay / the reporter can surface WHICH residual
+            # formula this stage ran against — parallel to the top-level
+            # objective_program.json written for the whole run. Forward the
+            # event so the frontend accordion can render the LLM's stage-
+            # scoped rationale beside the iteration chart.
+            _save_stage_artifact(
+                run,
+                stage_id,
+                "objective_program.json",
+                {
+                    "name": payload.get("program_name"),
+                    "source": payload.get("program_source"),
+                    "rationale": payload.get("program_rationale"),
+                },
+            )
+            run.push("stage_program", event)
         elif kind == "stage_iter":
             # Forward each iteration under the legacy event name so the
             # current chart keeps updating; also emit a stage-tagged

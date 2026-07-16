@@ -279,11 +279,14 @@ def test_run_stage_plan_single_stage_emits_started_iter_done_events(monkeypatch)
     }
 
     kinds = [e["event"] for e in events]
+    # stage_program fires immediately after stage_started with the resolved
+    # per-stage ObjectiveProgram (None here — no runtime configured).
     # stage_verdict lands between stage_iter and stage_done when the
     # runtime is None: the orchestrator synthesizes a placeholder
     # StageVerdict without any LLM call and emits the same event.
     assert kinds == [
         "stage_started",
+        "stage_program",
         "stage_iter",
         "stage_iter",
         "stage_verdict",
@@ -397,7 +400,10 @@ def test_run_stage_plan_short_circuits_after_stage_returns_failed(monkeypatch):
     assert results[0].error and "beam diverged" in results[0].error
     assert len(calls) == 1, "stage 2 optimizer must not have been called"
     kinds = [e["event"] for e in events]
-    assert kinds == ["stage_started", "stage_failed", "stage_skipped"]
+    # stage_program fires between stage_started and run_optimization; a
+    # run_optimization failure lands stage_failed AFTER it, then the tail
+    # stages get skipped.
+    assert kinds == ["stage_started", "stage_program", "stage_failed", "stage_skipped"]
 
 
 def test_run_stage_plan_short_circuits_when_build_optimization_problem_raises(
@@ -569,3 +575,222 @@ def test_run_stage_plan_end_to_end_single_stage_with_real_optimizer():
     assert r.tuned_lattice is not None
     assert r.simulation_result is not None
     assert r.simulation_result.status == "ok"
+
+
+# ---------------------------------------------------------------------------
+# run_stage_plan: per-stage ObjectiveProgram
+# ---------------------------------------------------------------------------
+
+
+def test_run_stage_plan_calls_per_stage_transform_with_stage_subset(monkeypatch):
+    """When runtime is provided, each stage invokes transform_stage_typed_to_program
+    with ONLY that stage's typed-objective subset (not the whole-run list),
+    and the resulting per-stage program is what flows into run_optimization."""
+    from pydantic import AnyUrl
+
+    from agentic_accelerator_design.config import LLMRuntimeConfig
+    from agentic_accelerator_design.objectives_transform import ObjectiveProgram
+
+    typed = [
+        TwissMatch(beta_x_m=3.0),
+        ChromaticityMatch(chromaticity_x=0.0),
+    ]
+
+    # Capture what the per-stage transform is called with, and what program
+    # run_optimization is handed for each stage.
+    transform_calls: list[list] = []
+    program_calls: list[ObjectiveProgram | None] = []
+
+    def _fake_transform(stage_typed, base_reqs, config, client=None):
+        transform_calls.append(list(stage_typed))
+        return ObjectiveProgram(
+            name=f"stage-program-{len(transform_calls)}",
+            source="def objective(sim_output):\n    return {'beta_x_match': 0.0}\n",
+            rationale=f"synthetic rationale for stage {len(transform_calls)}",
+        )
+
+    def _fake_run_opt(*, objective_program=None, **kwargs):
+        program_calls.append(objective_program)
+        return _stub_opt_result({"QF.k1_1_per_m2": 1.0, "QD.k1_1_per_m2": -1.0})
+
+    monkeypatch.setattr(orch_module, "transform_stage_typed_to_program", _fake_transform)
+    monkeypatch.setattr(orch_module, "run_optimization", _fake_run_opt)
+    monkeypatch.setattr(orch_module, "simulate_design", _stub_simulate)
+
+    from agentic_accelerator_design.models import Sextupole
+
+    mixed = LatticeDesign(
+        name="mix",
+        elements=[
+            Drift(name="D1", length_m=0.5),
+            Quadrupole(
+                name="QF",
+                length_m=0.2,
+                k1_1_per_m2=1.5,
+                k1_1_per_m2_min=-3.0,
+                k1_1_per_m2_max=3.0,
+            ),
+            Quadrupole(
+                name="QD",
+                length_m=0.2,
+                k1_1_per_m2=-1.5,
+                k1_1_per_m2_min=-3.0,
+                k1_1_per_m2_max=3.0,
+            ),
+            Sextupole(
+                name="SF",
+                length_m=0.1,
+                k2_1_per_m3=100.0,
+                k2_1_per_m3_min=-200.0,
+                k2_1_per_m3_max=200.0,
+            ),
+        ],
+    )
+    plan = derive_stage_plan(_reqs(), typed, lattice=mixed)
+    runtime = LLMRuntimeConfig(
+        model="fake",
+        provider="openai",
+        api_key="k",
+        api_base=AnyUrl("https://x.example/v1"),
+    )
+    run_stage_plan(plan, mixed, _reqs(), typed, runtime=runtime)
+
+    # One transform per stage, each seeing only its own typed subset:
+    assert len(transform_calls) == 2
+    assert transform_calls[0] == [typed[0]]  # β_x only
+    assert transform_calls[1] == [typed[1]]  # ξ_x only
+    # And each stage's optimizer was handed the corresponding per-stage
+    # program:
+    assert [p.name for p in program_calls] == [
+        "stage-program-1",
+        "stage-program-2",
+    ]
+
+
+def test_run_stage_plan_reuses_whole_run_program_when_runtime_none(monkeypatch):
+    """No runtime → no LLM call, and the stage optimizer is handed the
+    whole-run objective_program the caller passed in (fast-path / test
+    behavior before per-stage transforms landed)."""
+    from agentic_accelerator_design.objectives_transform import ObjectiveProgram
+
+    whole_run_program = ObjectiveProgram(
+        name="whole-run",
+        source="def objective(sim_output):\n    return {'beta_x_match': 0.0}\n",
+    )
+    program_calls: list[ObjectiveProgram | None] = []
+    transform_calls: list[int] = []
+
+    def _fake_transform(*args, **kwargs):
+        transform_calls.append(1)
+        return ObjectiveProgram(name="should-not-be-used", source="")
+
+    def _fake_run_opt(*, objective_program=None, **kwargs):
+        program_calls.append(objective_program)
+        return _stub_opt_result({"QF.k1_1_per_m2": 1.0, "QD.k1_1_per_m2": -1.0})
+
+    monkeypatch.setattr(orch_module, "transform_stage_typed_to_program", _fake_transform)
+    monkeypatch.setattr(orch_module, "run_optimization", _fake_run_opt)
+    monkeypatch.setattr(orch_module, "simulate_design", _stub_simulate)
+
+    typed = [TwissMatch(beta_x_m=3.0)]
+    plan = derive_stage_plan(_reqs(), typed)
+    run_stage_plan(
+        plan,
+        _lattice(),
+        _reqs(),
+        typed,
+        objective_program=whole_run_program,
+        runtime=None,
+    )
+
+    assert transform_calls == []  # no per-stage transform invoked
+    assert program_calls == [whole_run_program]
+
+
+def test_run_stage_plan_stage_program_falls_back_on_transform_failure(monkeypatch):
+    """A per-stage transform that raises must degrade to the whole-run
+    program rather than fail the stage — same fail-open contract as the
+    whole-run transform."""
+    from pydantic import AnyUrl
+
+    from agentic_accelerator_design.config import LLMRuntimeConfig
+    from agentic_accelerator_design.objectives_transform import ObjectiveProgram
+
+    whole_run_program = ObjectiveProgram(
+        name="whole-run",
+        source="def objective(sim_output):\n    return {'beta_x_match': 0.0}\n",
+    )
+    program_calls: list[ObjectiveProgram | None] = []
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("LLM outage mid-stage")
+
+    def _fake_run_opt(*, objective_program=None, **kwargs):
+        program_calls.append(objective_program)
+        return _stub_opt_result({"QF.k1_1_per_m2": 1.0, "QD.k1_1_per_m2": -1.0})
+
+    monkeypatch.setattr(orch_module, "transform_stage_typed_to_program", _boom)
+    monkeypatch.setattr(orch_module, "run_optimization", _fake_run_opt)
+    monkeypatch.setattr(orch_module, "simulate_design", _stub_simulate)
+
+    runtime = LLMRuntimeConfig(
+        model="fake",
+        provider="openai",
+        api_key="k",
+        api_base=AnyUrl("https://x.example/v1"),
+    )
+    typed = [TwissMatch(beta_x_m=3.0)]
+    plan = derive_stage_plan(_reqs(), typed)
+    run_stage_plan(
+        plan,
+        _lattice(),
+        _reqs(),
+        typed,
+        objective_program=whole_run_program,
+        runtime=runtime,
+    )
+    assert program_calls == [whole_run_program]
+
+
+def test_run_stage_plan_stage_program_event_carries_source_and_rationale(monkeypatch):
+    """The stage_program event payload must include name/source/rationale so
+    consumers (frontend accordion, per-stage artifact writer) can render or
+    persist the LLM's translation without a second fetch."""
+    from pydantic import AnyUrl
+
+    from agentic_accelerator_design.config import LLMRuntimeConfig
+    from agentic_accelerator_design.objectives_transform import ObjectiveProgram
+
+    def _fake_transform(*args, **kwargs):
+        return ObjectiveProgram(
+            name="stage-scoped",
+            source="def objective(sim_output):\n    return {'beta_x_match': 0.0}\n",
+            rationale="per-stage physics note",
+        )
+
+    def _fake_run_opt(**kwargs):
+        return _stub_opt_result({"QF.k1_1_per_m2": 1.0, "QD.k1_1_per_m2": -1.0})
+
+    monkeypatch.setattr(orch_module, "transform_stage_typed_to_program", _fake_transform)
+    monkeypatch.setattr(orch_module, "run_optimization", _fake_run_opt)
+    monkeypatch.setattr(orch_module, "simulate_design", _stub_simulate)
+
+    events: list[dict] = []
+    typed = [TwissMatch(beta_x_m=3.0)]
+    plan = derive_stage_plan(_reqs(), typed)
+    runtime = LLMRuntimeConfig(
+        model="fake",
+        provider="openai",
+        api_key="k",
+        api_base=AnyUrl("https://x.example/v1"),
+    )
+    run_stage_plan(
+        plan, _lattice(), _reqs(), typed, on_event=events.append, runtime=runtime
+    )
+
+    prog_events = [e for e in events if e["event"] == "stage_program"]
+    assert len(prog_events) == 1
+    payload = prog_events[0]["payload"]
+    assert payload["program_name"] == "stage-scoped"
+    assert payload["program_rationale"] == "per-stage physics note"
+    assert "def objective" in payload["program_source"]
