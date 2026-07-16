@@ -702,8 +702,15 @@ def test_evaluate_objectives_returns_none_when_simulation_failed():
     assert evaluate_objectives(result, problem, _requirements()) is None
 
 
-def test_evaluate_objectives_chromaticity_path_skips_chrom_when_lattice_omitted():
-    """Without a lattice the chromaticity entries are dropped (Twiss entries still flow)."""
+def test_evaluate_objectives_chromaticity_path_returns_none_when_lattice_omitted():
+    """When the problem includes a ξ objective but no lattice is supplied,
+    chromaticity can't be recomputed, so ``sim_output.chromaticity`` stays
+    None. The regex-fallback program's ``if chrom is None: return None`` guard
+    then flags the whole evaluation infeasible — BO logs the point and moves
+    on rather than being handed a partial residual vector missing the ξ term.
+    (Pre-consumer-swap the typed-class branch silently dropped the ξ term and
+    returned the Twiss residuals; the new behavior is stricter but only fires
+    on tests — production always threads a lattice through.)"""
     pytest.importorskip("cheetah")
     lattice = _two_quad_lattice()
     objectives = [
@@ -713,8 +720,6 @@ def test_evaluate_objectives_chromaticity_path_skips_chrom_when_lattice_omitted(
     reqs = _requirements(objectives=objectives)
     problem = build_optimization_problem(lattice, reqs)
 
-    # Perfect-Twiss result so the Twiss term is zero; any non-zero entry would
-    # mean chromaticity was computed despite lattice=None.
     on_target = SimulationResult(
         status="ok",
         incoming=_twiss(5.0, 5.0),
@@ -724,10 +729,7 @@ def test_evaluate_objectives_chromaticity_path_skips_chrom_when_lattice_omitted(
     )
 
     losses = evaluate_objectives(on_target, problem, reqs)
-    assert losses == {
-        "beta_x_match": pytest.approx(0.0),
-        "beta_y_match": pytest.approx(0.0),
-    }
+    assert losses is None
 
 
 def test_evaluate_objectives_chromaticity_path_returns_none_on_unstable_lattice():

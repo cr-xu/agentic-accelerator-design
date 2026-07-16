@@ -30,6 +30,7 @@ from .objectives_transform import (
     compile_objective_program,
     run_objective_program,
     transform_objectives_regex,
+    transform_objectives_regex_to_program,
 )
 from .simulation import (
     DEFAULT_NUM_PARTICLES,
@@ -368,148 +369,75 @@ def apply_parameters(
     return lattice.model_copy(update={"elements": new_elements})
 
 
-def _twiss_match_terms(out, obj: TwissMatch) -> dict[str, float]:
-    """Per-objective normalized squared residuals for the active TwissMatch fields."""
-    terms: dict[str, float] = {}
-    if obj.beta_x_m is not None:
-        terms[_BETA_X_OBJ] = ((out.beta_x_m - obj.beta_x_m) / obj.beta_x_m) ** 2
-    if obj.beta_y_m is not None:
-        terms[_BETA_Y_OBJ] = ((out.beta_y_m - obj.beta_y_m) / obj.beta_y_m) ** 2
-    if obj.alpha_x is not None:
-        terms[_ALPHA_X_OBJ] = (out.alpha_x - obj.alpha_x) ** 2
-    if obj.alpha_y is not None:
-        terms[_ALPHA_Y_OBJ] = (out.alpha_y - obj.alpha_y) ** 2
-    return terms
-
-
 def evaluate_objectives(
     result: SimulationResult,
     problem: OptimizationProblem,
     requirements: ParsedRequirements,
     lattice: LatticeDesign | None = None,
     seed: int = 0,
-    typed_objectives: list[TypedObjective] | None = None,
     objective_program: ObjectiveProgram | None = None,
     _compiled_program_fn: Callable[[Any], dict[str, float] | None] | None = None,
     sim_output: SimulationOutput | None = None,
 ) -> dict[str, float] | None:
-    """Per-objective residuals at this evaluation, or None when the simulation failed/diverged.
+    """Per-objective residuals at this evaluation, or None when the simulation
+    failed/diverged or the program returned an unusable value.
+
+    An :class:`ObjectiveProgram`'s ``objective(sim_output)`` callable is the
+    only way residuals are produced — the legacy typed-class dispatch is gone.
+    When neither ``objective_program`` nor ``_compiled_program_fn`` is passed,
+    :func:`transform_objectives_regex_to_program` builds the deterministic
+    fallback from ``requirements``; production callers (``run_optimization``)
+    pass a program built once at run start and reuse its compiled callable
+    for every iteration.
 
     Chromaticity objectives need ``lattice`` to recompute ξ via three-energy
-    tracking; if ``lattice`` is omitted they're silently dropped (matches the
-    legacy scalar behavior). ``typed_objectives`` is the loose→typed transform
-    result; the server pre-computes it once per run so the LLM transform doesn't
-    re-fire on every Xopt evaluation.
+    tracking; the result is stuffed onto ``sim_output.chromaticity`` before the
+    program runs so its source can read ``getattr(sim_output, 'chromaticity', None)``
+    directly. When ``sim_output`` is also provided it's passed to the program
+    AS-IS so programs can reach backend-native fields
+    (CheetahOutput.per_element_full, ElegantOutput.per_element_full /
+    matrix_R_cumulative / twiss_scalars); when only ``result`` is available we
+    wrap it in a bare :class:`SimulationOutput`.
 
-    When ``objective_program`` (or the pre-compiled ``_compiled_program_fn``)
-    is provided, the new path runs — the program's ``objective(sim_output)``
-    callable produces the residual dict. When ``sim_output`` is also
-    provided it's passed to the program AS-IS so programs can reach
-    backend-native fields (CheetahOutput.per_element_full,
-    ElegantOutput.per_element_full / matrix_R_cumulative / twiss_scalars);
-    when only ``result`` is available we wrap it in a bare
-    :class:`SimulationOutput` and programs can only read ``.result``.
-    Returned residuals are filtered to ``problem.objectives.keys()`` so
-    MOBO gets exactly the objectives it knows about; a program that
-    returns none of the expected keys is treated as infeasible (returns
-    None) the same way a sim failure is.
+    Returned residuals are filtered to ``problem.objectives.keys()`` so MOBO
+    gets exactly the objectives it knows about; a program that returns none of
+    the expected keys is treated as infeasible (returns None) the same way a
+    sim failure is.
     """
     if result.status != "ok":
         return None
-    if objective_program is not None or _compiled_program_fn is not None:
-        fn = _compiled_program_fn
-        if fn is None:
-            fn = compile_objective_program(objective_program)
-        # Prefer the real backend output when available (Cheetah/Elegant
-        # subclass with per_element_full / matrix_R_cumulative / twiss_scalars)
-        # so programs can reach backend-native fields; otherwise wrap the
-        # flat SimulationResult in a bare SimulationOutput as before.
-        wrapper = sim_output if sim_output is not None else SimulationOutput(result=result)
-        # Pre-compute chromaticity and stuff it on the wrapper when the
-        # problem asks for a ξ objective — the program's source has no way
-        # to run a three-energy re-track itself, so we do it once per iteration
-        # outside the sandbox and hand the result in via sim_output.chromaticity.
-        needs_chrom = (
-            _CHROM_X_OBJ in problem.objectives or _CHROM_Y_OBJ in problem.objectives
-        )
-        if needs_chrom and lattice is not None:
-            from .chromaticity import compute_chromaticity
-
-            wrapper.chromaticity = compute_chromaticity(
-                requirements, lattice, seed=seed
-            )
-        else:
-            wrapper.chromaticity = None
-        program_losses = run_objective_program(fn, wrapper)
-        if program_losses is None:
-            return None
-        filtered = {
-            k: v for k, v in program_losses.items() if k in problem.objectives
-        }
-        return filtered if filtered else None
-    out = result.outgoing
-    losses: dict[str, float] = {}
-    chrom_target: ChromaticityMatch | None = None
-
-    if typed_objectives is None:
-        typed_objectives = transform_objectives_regex(requirements)
-
-    for obj in typed_objectives:
-        if isinstance(obj, MinimizeFinalBeta):
-            planes = obj.planes or ["x", "y"]
-            if "x" in planes and _FINAL_BETA_X_OBJ in problem.objectives:
-                losses[_FINAL_BETA_X_OBJ] = float(out.beta_x_m)
-            if "y" in planes and _FINAL_BETA_Y_OBJ in problem.objectives:
-                losses[_FINAL_BETA_Y_OBJ] = float(out.beta_y_m)
-        elif isinstance(obj, TwissMatch):
-            twiss_terms = _twiss_match_terms(out, obj)
-            for name in (_BETA_X_OBJ, _BETA_Y_OBJ, _ALPHA_X_OBJ, _ALPHA_Y_OBJ):
-                if name in problem.objectives and name in twiss_terms:
-                    losses[name] = twiss_terms[name]
-        elif isinstance(obj, ChromaticityMatch):
-            # The chromaticity computation is expensive (three-energy tracking);
-            # do it once even if both ξ_x and ξ_y are targeted.
-            chrom_target = obj
-
-    # Fallback for the "no objectives" case: _select_objectives injected a
-    # MinimizeFinalBeta above, but the objectives list on requirements may
-    # still be empty. Mirror that here so BO always gets a value.
-    if _FINAL_BETA_X_OBJ in problem.objectives and _FINAL_BETA_X_OBJ not in losses:
-        losses[_FINAL_BETA_X_OBJ] = float(out.beta_x_m)
-    if _FINAL_BETA_Y_OBJ in problem.objectives and _FINAL_BETA_Y_OBJ not in losses:
-        losses[_FINAL_BETA_Y_OBJ] = float(out.beta_y_m)
-
+    fn = _compiled_program_fn
+    if fn is None:
+        if objective_program is None:
+            objective_program = transform_objectives_regex_to_program(requirements)
+        fn = compile_objective_program(objective_program)
+    # Prefer the real backend output when available (Cheetah/Elegant
+    # subclass with per_element_full / matrix_R_cumulative / twiss_scalars)
+    # so programs can reach backend-native fields; otherwise wrap the
+    # flat SimulationResult in a bare SimulationOutput.
+    wrapper = sim_output if sim_output is not None else SimulationOutput(result=result)
+    # Pre-compute chromaticity and stuff it on the wrapper when the
+    # problem asks for a ξ objective — the program's source has no way
+    # to run a three-energy re-track itself, so we do it once per iteration
+    # outside the sandbox and hand the result in via sim_output.chromaticity.
     needs_chrom = (
         _CHROM_X_OBJ in problem.objectives or _CHROM_Y_OBJ in problem.objectives
     )
-    if needs_chrom and lattice is not None and chrom_target is not None:
+    if needs_chrom and lattice is not None:
         from .chromaticity import compute_chromaticity
 
-        chrom = compute_chromaticity(requirements, lattice, seed=seed)
-        if not chrom.well_defined:
-            # Unstable lattice — treat the whole evaluation as infeasible
-            # rather than reporting a partial objective vector.
-            return None
-        # Floor the denominator at 0.1 so a target of 0 stays well-scaled.
-        if (
-            _CHROM_X_OBJ in problem.objectives
-            and chrom_target.chromaticity_x is not None
-            and chrom.xi_x is not None
-        ):
-            denom = max(abs(chrom_target.chromaticity_x), 0.1)
-            losses[_CHROM_X_OBJ] = (
-                (chrom.xi_x - chrom_target.chromaticity_x) / denom
-            ) ** 2
-        if (
-            _CHROM_Y_OBJ in problem.objectives
-            and chrom_target.chromaticity_y is not None
-            and chrom.xi_y is not None
-        ):
-            denom = max(abs(chrom_target.chromaticity_y), 0.1)
-            losses[_CHROM_Y_OBJ] = (
-                (chrom.xi_y - chrom_target.chromaticity_y) / denom
-            ) ** 2
-    return losses
+        wrapper.chromaticity = compute_chromaticity(
+            requirements, lattice, seed=seed
+        )
+    else:
+        wrapper.chromaticity = None
+    program_losses = run_objective_program(fn, wrapper)
+    if program_losses is None:
+        return None
+    filtered = {
+        k: v for k, v in program_losses.items() if k in problem.objectives
+    }
+    return filtered if filtered else None
 
 
 def scalarize_objectives(losses: dict[str, float] | None) -> float:
@@ -627,17 +555,12 @@ def run_optimization(
     seed: int = 42,
     stop_event: threading.Event | None = None,
     num_particles: int = DEFAULT_NUM_PARTICLES,
-    typed_objectives: list[TypedObjective] | None = None,
     objective_program: ObjectiveProgram | None = None,
 ) -> OptimizationResult:
-    """`seed` is reused for every per-evaluation simulation so the particle realization is fixed across BO steps; otherwise sampling noise drowns the real signal in the BO surface. ``typed_objectives`` is the pre-computed loose→typed transform result; when omitted the deterministic regex path runs once here and is reused for every evaluation. When ``objective_program`` is set, it wins: the program is compiled once at run start and its callable is threaded through evaluate_objectives on every iteration, so BO's loss surface is defined by the LLM-written Python source rather than the typed-class dispatch."""
-    if typed_objectives is None:
-        typed_objectives = transform_objectives_regex(requirements)
-    compiled_program_fn = (
-        compile_objective_program(objective_program)
-        if objective_program is not None
-        else None
-    )
+    """`seed` is reused for every per-evaluation simulation so the particle realization is fixed across BO steps; otherwise sampling noise drowns the real signal in the BO surface. ``objective_program`` defines BO's loss surface via its ``objective(sim_output)`` callable; when omitted, the deterministic regex fallback is built once from ``requirements`` and reused for every iteration. The compiled callable is passed via ``_compiled_program_fn`` to :func:`evaluate_objectives` so each iteration reuses the same compiled function object."""
+    if objective_program is None:
+        objective_program = transform_objectives_regex_to_program(requirements)
+    compiled_program_fn = compile_objective_program(objective_program)
     objective_names = list(problem.objectives.keys())
     state: dict[str, Any] = {
         "i": 0,
@@ -690,8 +613,7 @@ def run_optimization(
         tuned = apply_parameters(lattice, params)
         # Reach for the full backend output so LLM-written objective functions
         # can read backend-native fields (Cheetah per_element_full, Elegant
-        # matrix_R_cumulative / twiss_scalars). Fall back to the flat result
-        # for the typed-class path via .result.
+        # matrix_R_cumulative / twiss_scalars).
         sim_output = simulate_design_full(
             beam, tuned, seed=seed, num_particles=num_particles
         )
@@ -701,7 +623,7 @@ def run_optimization(
             requirements,
             lattice=tuned,
             seed=seed,
-            typed_objectives=typed_objectives,
+            objective_program=objective_program,
             _compiled_program_fn=compiled_program_fn,
             sim_output=sim_output,
         )

@@ -197,9 +197,12 @@ def test_populates_objective_program_alongside_typed_objectives(monkeypatch, tmp
     assert isinstance(payload["rationale"], str)
 
 
-# --- _program_kwarg_for: the caller-side gate that decides whether a run's
-# objective_program flows through to run_optimization or gets dropped in
-# favor of the typed-class evaluator.
+# --- _program_kwarg_for: the caller-side gate that supplies a covering
+# ObjectiveProgram to run_optimization. Post-consumer-swap it always returns
+# a program (never None) — it swaps in the deterministic regex fallback when
+# the LLM-generated program on Run doesn't cover the current problem's key
+# set (rare in practice, but possible when the LLM invents residual names
+# that don't match _select_objectives' canonical keys).
 
 
 def _twiss(beta_x: float = 1.0, beta_y: float = 1.0) -> TwissPoint:
@@ -230,8 +233,13 @@ def _problem(*obj_names: str) -> OptimizationProblem:
     )
 
 
-def test_program_kwarg_for_returns_none_when_program_absent():
-    run = _run()
+def test_program_kwarg_for_builds_regex_fallback_when_program_absent():
+    """_populate_typed_objectives normally sets run.objective_program before
+    any caller reaches _program_kwarg_for; when a test / partial fixture
+    skips that step the gate builds the deterministic regex fallback from
+    confirmed_requirements so downstream run_optimization is never handed
+    None."""
+    run = _run(objectives=["match beta_x = 3.0 m"])
     assert run.objective_program is None
     run.simulation_result = SimulationResult(
         status="ok",
@@ -240,19 +248,25 @@ def test_program_kwarg_for_returns_none_when_program_absent():
         per_element=[_twiss()],
         total_length_m=1.0,
     )
-    assert _program_kwarg_for(run, _problem("beta_x_match")) is None
+    got = _program_kwarg_for(run, _problem("beta_x_match"))
+    assert got is not None
+    assert got.name == "regex_fallback"
+    assert "beta_x_match" in got.source
 
 
-def test_program_kwarg_for_returns_none_when_sim_result_absent():
-    """Program on Run but no simulation_result yet → dry-run has no sample,
-    caller falls back to typed evaluator."""
+def test_program_kwarg_for_returns_program_unchecked_when_sim_result_absent():
+    """Program on Run but no simulation_result yet → coverage can't be dry-run,
+    return the program as-is. In practice the initial simulation always runs
+    before any optimization step, so this path is defensive."""
     run = _run()
     run.objective_program = ObjectiveProgram(
         name="test",
         source="def objective(sim_output):\n    return {'beta_x_match': 0.0}\n",
     )
     assert run.simulation_result is None
-    assert _program_kwarg_for(run, _problem("beta_x_match")) is None
+    assert (
+        _program_kwarg_for(run, _problem("beta_x_match")) is run.objective_program
+    )
 
 
 def test_program_kwarg_for_returns_program_when_coverage_matches():
@@ -278,11 +292,13 @@ def test_program_kwarg_for_returns_program_when_coverage_matches():
     assert got is run.objective_program
 
 
-def test_program_kwarg_for_returns_none_when_coverage_incomplete():
-    """Problem needs chrom_x_match but program (regex fallback for a β-only
-    objective) only produces beta_x_match — the gate rejects, caller falls
-    back to typed evaluator so BO isn't starved."""
-    run = _run()
+def test_program_kwarg_for_swaps_in_regex_fallback_when_coverage_incomplete():
+    """Problem needs chrom_x_match but the run's program only produces
+    beta_x_match — the gate swaps in the deterministic regex-fallback program
+    (built from run.confirmed_requirements) so BO gets a full residual set on
+    every iteration instead of being starved by per-iteration Nones."""
+    run = _run(objectives=["match beta_x = 3.0 m", "correct chromaticity_x = 0.0"])
+    run.confirmed_requirements = run.confirmed_requirements  # (already set by _run)
     run.simulation_result = SimulationResult(
         status="ok",
         incoming=_twiss(),
@@ -298,4 +314,7 @@ def test_program_kwarg_for_returns_none_when_coverage_incomplete():
         ),
     )
     got = _program_kwarg_for(run, _problem("beta_x_match", "chrom_x_match"))
-    assert got is None
+    assert got is not None
+    assert got is not run.objective_program
+    assert got.name == "regex_fallback"
+    assert "chrom_x_match" in got.source

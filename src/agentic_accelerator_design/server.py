@@ -732,25 +732,35 @@ def _apply_user_objectives(run: Run) -> None:
     _populate_typed_objectives(run)
 
 
-def _program_kwarg_for(run: Run, problem: OptimizationProblem) -> ObjectiveProgram | None:
-    """Return ``run.objective_program`` when it can score every objective the
-    problem declares, else ``None`` (silently falls back to the typed-class
-    evaluator). The gate is critical for runs whose problem includes
-    chromaticity objectives: the current regex fallback deliberately skips ξ
-    (needs a three-energy re-track outside sim_output's surface), so passing
-    the program to run_optimization would starve BO with per-iteration Nones.
+def _program_kwarg_for(run: Run, problem: OptimizationProblem) -> ObjectiveProgram:
+    """Return a program guaranteed to cover ``problem.objectives`` — normally
+    ``run.objective_program`` (the LLM- or regex-generated program computed
+    once per run), but the deterministic regex fallback when the LLM program
+    doesn't cover this problem's key set (rare in practice, but possible when
+    the LLM invents a residual name that doesn't match ``_select_objectives``'
+    canonical keys — regex_to_program uses exactly those canonical keys by
+    construction) or when ``run.objective_program`` was never populated (e.g.
+    tests that skip the ``_populate_typed_objectives`` step).
 
-    Uses ``run.simulation_result`` as the dry-run sample — that's the initial
-    simulation the pipeline already computed before either optimization step.
+    Uses ``run.simulation_result`` as the dry-run sample for the coverage
+    check — that's the initial simulation the pipeline already computed
+    before either optimization step. If ``simulation_result`` isn't set yet
+    the program is returned unchecked; the evaluator's
+    ``run_objective_program`` returns None per iteration on missing keys,
+    matching a failed-simulation signal.
     """
-    if run.objective_program is None or run.simulation_result is None:
-        return None
+    assert run.confirmed_requirements is not None
+    program = run.objective_program
+    if program is None:
+        return transform_objectives_regex_to_program(run.confirmed_requirements)
+    if run.simulation_result is None:
+        return program
     sample = SimulationOutput(result=run.simulation_result)
     if program_covers_problem(
-        run.objective_program, set(problem.objectives.keys()), sample
+        program, set(problem.objectives.keys()), sample
     ):
-        return run.objective_program
-    return None
+        return program
+    return transform_objectives_regex_to_program(run.confirmed_requirements)
 
 
 def _populate_typed_objectives(run: Run) -> None:
@@ -1584,13 +1594,12 @@ def _run_sparse_pass(run: Run) -> bool:
         beam=resolved_beam(run.confirmed_requirements),
         lattice=run.lattice_design,
         requirements=run.confirmed_requirements,
+        objective_program=_program_kwarg_for(run, problem),
         on_iteration=on_iter,
         random_evaluations=5,
         bayes_evaluations=0,
         seed=run.seed,
         stop_event=run.stop_event,
-        typed_objectives=run.typed_objectives,
-        objective_program=_program_kwarg_for(run, problem),
     )
     run.sparse_eval_result = sparse
     _save_artifact(run, "sparse_eval.json", sparse.model_dump(mode="json"))
@@ -1798,13 +1807,12 @@ def _optimization_step(run: Run) -> None:
         beam=resolved_beam(run.confirmed_requirements),
         lattice=run.lattice_design,
         requirements=run.confirmed_requirements,
+        objective_program=_program_kwarg_for(run, problem),
         on_iteration=on_iteration,
         random_evaluations=random_n,
         bayes_evaluations=bayes_n,
         seed=run.seed,
         stop_event=run.stop_event,
-        typed_objectives=run.typed_objectives,
-        objective_program=_program_kwarg_for(run, problem),
     )
     run.optimization_result = result
     _save_artifact(run, "optimization.json", result.model_dump(mode="json"))

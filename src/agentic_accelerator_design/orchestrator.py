@@ -350,14 +350,13 @@ def run_stage_plan(
                 beam=beam,
                 lattice=starting_lattice,
                 requirements=requirements,
+                objective_program=objective_program,
                 on_iteration=_on_iter,
                 random_evaluations=random_evaluations,
                 bayes_evaluations=bayes_evaluations,
                 seed=attempt_seed,
                 stop_event=stop_event,
                 num_particles=num_particles,
-                typed_objectives=stage_objectives,
-                objective_program=objective_program,
             )
 
             if opt_result.status == "failed":
