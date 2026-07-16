@@ -833,8 +833,10 @@ _STAGE_JUDGE_SYSTEM_PROMPT = (
     "You judge a single stage of a multi-stage particle-accelerator "
     "optimization run. You see the stage's typed objectives, the frozen "
     "variables carried over from prior stages, the loss trajectory the "
-    "optimizer produced, and the tuned Twiss/beam parameters at the exit "
-    "of the tuned lattice. Return ONLY a JSON object with: "
+    "optimizer produced, the tuned Twiss/beam parameters at the exit of "
+    "the tuned lattice, and — when this is a retry — a compact summary of "
+    "prior attempts of THIS stage (attempt index, best_loss, verdict). "
+    "Return ONLY a JSON object with: "
     "'feasible' (bool: did this stage's optimizer meaningfully hit its "
     "own objectives — NOT the whole run's, just this stage's), "
     "'confidence' (float in [0.0, 1.0] — 0.9+ for clear success or clear "
@@ -846,12 +848,15 @@ _STAGE_JUDGE_SYSTEM_PROMPT = (
     "'accept' is the default — the stage's outcome is good enough to freeze "
     "and move on. 'retry_same_stage' means the stage's objectives are "
     "reachable but the optimizer under-converged (e.g. loss trace hadn't "
-    "plateaued, or a re-seed would likely help). 'abort_plan' means this "
-    "stage's failure invalidates downstream stages (e.g. β_x diverged so "
-    "the frozen quadrupole values will corrupt every later stage's starting "
-    "lattice). NOTE: the orchestrator honors 'accept' and 'abort_plan'; "
-    "'retry_same_stage' is not yet honored and is currently treated as "
-    "'accept'. Do not include markdown fences around the JSON."
+    "plateaued, or a re-seed would likely help) — the orchestrator will "
+    "re-run this stage with a different seed, up to a run-mode-dependent "
+    "cap. If prior_attempts shows the same stage already tried and best_loss "
+    "did NOT meaningfully improve, prefer 'accept' over another 'retry' — "
+    "further retries at the same problem/lattice are unlikely to help. "
+    "'abort_plan' means this stage's failure invalidates downstream stages "
+    "(e.g. β_x diverged so the frozen quadrupole values will corrupt every "
+    "later stage's starting lattice). "
+    "Do not include markdown fences around the JSON."
 )
 
 
@@ -864,6 +869,7 @@ def judge_stage_result(
     result: StageResult,
     config: LLMRuntimeConfig,
     completion_client: CompletionClient | None = None,
+    prior_attempts: list[StageResult] | None = None,
 ) -> StageVerdict:
     """LLM judgment of one stage's outcome.
 
@@ -871,6 +877,12 @@ def judge_stage_result(
     the orchestrator catches, synthesizes a fail-open StageVerdict, and
     keeps running. Never called on the fast path: the caller must gate on
     ``runtime is None`` upstream.
+
+    ``prior_attempts`` is the chronological list of earlier same-stage
+    attempts (empty on attempt 0). Passed into the prompt as a compact
+    summary — the judge uses it to avoid voting ``retry_same_stage`` when
+    prior retries already showed no meaningful improvement in ``best_loss``,
+    which would otherwise burn the whole retry budget without progress.
     """
     client = completion_client or _load_litellm_completion()
     response = client(
@@ -882,7 +894,12 @@ def judge_stage_result(
             {
                 "role": "user",
                 "content": _build_stage_judge_prompt(
-                    requirements, stage, stage_objectives, frozen_snapshot, result
+                    requirements,
+                    stage,
+                    stage_objectives,
+                    frozen_snapshot,
+                    result,
+                    prior_attempts or [],
                 ),
             },
         ],
@@ -904,6 +921,7 @@ def _build_stage_judge_prompt(
     stage_objectives: list[TypedObjective],
     frozen_snapshot: dict[str, float],
     result: StageResult,
+    prior_attempts: list[StageResult],
 ) -> str:
     parts = [
         "Requirements:\n" + requirements.model_dump_json(indent=2),
@@ -913,6 +931,12 @@ def _build_stage_judge_prompt(
         "Frozen variables carried in from prior stages (name → value):\n"
         + json.dumps(frozen_snapshot, indent=2, sort_keys=True),
     ]
+    if prior_attempts:
+        parts.append(
+            "Prior attempts of THIS stage (chronological — the current attempt is "
+            f"#{len(prior_attempts) + 1}):\n"
+            + json.dumps(_summarize_prior_attempts(prior_attempts), indent=2)
+        )
     opt = result.optimization_result
     if opt is not None:
         loss_trace = [it.loss for it in opt.iterations]
@@ -941,6 +965,29 @@ def _build_stage_judge_prompt(
     if result.status == "failed" and result.error:
         parts.append(f"Stage terminated with error: {result.error}")
     return "\n\n".join(parts)
+
+
+def _summarize_prior_attempts(
+    prior_attempts: list[StageResult],
+) -> list[dict[str, object]]:
+    """Compact per-attempt summary: what the LLM needs to decide whether
+    another retry is worthwhile, without pasting the whole optimizer trace
+    (which would blow the prompt budget on multi-attempt runs)."""
+    summary: list[dict[str, object]] = []
+    for i, pa in enumerate(prior_attempts):
+        opt = pa.optimization_result
+        verdict = pa.verdict
+        summary.append(
+            {
+                "attempt_index": i,
+                "status": pa.status,
+                "best_loss": None if opt is None else opt.best_loss,
+                "initial_loss": None if opt is None else opt.initial_loss,
+                "verdict_next_action": None if verdict is None else verdict.next_action,
+                "verdict_reason": None if verdict is None else verdict.reason,
+            }
+        )
+    return summary
 
 
 def _load_litellm_completion() -> CompletionClient:

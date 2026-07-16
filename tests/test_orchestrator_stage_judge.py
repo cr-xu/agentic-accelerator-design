@@ -471,3 +471,134 @@ def test_run_stage_plan_no_verdict_event_when_stage_failed(monkeypatch):
     assert results[0].verdict is None
     verdict_events = [e for e in events if e["event"] == "stage_verdict"]
     assert verdict_events == []
+
+
+# ---------------------------------------------------------------------------
+# prior_attempts: judge sees retry history across same-stage attempts so it
+# can vote 'accept' when further retries won't help
+# ---------------------------------------------------------------------------
+
+
+def test_run_stage_plan_judge_receives_empty_prior_attempts_on_first_attempt(
+    monkeypatch,
+):
+    """Attempt 0 has no history — prior_attempts must be an empty list, not
+    missing entirely, so the reporter-side prompt builder can distinguish
+    'first attempt' from 'no history threaded in'."""
+    _install_stubs(monkeypatch)
+    captured: list[list] = []
+
+    def _judge(*, prior_attempts, **_kwargs):
+        captured.append(list(prior_attempts))
+        return StageVerdict(feasible=True, confidence=0.9, reason="ok")
+
+    typed = [TwissMatch(beta_x_m=3.0)]
+    plan = derive_stage_plan(_reqs(), typed, lattice=_lattice())
+    run_stage_plan(
+        plan, _lattice(), _reqs(), typed, runtime=_stub_runtime(), judge=_judge
+    )
+
+    assert len(captured) == 1
+    assert captured[0] == []
+
+
+def test_run_stage_plan_judge_sees_prior_attempts_on_retry(monkeypatch):
+    """When the judge votes retry_same_stage, the NEXT attempt's judge call
+    must include the prior attempt(s) in prior_attempts so the LLM can see
+    that best_loss did not improve and consequently vote accept."""
+    _install_stubs(monkeypatch)
+    captured: list[list] = []
+    vote_sequence = [
+        StageVerdict(feasible=True, confidence=0.5, reason="under-converged",
+                     should_reoptimize=True, next_action="retry_same_stage"),
+        StageVerdict(feasible=True, confidence=0.9, reason="prior retry no gain",
+                     should_reoptimize=False, next_action="accept"),
+    ]
+
+    def _judge(*, prior_attempts, **_kwargs):
+        captured.append([_snapshot(pa) for pa in prior_attempts])
+        return vote_sequence[len(captured) - 1]
+
+    def _snapshot(pa):
+        opt = pa.optimization_result
+        return {
+            "status": pa.status,
+            "best_loss": None if opt is None else opt.best_loss,
+            "verdict_next_action": (
+                None if pa.verdict is None else pa.verdict.next_action
+            ),
+        }
+
+    typed = [TwissMatch(beta_x_m=3.0)]
+    plan = derive_stage_plan(_reqs(), typed, lattice=_lattice())
+    results = run_stage_plan(
+        plan,
+        _lattice(),
+        _reqs(),
+        typed,
+        runtime=_stub_runtime(),
+        judge=_judge,
+        max_stage_retries=1,
+    )
+
+    assert len(captured) == 2
+    # First attempt: no history.
+    assert captured[0] == []
+    # Second attempt: the first attempt is in prior_attempts, with its
+    # verdict.next_action='retry_same_stage' visible to the judge.
+    assert len(captured[1]) == 1
+    assert captured[1][0]["status"] == "ok"
+    assert captured[1][0]["verdict_next_action"] == "retry_same_stage"
+    # Final result is the accept vote — one prior attempt attached.
+    assert results[0].verdict.next_action == "accept"
+    assert len(results[0].prior_attempts) == 1
+    assert (
+        results[0].prior_attempts[0].verdict.next_action == "retry_same_stage"
+    )
+
+
+def test_build_stage_judge_prompt_summarizes_prior_attempts(monkeypatch):
+    """Direct test of the reporter-side prompt builder: prior_attempts entries
+    are summarized with the fields the LLM needs (attempt_index, best_loss,
+    verdict.next_action, verdict.reason) — NOT the full optimizer trace,
+    which would blow the token budget on multi-retry runs."""
+    from agentic_accelerator_design.models import StageResult, StageSpec
+    from agentic_accelerator_design.reporter import _build_stage_judge_prompt
+
+    prior = [
+        StageResult(
+            stage_id="stage-1",
+            status="ok",
+            optimization_result=_stub_opt_result({"QF.k1_1_per_m2": 1.0}),
+            verdict=StageVerdict(
+                feasible=True,
+                confidence=0.4,
+                reason="loss plateaued at 0.1",
+                should_reoptimize=True,
+                next_action="retry_same_stage",
+            ),
+        ),
+    ]
+    current = StageResult(
+        stage_id="stage-1",
+        status="ok",
+        optimization_result=_stub_opt_result({"QF.k1_1_per_m2": 1.2}),
+    )
+
+    prompt = _build_stage_judge_prompt(
+        _reqs(),
+        StageSpec(id="stage-1", description="test", objectives=[0]),
+        [TwissMatch(beta_x_m=3.0)],
+        {},
+        current,
+        prior,
+    )
+
+    # The prior attempts summary must include the prior verdict's next_action
+    # so the LLM can see that the last vote was retry_same_stage; and the
+    # prior best_loss so it can judge whether another retry would help.
+    assert "Prior attempts" in prompt
+    assert "retry_same_stage" in prompt
+    assert "loss plateaued at 0.1" in prompt
+    # Current attempt is #2 (1-indexed in the prompt).
+    assert "#2" in prompt

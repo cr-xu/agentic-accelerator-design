@@ -454,6 +454,7 @@ def run_stage_plan(
                 runtime,
                 completion_client,
                 judge,
+                prior_attempts,
             )
             _emit(
                 "stage_verdict",
@@ -594,6 +595,7 @@ def _judge_stage_or_fail_open(
     runtime: LLMRuntimeConfig | None,
     completion_client: Any | None,
     judge: JudgeCallable | None,
+    prior_attempts: list[StageResult],
 ) -> StageVerdict:
     """Run the step-5 stage judge, or synthesize a placeholder verdict.
 
@@ -602,6 +604,12 @@ def _judge_stage_or_fail_open(
     NOT call the judge. Returns the placeholder verdict inline; the
     caller pattern (annotation-only) means downstream freeze + skip logic
     is unaffected by the verdict content in step 5.
+
+    ``prior_attempts`` is the same-stage retry history so far (empty on the
+    first attempt). Threaded into the judge so it can reason about whether
+    another retry is likely to help — a stage whose prior_attempts already
+    show plateaued best_loss should get an ``accept`` vote instead of
+    burning further budget.
 
     A judge exception (network failure, malformed JSON, validation error)
     fails open: the stage still accepts, the verdict records the error
@@ -619,6 +627,7 @@ def _judge_stage_or_fail_open(
             result=result,
             config=runtime,
             completion_client=completion_client,
+            prior_attempts=list(prior_attempts),
         )
     except Exception as exc:  # noqa: BLE001 — fail-open by design
         detail = repr(exc)
