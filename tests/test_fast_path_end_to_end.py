@@ -194,3 +194,104 @@ def test_fast_path_with_vocs_override_uses_declared_variables_only(
     ]
     assert run.optimization_result is not None
     assert run.optimization_result.status == "ok"
+
+
+def test_fast_path_objective_program_source_is_actual_bo_residual(
+    tmp_path, monkeypatch
+):
+    """The objective_program.json persisted for a fast-path run must BE the
+    residual formula BO ran against — not stale, not from a different code
+    path. Verified by compiling the saved source and evaluating it on the
+    tuned simulation output: the returned dict must match the persisted
+    best_losses key-for-key and value-for-value.
+
+    Motivates the whole M2 consumer swap: if this drifts, an LLM-written
+    program shown in the UI's stage_program panel doesn't actually match
+    what the optimizer minimized — and physicists reason about the wrong
+    formula."""
+    import json as _json
+
+    monkeypatch.setattr(server_module, "_runs_dir", tmp_path)
+
+    def _fail_if_called(*_a, **_kw):
+        raise AssertionError("LLM must NOT be called on the fast path")
+
+    monkeypatch.setattr(server_module, "parse_requirements", _fail_if_called)
+    monkeypatch.setattr(
+        server_module, "design_lattice_with_constraint_retry", _fail_if_called
+    )
+    monkeypatch.setattr(server_module, "generate_report", _fail_if_called)
+    monkeypatch.setattr(server_module, "judge_sparse_eval", _fail_if_called)
+    monkeypatch.setattr(server_module, "resolve_report_llm_config", _fail_if_called)
+
+    lte = _write_lattice_file(tmp_path)
+    beam = _write_beam_pickle(tmp_path)
+
+    loop = asyncio.new_event_loop()
+    threading.Thread(target=loop.run_forever, daemon=True).start()
+    run = Run(run_id="r-prog", loop=loop, prompt="please tune this")
+    run.lattice_file_path = str(lte)
+    run.beam_file_path = str(beam)
+    run.budget_value = 6
+    run.budget_event.set()
+    run.user_objectives = ["match beta_x = 3.0 m"]
+
+    _run_pipeline(run, prefilled=None)
+
+    # The persisted artifact must have landed alongside the other run files.
+    artifact = tmp_path / "r-prog" / "objective_program.json"
+    assert artifact.exists(), "objective_program.json must be persisted per run"
+    payload = _json.loads(artifact.read_text())
+    assert payload["name"] in {"regex_fallback", "llm_generated"}
+    assert "def objective(sim_output)" in payload["source"], payload["source"]
+
+    # Compile the SAVED source and run it on the tuned simulation output.
+    # This is the exact function BO minimized against on every iteration.
+    from agentic_accelerator_design.objectives_transform import (
+        ObjectiveProgram,
+        compile_objective_program,
+        run_objective_program,
+    )
+    from agentic_accelerator_design.simulation_backends.output import SimulationOutput
+
+    program = ObjectiveProgram(
+        name=payload["name"],
+        source=payload["source"],
+        rationale=payload.get("rationale", ""),
+    )
+    fn = compile_objective_program(program)
+    sample = SimulationOutput(result=run.tuned_simulation)
+    sample.chromaticity = None  # β-only problem — no ξ pre-compute needed
+    computed = run_objective_program(fn, sample)
+
+    # The residual dict the saved program produces MUST match the
+    # best_losses BO persisted — same keys, same numeric values within
+    # noise. Not strict bit-identity: run.tuned_simulation is a SEPARATE
+    # re-simulation (server._emit_best_solution rebuilds it from
+    # best_params + seed), so tiny torch-RNG-state differences give ~1e-5
+    # relative drift. The check that matters is "same formula produces
+    # values on the same order of magnitude" — a real formula regression
+    # would show O(1) drift, not O(1e-5).
+    assert computed is not None, "saved objective source returned None"
+    best_losses = run.optimization_result.best_losses
+    assert set(computed) >= set(best_losses), (
+        f"saved source missing residual key(s): expected {set(best_losses)}, "
+        f"got {set(computed)}"
+    )
+    for key, want in best_losses.items():
+        got = computed[key]
+        assert got == pytest.approx(want, rel=1e-3, abs=1e-6), (
+            f"residual {key}: saved source produced {got!r}, BO recorded {want!r}"
+        )
+
+
+# Note on the "via TestClient" E2E path: I initially wrote a version that
+# went POST /api/upload×2 → POST /api/start → poll GET /api/run/<id>.
+# TestClient tears down its per-request event loop between requests, but
+# _run_pipeline keeps running in a background thread that references the
+# now-dead loop from /api/start and errors out on `Event loop is closed`
+# during the first run.push after the request completes. The direct-
+# _run_pipeline test above already covers the substantive E2E; wire-
+# protocol coverage is provided piecewise by tests/test_upload_endpoint.py
+# and tests/test_stage_persistence.py's /api/run/<id> tests, without
+# fighting the pipeline's background-thread architecture.
