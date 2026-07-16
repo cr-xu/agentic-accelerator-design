@@ -4,6 +4,7 @@ import pytest
 
 from agentic_accelerator_design.models import (
     BeamInput,
+    Dipole,
     Drift,
     LatticeDesign,
     Marker,
@@ -179,6 +180,67 @@ def test_elegant_output_carries_cumulative_transfer_matrix():
     # After 2 m of drift: R_12 (x' → x coupling) = 2.0 m.
     end_matrix = entries[-1].matrix_R_cumulative
     assert abs(end_matrix[0][1] - 2.0) < 1e-6, end_matrix[0][1]
+
+
+def test_elegant_r16_after_dipole_matches_analytical_and_dispersion():
+    """R_16 after a sector bend followed by a drift has a closed-form value,
+    and it must equal the dispersion Elegant writes to the twiss file —
+    they're the same physical quantity, read through two independent SDDS
+    export paths (elegant.mat parser vs twiss parser). If R_16 doesn't
+    match η_x within tracking precision, either the matrix parser or the
+    twiss parser is producing wrong numbers; a run whose LLM-written
+    objective reads matrix_R_cumulative[0][5] for momentum resolution
+    would then be silently mis-scored.
+
+    Analytical R_16 for one sector dipole (length L, angle θ, radius
+    ρ=L/θ) followed by a drift of length d, with entrance η_x=η'_x=0:
+
+        R_16 = ρ * (1 - cos θ)  +  d * sin θ
+    """
+    import math
+
+    from agentic_accelerator_design.simulation import simulate_design_full
+    from agentic_accelerator_design.simulation_backends.output import (
+        ElegantOutput,
+    )
+
+    theta = 0.01  # small angle so higher-order terms stay negligible
+    l_bend = 1.0
+    l_drift = 1.0
+    rho = l_bend / theta
+    expected_r16 = rho * (1.0 - math.cos(theta)) + l_drift * math.sin(theta)
+
+    beam = _electron_beam(beta=5.0)
+    lattice = LatticeDesign(
+        name="drift-bend-drift",
+        description="drift → sector dipole → drift; exit R_16 has closed form",
+        elements=[
+            Drift(name="d0", length_m=0.5),
+            Dipole(name="b", length_m=l_bend, bend_angle_rad=theta),
+            Drift(name="d1", length_m=l_drift),
+        ],
+    )
+    output = simulate_design_full(beam, lattice, backend="elegant")
+    assert isinstance(output, ElegantOutput)
+    assert output.result.status == "ok"
+
+    exit_entry = output.per_element_full[-1]
+    r16 = exit_entry.matrix_R_cumulative[0][5]
+    eta_x = exit_entry.dispersion_x_m
+
+    # (1) R_16 matches analytical — tight tolerance because Elegant tracks
+    # linear optics analytically for CSBEND at zeroth order.
+    assert r16 == pytest.approx(expected_r16, rel=1e-4), (
+        f"R_16={r16!r} vs analytical {expected_r16!r}"
+    )
+    # (2) R_16 matches Elegant's own dispersion (self-consistency of the
+    # two SDDS export paths). Loose tolerance because η_x's numerical
+    # source integrates a slightly different quantity through Elegant's
+    # twiss propagator; agreement at 1% confirms both parsers agree on
+    # the same physics without demanding bit-for-bit identity.
+    assert eta_x == pytest.approx(r16, rel=1e-2, abs=1e-6), (
+        f"η_x={eta_x!r} vs R_16={r16!r}"
+    )
 
 
 def test_elegant_output_carries_twiss_scalars():
