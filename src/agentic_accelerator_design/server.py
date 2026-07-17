@@ -2297,8 +2297,14 @@ def _report_step(run: Run) -> None:
     run.push("step", {"step": "step-reporter", "status": "running"})
     # Fast path: both lattice and beam were supplied as files, so the LLM
     # never framed the run — build a deterministic report from run state
-    # instead of pretending to summarize prose we don't have.
-    deterministic = run.lattice_file_path is not None and run.beam_file_path is not None
+    # instead of pretending to summarize prose we don't have. Periodic
+    # runs are also fast-path-shaped from the report's standpoint — there
+    # was no external beam to describe, and Elegant's matched=1 output is
+    # what the report renders; skip the LLM narrator for those too.
+    deterministic = run.lattice_file_path is not None and (
+        run.beam_file_path is not None
+        or is_periodic_run(run.confirmed_requirements)
+    )
     if deterministic:
         try:
             output = build_deterministic_report(

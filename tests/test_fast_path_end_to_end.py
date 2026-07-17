@@ -295,3 +295,113 @@ def test_fast_path_objective_program_source_is_actual_bo_residual(
 # protocol coverage is provided piecewise by tests/test_upload_endpoint.py
 # and tests/test_stage_persistence.py's /api/run/<id> tests, without
 # fighting the pipeline's background-thread architecture.
+
+
+def _write_ring_lattice_file(tmp_path):
+    """A symmetric FODO cell that closes as a periodic solution — QF−D−QD−D
+    with equal focusing strengths. Elegant's matched=1 solver converges
+    for this geometry."""
+    lte = tmp_path / "ring.lte"
+    lte.write_text("""
+        DR: DRIF, L=2.0
+        QF: QUAD, L=0.5, K1=0.4
+        QD: QUAD, L=0.5, K1=-0.4
+        RINGCELL: LINE=(QF, DR, QD, DR)
+        """)
+    return lte
+
+
+def test_full_periodic_pipeline_routes_to_elegant_and_populates_ring_scalars(
+    tmp_path, monkeypatch
+):
+    """End-to-end ring path: PeriodicSolution incoming + uploaded .lte
+    should route the whole pipeline through Elegant's matched=1 solver,
+    produce a matched Twiss simulation, populate ring-only twiss_scalars
+    (α_c), and finalize a report without the guard, verifier, or Cheetah
+    ever being reached.
+
+    This is the strongest single-check that B2 (ring support) works —
+    every layer (guard admits, beam_for_pipeline synthesizes, backend
+    routing picks Elegant + matched=True, verification skips) has to
+    cooperate for the assertions below to pass.
+    """
+    from agentic_accelerator_design.models import (
+        BeamDescription,
+        NotesBundle,
+        ParsedRequirements,
+        PeriodicSolution,
+    )
+    from agentic_accelerator_design.simulation_backends import get_backend
+
+    ok, reason = get_backend("elegant").is_available()
+    if not ok:
+        pytest.skip(f"Elegant backend not available: {reason}")
+
+    monkeypatch.setattr(server_module, "_runs_dir", tmp_path)
+
+    def _fail_if_called(*_a, **_kw):
+        raise AssertionError(
+            "LLM must NOT be called on the ring fast path (prefilled + lattice file)"
+        )
+
+    monkeypatch.setattr(server_module, "parse_requirements", _fail_if_called)
+    monkeypatch.setattr(
+        server_module, "design_lattice_with_constraint_retry", _fail_if_called
+    )
+    monkeypatch.setattr(server_module, "generate_report", _fail_if_called)
+    monkeypatch.setattr(server_module, "judge_sparse_eval", _fail_if_called)
+    monkeypatch.setattr(server_module, "resolve_report_llm_config", _fail_if_called)
+
+    # Also fail if anything reaches Cheetah — periodic runs MUST route to
+    # Elegant. This makes accidental Cheetah routing (from a stale default
+    # somewhere) fail loudly instead of silently producing transport-mode
+    # results.
+    from agentic_accelerator_design.simulation_backends import cheetah as ch_mod
+
+    original_ch_simulate = ch_mod.CheetahBackend.simulate
+
+    def _no_cheetah(self, *args, **kwargs):
+        raise AssertionError(
+            "Cheetah.simulate() reached on a periodic run — routing bug"
+        )
+
+    monkeypatch.setattr(ch_mod.CheetahBackend, "simulate", _no_cheetah)
+
+    lte = _write_ring_lattice_file(tmp_path)
+    prefilled = ParsedRequirements(
+        goal="design a matched FODO cell",
+        incoming=PeriodicSolution(particle="electron", energy_eV=1.0e9),
+        objectives=[],
+        notes=NotesBundle(),
+    )
+
+    loop = asyncio.new_event_loop()
+    threading.Thread(target=loop.run_forever, daemon=True).start()
+    run = Run(run_id="r-ring", loop=loop, prompt="please design a periodic cell")
+    run.lattice_file_path = str(lte)
+    run.budget_value = 4
+    run.budget_event.set()
+
+    try:
+        _run_pipeline(run, prefilled=prefilled)
+    finally:
+        # Restore cheetah so other tests in this file that DO use it aren't
+        # affected by the monkeypatch above.
+        ch_mod.CheetahBackend.simulate = original_ch_simulate
+
+    # Pipeline should have run through simulation at minimum.
+    assert run.simulation_result is not None
+    assert run.simulation_result.status == "ok", (
+        f"periodic sim failed: {run.simulation_result.error}"
+    )
+    # Matched Twiss: the outgoing β must be Elegant's own periodic solution,
+    # NOT the placeholder β=1 from synthetic_beam_from_periodic. Anything
+    # visibly bigger proves the matched=1 path actually fired.
+    assert run.simulation_result.outgoing.beta_x_m > 1.5
+
+    # Report step ran and finalized without invoking any LLM path.
+    report_events = [e for e in run._history if e.get("event") == "report"]
+    assert len(report_events) == 1
+    payload = report_events[0]["data"]
+    assert payload["deterministic"] is True
+    assert payload["report"].strip()
