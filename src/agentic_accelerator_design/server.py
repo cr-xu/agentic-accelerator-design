@@ -734,35 +734,135 @@ def _apply_user_objectives(run: Run) -> None:
     _populate_typed_objectives(run)
 
 
+_CHROM_KEYS = {"chrom_x_match", "chrom_y_match"}
+
+
+def _build_coverage_sample(
+    run: Run, problem: OptimizationProblem
+) -> SimulationOutput | None:
+    """Build a dry-run ``SimulationOutput`` rich enough that a well-written
+    LLM objective program doesn't AttributeError / IndexError / return None
+    on its coverage check.
+
+    Returns ``None`` when ``run.simulation_result`` isn't populated yet
+    (nothing to build a sample from). Otherwise fabricates a
+    :class:`SimulationOutput` whose surface matches what the actual
+    per-iteration evaluator hands the program:
+      * ``.result`` — the initial simulation the pipeline already computed
+        (real numbers, so a program that reads ``result.outgoing.beta_x_m``
+        gets a plausible finite value).
+      * ``.chromaticity`` — a stub with ``well_defined=True`` attached
+        WHEN the problem's objective set includes ``chrom_x_match`` /
+        ``chrom_y_match``, so the canonical guard ``if chrom is None
+        or not chrom.well_defined: return None`` doesn't trip on the
+        dry run and silently discard an otherwise-valid ξ-reading
+        program.
+
+    Deliberately does NOT populate ``per_element_full`` — the base
+    :class:`SimulationOutput` doesn't carry it, and a program that
+    reads a backend-native subclass field ('sim_output.per_element_full[-1]')
+    on a bare sample would still IndexError. That's a broader failure
+    mode a follow-up commit will address by caching the actual
+    ``SimulationOutput`` subclass from the initial simulate call
+    (today only the flat ``SimulationResult`` is persisted on ``Run``);
+    for now the chromaticity fix unblocks the ξ objectives that were
+    the most-common silent-discard case.
+    """
+    if run.simulation_result is None:
+        return None
+    sample = SimulationOutput(result=run.simulation_result)
+    if _CHROM_KEYS & set(problem.objectives.keys()):
+        from .chromaticity import Chromaticity
+
+        sample.chromaticity = Chromaticity(
+            xi_x=0.0, xi_y=0.0, well_defined=True
+        )
+    else:
+        # Explicit None so the attribute EXISTS on the wrapper — a program
+        # that does `chrom = getattr(sim_output, 'chromaticity', None)`
+        # gets None back (as expected on a non-ξ problem) instead of
+        # AttributeError inside the coverage check itself.
+        sample.chromaticity = None
+    return sample
+
+
+def _synthesized_regex_fallback_program(run: Run) -> ObjectiveProgram:
+    """Build a regex-fallback program guaranteed to cover the run's
+    canonical objective key set.
+
+    Preferred path: ``transform_objectives_regex_to_program(confirmed_requirements)``
+    (walks the user's free-text with the regex parser). But when the
+    user's free-text doesn't regex-parse to the SAME typed objectives
+    that ``_populate_typed_objectives`` produced (e.g., LLM parser
+    inferred a ``ChromaticityMatch`` from prose that doesn't contain
+    'chromaticity'/'ξ' tokens), the regex-from-text fallback misses
+    keys the problem's VOCS was built to expect, and BO gets starved.
+
+    Backup path: synthesize free-text from ``run.typed_objectives`` via
+    :func:`synthesize_free_text_from_typed` and feed THAT through the
+    regex transform. ``_select_objectives`` and the regex transform both
+    walk the same typed-objective list, so their key sets match by
+    construction.
+    """
+    assert run.confirmed_requirements is not None
+    from .objectives_transform import synthesize_free_text_from_typed
+
+    from_text = transform_objectives_regex_to_program(run.confirmed_requirements)
+    if run.typed_objectives is None:
+        return from_text
+    synthesized_text = synthesize_free_text_from_typed(run.typed_objectives)
+    synthesized_reqs = run.confirmed_requirements.model_copy(
+        update={"objectives": synthesized_text}
+    )
+    return transform_objectives_regex_to_program(synthesized_reqs)
+
+
 def _program_kwarg_for(run: Run, problem: OptimizationProblem) -> ObjectiveProgram:
     """Return a program guaranteed to cover ``problem.objectives`` — normally
     ``run.objective_program`` (the LLM- or regex-generated program computed
     once per run), but the deterministic regex fallback when the LLM program
-    doesn't cover this problem's key set (rare in practice, but possible when
-    the LLM invents a residual name that doesn't match ``_select_objectives``'
-    canonical keys — regex_to_program uses exactly those canonical keys by
-    construction) or when ``run.objective_program`` was never populated (e.g.
-    tests that skip the ``_populate_typed_objectives`` step).
+    doesn't cover this problem's key set.
 
-    Uses ``run.simulation_result`` as the dry-run sample for the coverage
-    check — that's the initial simulation the pipeline already computed
-    before either optimization step. If ``simulation_result`` isn't set yet
-    the program is returned unchecked; the evaluator's
-    ``run_objective_program`` returns None per iteration on missing keys,
-    matching a failed-simulation signal.
+    Three failure modes covered:
+      1. ``run.objective_program`` never populated (test / partial fixture).
+         Build the regex fallback from ``confirmed_requirements`` and
+         coverage-check it (see #3 for why).
+      2. LLM program produced but doesn't cover the problem's key set
+         (canonical-key drift — e.g. LLM emits 'beta_x_target' instead of
+         the canonical 'beta_x_match'). Swap in the regex fallback.
+      3. Regex-fallback-from-text ALSO misses keys because the user's
+         free-text doesn't regex-parse to the typed objectives the
+         problem's VOCS was built from. Swap in the synthesized-from-typed
+         regex program — its key set matches ``_select_objectives`` by
+         construction.
+
+    Uses :func:`_build_coverage_sample` to build a rich dry-run sample
+    (stub ``chromaticity`` attached when the problem has ξ objectives)
+    so a program that reads ``sim_output.chromaticity`` isn't silently
+    discarded on the coverage check.
     """
     assert run.confirmed_requirements is not None
     program = run.objective_program
-    if program is None:
-        return transform_objectives_regex_to_program(run.confirmed_requirements)
-    if run.simulation_result is None:
+    sample = _build_coverage_sample(run, problem)
+    expected_keys = set(problem.objectives.keys())
+
+    def _covers(p: ObjectiveProgram) -> bool:
+        # No sim yet → skip coverage check; the caller commits to the
+        # program and the evaluator's per-iteration None-return handles
+        # any real misses.
+        return sample is None or program_covers_problem(p, expected_keys, sample)
+
+    if program is not None and _covers(program):
         return program
-    sample = SimulationOutput(result=run.simulation_result)
-    if program_covers_problem(
-        program, set(problem.objectives.keys()), sample
-    ):
-        return program
-    return transform_objectives_regex_to_program(run.confirmed_requirements)
+
+    from_text = transform_objectives_regex_to_program(run.confirmed_requirements)
+    if _covers(from_text):
+        return from_text
+
+    # Neither the LLM program nor the free-text regex fallback covers
+    # every expected key. Synthesize from typed_objectives (guaranteed
+    # to match _select_objectives' key set) as the final fallback.
+    return _synthesized_regex_fallback_program(run)
 
 
 def _populate_typed_objectives(run: Run) -> None:

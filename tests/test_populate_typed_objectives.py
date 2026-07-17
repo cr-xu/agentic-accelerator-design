@@ -318,3 +318,90 @@ def test_program_kwarg_for_swaps_in_regex_fallback_when_coverage_incomplete():
     assert got is not run.objective_program
     assert got.name == "regex_fallback"
     assert "chrom_x_match" in got.source
+
+
+def test_program_kwarg_for_accepts_chromaticity_reading_llm_program():
+    """Regression from verify workflow (consumer-swap-0): before this fix,
+    an LLM program that read `sim_output.chromaticity` (per the canonical
+    ξ-objective pattern the system prompt teaches) got the coverage-check
+    sample as a bare SimulationOutput WITHOUT chromaticity, hit the
+    `if chrom is None: return None` guard, and got silently discarded and
+    replaced by the regex fallback. The fixed sample attaches a stub
+    Chromaticity when the problem carries chrom_x_match / chrom_y_match
+    keys, so the LLM program's ξ path executes on the dry run and passes
+    coverage."""
+    run = _run(objectives=["match beta_x = 3.0 m", "correct chromaticity_x = 0.0"])
+    run.simulation_result = SimulationResult(
+        status="ok",
+        incoming=_twiss(),
+        outgoing=_twiss(3.0, 5.0),
+        per_element=[_twiss(3.0, 5.0)],
+        total_length_m=1.0,
+    )
+    # An LLM program that reads chromaticity via the canonical pattern from
+    # _PROGRAM_SYSTEM_PROMPT. Before the sample-enrichment fix, this
+    # program would return None on the dry run and get discarded.
+    run.objective_program = ObjectiveProgram(
+        name="llm_generated",
+        source=(
+            "def objective(sim_output):\n"
+            "    chrom = getattr(sim_output, 'chromaticity', None)\n"
+            "    if chrom is None or not chrom.well_defined:\n"
+            "        return None\n"
+            "    return {\n"
+            "        'beta_x_match': float(sim_output.result.outgoing.beta_x_m),\n"
+            "        'chrom_x_match': float(chrom.xi_x) ** 2,\n"
+            "    }\n"
+        ),
+    )
+    got = _program_kwarg_for(run, _problem("beta_x_match", "chrom_x_match"))
+    assert got is run.objective_program, (
+        "the LLM program that reads chromaticity was discarded; the fix "
+        "should attach a stub Chromaticity to the dry-run sample so the "
+        "program's ξ path executes"
+    )
+
+
+def test_program_kwarg_for_synthesizes_fallback_when_regex_from_text_misses():
+    """Regression from verify workflow (consumer-swap-1): when both the LLM
+    program AND the regex-fallback-from-text don't cover the problem's
+    keys (user's free-text doesn't regex-parse to the same typed objectives
+    that populated problem.objectives), the gate must synthesize a
+    regex-fallback FROM typed_objectives (guaranteed to match
+    _select_objectives' canonical key set) instead of returning a
+    still-missing-keys program that would starve BO."""
+    # User goal names "chromatic footprint" (no ξ / chromaticity / xi token)
+    # but the LLM parser inferred a ChromaticityMatch anyway — this exact
+    # mismatch happens in production when the LLM over-classifies prose.
+    run = _run(objectives=["stabilize the chromatic footprint"])
+    run.simulation_result = SimulationResult(
+        status="ok",
+        incoming=_twiss(),
+        outgoing=_twiss(3.0, 5.0),
+        per_element=[_twiss(3.0, 5.0)],
+        total_length_m=1.0,
+    )
+    # typed_objectives carries a chromaticity target (LLM path produced it
+    # even though the text doesn't regex-parse to one).
+    from agentic_accelerator_design.objectives_transform import ChromaticityMatch
+
+    run.typed_objectives = [ChromaticityMatch(chromaticity_x=0.0)]
+    # LLM program covers only β (doesn't cover chrom_x_match).
+    run.objective_program = ObjectiveProgram(
+        name="llm_generated",
+        source=(
+            "def objective(sim_output):\n"
+            "    return {'beta_x_match': 0.0}\n"
+        ),
+    )
+    got = _program_kwarg_for(run, _problem("beta_x_match", "chrom_x_match"))
+    # The gate must have synthesized a fallback from typed_objectives —
+    # the regex-from-text path would have failed too (no chromaticity
+    # keyword in the free-text), so we know the synthesized-from-typed
+    # branch fired.
+    assert got is not None
+    assert got is not run.objective_program
+    assert "chrom_x_match" in got.source, (
+        "gate returned a program that doesn't cover chrom_x_match; the "
+        "synthesized-from-typed fallback should have kicked in"
+    )

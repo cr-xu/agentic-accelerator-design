@@ -60,7 +60,7 @@ V1's frontend was a proof of concept, one large file with no streaming, no real 
 **UX Improvements**
 - Stop button to cancel a running pipeline mid-run
 - Editable requirements card so the user can correct parsed fields before confirming
-- Auto-approve checkbox to skip confirmation gates and let the pipeline run unattended
+- Always-on confirm gate for dev/test/prod runs, suppressed only under `hpc` mode (which auto-adopts the parsed requirements so unattended runs can complete). The originally-planned "auto-approve checkbox" UX was dropped mid-V2 (cb96aba/f80e78f) in favor of this always-on / mode-gated pattern.
 - LLM thinking indicators so the user knows when an LLM call is in flight
 - Past runs panel — scrollable table (not a dropdown) showing all previous run artifacts
 - LLM-generated run names (3–5 word slugs) plus timestamps instead of bare UUIDs
