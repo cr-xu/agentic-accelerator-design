@@ -80,3 +80,36 @@ V1's frontend was a proof of concept, one large file with no streaming, no real 
 - JavaScript state object, section/step utilities, runs table, thinking indicator wired
 
 **Up next:** `PipelineState` class and `/api/events` SSE endpoint, then the `/api/start`, `/api/stop`, and `/api/confirm` routes.
+
+---
+
+## Version 3 — LLM-in-Control (in progress)
+
+V3 is the arc that turns the pipeline from "LLM parses + narrates" into "LLM designs, evaluates, judges, iterates." Organized around milestones M1–M5 that were locked in mid-2026.
+
+### Milestones — status
+
+**M1 — Multi-stage orchestrator** ✅ done. `StagePlan` / `StageSpec` / `StageResult` schema, `run_stage_plan` sequential-stage driver with feed-forward tuned lattices, `StageMemory.frozen` variables carried across stages, per-stage retry loop honoring LLM judge verdicts.
+
+**M2 — LLM writes objective functions** ✅ done. `ObjectiveProgram` (LLM- or regex-generated Python residual function) is the sole path through `evaluate_objectives`; the legacy typed-class evaluator branch was deleted. `_program_kwarg_for` always returns a covering program (swaps in the regex fallback when the LLM program misses canonical keys). Per-stage `transform_stage_typed_to_program` gives each stage its own scoped program, surfaced via the `stage_program` SSE event and persisted as `stages/<sid>/objective_program.json`.
+
+**M3 — Elegant field exposure** partial. Done: `per_element_full` with `matrix_R_cumulative`, `twiss_scalars` (ν, ξ, α_c, U₀, damping times), ring / periodic-solution mode via `matched=1` (see `plan/BackendChoice.md`). Open: `&tracked_beam`, `&dynamic_aperture`, `&momentum_aperture`, `&frequency_map`, `&floor_coordinates`, `&save_lattice`, LLM flag inference from `ObjectiveProgram.source`.
+
+**M4 — Objective memory** ✅ done. `./.aad-objectives/*.py` per-project library with source-hash filenames, transform prompt embeds top-K reuse examples, budget-bounded prompt inclusion.
+
+**M5 — HPC / long-running** blocked. Needs approval for `globus-compute-sdk` dependency; then Globus Compute backend, endpoint config, credential handling, warm-restart from partial results, cost tracking.
+
+### Related design docs
+
+- [`LongTermDesign.md`](LongTermDesign.md) — the end-goal vision (rings, multi-stage, HPC, LLM-driven topology).
+- [`BackendChoice.md`](BackendChoice.md) — Cheetah vs Elegant, transport vs ring, why Cheetah gets rejected for periodic runs.
+- [`v1-demo.md`](v1-demo.md) — V1 MVP execution plan (historical).
+
+### Post-M2/M3 work landed since the milestone freeze
+
+- **Per-stage judge sees prior_attempts** — retry judge now gets a compact history of prior same-stage attempts (best_loss, verdict) so it can vote `accept` when history shows no improvement instead of burning the whole retry budget.
+- **Frontend `stage_program` rendering** — per-stage ObjectiveProgram surfaces in the multi-stage accordion (rationale + expandable source), hydrated from `objective_program.json` on past-run replay.
+- **Cross-backend R_16 agreement test** — three-way check (analytical ≡ Cheetah `first_order_transfer_map` ≡ Elegant `matrix_R_cumulative`) locks in numerical agreement on the R matrix now that both backends expose it.
+- **E2E program-is-residual invariant** — the persisted `objective_program.source`, compiled and run on the tuned sim, reproduces BO's recorded `best_losses`; closes the loop that the code the physicist sees IS what the optimizer minimized.
+
+**Up next (2–3 month "ship the vision" plan):** B (ring pipeline plumbing) → A (LLM designs from scratch: free-form lattice + outer-loop redesign) → H1 (objective program sandbox) → F (HPC + long-running). See conversation log for the item-by-item breakdown.
