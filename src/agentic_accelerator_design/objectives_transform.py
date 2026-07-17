@@ -73,18 +73,27 @@ TypedObjective = Annotated[
 
 # Regex library for the loose-text → typed transformation. Case-insensitive.
 # Recognizes patterns like "beta_x = 3", "β_x → 3.0 m", "match beta_x to 3.0",
-# "alpha_y = 0", "chromaticity_x = 0.0".
+# "alpha_y = 0", "chromaticity_x = 0.0", "beta_x = 1e-05", "eta_y = 2.5E+7".
+#
+# The value group accepts scientific notation (`1e-5`, `2.5E+7`, `+3.14e0`)
+# in addition to plain decimals — required for round-trip safety with
+# ``synthesize_free_text_from_typed``, which formats large / small numeric
+# targets with `:g` (produces sci notation outside the ~1e-4 .. 1e6 range).
+# The bare `[\d.]+` pattern used before this widening captured only the
+# mantissa on sci-notation input, silently planting the wrong target value
+# in the compiled objective program.
+_NUMBER_VALUE = r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?"
 _BETA_PATTERN = re.compile(
-    r"(?:β|beta)[_\s]*(x|y)\s*(?:=|:|to|of|is|→|->)\s*(-?[\d.]+)",
+    rf"(?:β|beta)[_\s]*(x|y)\s*(?:=|:|to|of|is|→|->)\s*({_NUMBER_VALUE})",
     re.IGNORECASE,
 )
 _ALPHA_PATTERN = re.compile(
-    r"(?:α|alpha)[_\s]*(x|y)\s*(?:=|:|to|of|is|→|->)\s*(-?[\d.]+)",
+    rf"(?:α|alpha)[_\s]*(x|y)\s*(?:=|:|to|of|is|→|->)\s*({_NUMBER_VALUE})",
     re.IGNORECASE,
 )
 _CHROM_TOKEN = re.compile(r"chromaticit(?:y|ies)", re.IGNORECASE)
 _CHROM_TARGETED = re.compile(
-    r"(?:ξ|xi|chromaticity)[_\s]*(x|y)\s*(?:=|:|to|of|is|→|->)\s*(-?[\d.]+)",
+    rf"(?:ξ|xi|chromaticity)[_\s]*(x|y)\s*(?:=|:|to|of|is|→|->)\s*({_NUMBER_VALUE})",
     re.IGNORECASE,
 )
 

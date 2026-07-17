@@ -237,6 +237,59 @@ def test_synthesize_round_trips_through_transform_objectives_regex():
     assert 5.0 in all_beta_y
 
 
+def test_synthesize_round_trip_preserves_scientific_notation_values():
+    """Regression: :g formatting produces sci notation for |x| >= 1e6 or
+    |x| <= 1e-4 (e.g. beta_x=1e7 → 'match beta_x = 1e+07 m'). Before the
+    _NUMBER_VALUE regex widening, the value group `-?[\\d.]+` captured only
+    the mantissa ('1' from '1e+07'), silently planting the wrong target
+    value in transform_stage_typed_to_program's regex fallback. This test
+    fails loudly (round-tripped value ≠ input) if the regex ever narrows
+    back to plain decimals."""
+    from agentic_accelerator_design.objectives_transform import (
+        transform_objectives_regex,
+    )
+
+    cases = [
+        ("beta_x_m", 1.0e7),      # sci-notation, large
+        ("beta_x_m", 1.0e-5),     # sci-notation, small
+        ("beta_x_m", -2.5e-3),    # sci-notation, small + signed
+        ("beta_x_m", 3.14),       # plain decimal (unchanged)
+        ("beta_x_m", 1_000_000.0),  # boundary — :g emits '1e+06'
+        ("alpha_x", -1e-6),       # alpha field, sci-notation, signed
+    ]
+    for field, value in cases:
+        typed_in = TwissMatch(**{field: value})
+        text_lines = synthesize_free_text_from_typed([typed_in])
+        assert text_lines, f"synth produced empty list for {field}={value!r}"
+        round_tripped = transform_objectives_regex(_reqs(objectives=text_lines))
+        got = next(
+            (getattr(o, field) for o in round_tripped if isinstance(o, TwissMatch)),
+            None,
+        )
+        assert got == value, (
+            f"round-trip lost precision for {field}={value!r}: "
+            f"emitted {text_lines!r}, parsed back {got!r}"
+        )
+
+    # Chromaticity path — same regression risk, different regex.
+    for value in (1.0e-5, -1.0e-5, 1.5e6):
+        typed_in = ChromaticityMatch(chromaticity_x=value)
+        text_lines = synthesize_free_text_from_typed([typed_in])
+        round_tripped = transform_objectives_regex(_reqs(objectives=text_lines))
+        got = next(
+            (
+                o.chromaticity_x
+                for o in round_tripped
+                if isinstance(o, ChromaticityMatch)
+            ),
+            None,
+        )
+        assert got == value, (
+            f"chromaticity_x round-trip lost precision for {value!r}: "
+            f"emitted {text_lines!r}, parsed back {got!r}"
+        )
+
+
 def test_synthesize_preserves_free_text_verbatim():
     """FreeTextObjective descriptions should pass through untouched — they
     have no structured target to encode."""
