@@ -20,7 +20,7 @@ from .models import (
     LatticeDesign,
     ParsedRequirements,
     TwissPoint,
-    resolved_beam,
+    beam_for_pipeline,
 )
 from .simulation import (
     REST_MASS_eV,
@@ -152,7 +152,11 @@ def compute_chromaticity(
     propagation, not three perturbed-energy particle tracks.
     """
     del seed, delta, num_particles  # signature-only; no longer used
-    beam = resolved_beam(requirements)
+    # beam_for_pipeline (not resolved_beam) so periodic runs get a synthetic
+    # reference beam whose particle + energy still let the k1 → ξ formula
+    # compute; the placeholder Twiss/emittance values are irrelevant here
+    # since the loop only reads element strengths + the propagated Twiss.
+    beam = beam_for_pipeline(requirements)
 
     points = _propagate_twiss(beam, lattice)
     if points is None:

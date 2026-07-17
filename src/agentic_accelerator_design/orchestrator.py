@@ -58,6 +58,7 @@ from .models import (
     StageSpec,
     StageVerdict,
     VocsVariable,
+    beam_for_pipeline,
     resolved_beam,
 )
 from .objectives_transform import (
@@ -233,6 +234,8 @@ def run_stage_plan(
     judge: JudgeCallable | None = None,
     max_stage_retries: int = 0,
     objective_program: ObjectiveProgram | None = None,
+    backend: str = "cheetah",
+    matched: bool = False,
 ) -> list[StageResult]:
     """Sequentially drive each ``StageSpec``, feeding tuned lattices forward.
 
@@ -245,9 +248,11 @@ def run_stage_plan(
     :func:`run_optimization` so a mid-stage stop halts the current Xopt
     loop immediately (not just at the stage boundary).
 
-    :func:`resolved_beam` is called once at the top; if it raises (e.g. a
-    :class:`PeriodicSolution` request with no solver yet) stage 1 is
-    recorded as failed and later stages skip.
+    :func:`beam_for_pipeline` is called once at the top — periodic runs
+    get a synthetic beam whose particle + energy come from the
+    ``PeriodicSolution`` request; transport runs get the resolved beam.
+    A raise here (e.g. unresolved BeamFileReference — a pipeline bug)
+    marks stage 1 as failed and skips the rest.
     """
     total = len(plan.stages)
 
@@ -265,7 +270,7 @@ def run_stage_plan(
         )
 
     try:
-        beam = resolved_beam(requirements)
+        beam = beam_for_pipeline(requirements)
     except Exception as exc:
         return _fail_stage_1_and_skip_rest(plan, exc, _emit)
 
@@ -397,6 +402,8 @@ def run_stage_plan(
                 seed=attempt_seed,
                 stop_event=stop_event,
                 num_particles=num_particles,
+                backend=backend,
+                matched=matched,
             )
 
             if opt_result.status == "failed":

@@ -556,8 +556,10 @@ def run_optimization(
     stop_event: threading.Event | None = None,
     num_particles: int = DEFAULT_NUM_PARTICLES,
     objective_program: ObjectiveProgram | None = None,
+    backend: str = "cheetah",
+    matched: bool = False,
 ) -> OptimizationResult:
-    """`seed` is reused for every per-evaluation simulation so the particle realization is fixed across BO steps; otherwise sampling noise drowns the real signal in the BO surface. ``objective_program`` defines BO's loss surface via its ``objective(sim_output)`` callable; when omitted, the deterministic regex fallback is built once from ``requirements`` and reused for every iteration. The compiled callable is passed via ``_compiled_program_fn`` to :func:`evaluate_objectives` so each iteration reuses the same compiled function object."""
+    """`seed` is reused for every per-evaluation simulation so the particle realization is fixed across BO steps; otherwise sampling noise drowns the real signal in the BO surface. ``objective_program`` defines BO's loss surface via its ``objective(sim_output)`` callable; when omitted, the deterministic regex fallback is built once from ``requirements`` and reused for every iteration. The compiled callable is passed via ``_compiled_program_fn`` to :func:`evaluate_objectives` so each iteration reuses the same compiled function object. ``backend`` + ``matched`` are threaded to :func:`simulate_design_full` on every iteration — periodic runs pass ``backend="elegant", matched=True``; see ``plan/BackendChoice.md``."""
     if objective_program is None:
         objective_program = transform_objectives_regex_to_program(requirements)
     compiled_program_fn = compile_objective_program(objective_program)
@@ -615,7 +617,12 @@ def run_optimization(
         # can read backend-native fields (Cheetah per_element_full, Elegant
         # matrix_R_cumulative / twiss_scalars).
         sim_output = simulate_design_full(
-            beam, tuned, seed=seed, num_particles=num_particles
+            beam,
+            tuned,
+            seed=seed,
+            num_particles=num_particles,
+            backend=backend,
+            matched=matched,
         )
         return evaluate_objectives(
             sim_output.result,

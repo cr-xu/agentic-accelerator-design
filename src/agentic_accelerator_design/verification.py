@@ -34,7 +34,10 @@ _POOR_BETA_REL = 0.25
 
 
 def plan_verification(
-    config: RunConfig, *, stage_label: str = "post-optimization"
+    config: RunConfig,
+    *,
+    stage_label: str = "post-optimization",
+    periodic: bool = False,
 ) -> VerificationPlan:
     """Decide what to verify with which backends for this run.
 
@@ -42,7 +45,25 @@ def plan_verification(
     run mode). This is the seam a future LLM verdict step will replace
     to produce per-stage plans; downstream consumers already accept
     whatever VerificationPlan lands.
+
+    ``periodic=True`` marks a ring / matched-Twiss run (see
+    ``plan/BackendChoice.md``). Elegant is the primary and Cheetah CAN'T
+    verify — it has no closed-orbit solver — so ``should_run`` is forced
+    False. A future ring path could verify against an independent Elegant
+    run with different settings, or against an analytic solution for
+    well-known cells; for now we skip verification and record the reason.
     """
+    if periodic:
+        return VerificationPlan(
+            should_run=False,
+            primary_backend="elegant",
+            verifier_backend="elegant",  # nominal; no second backend runs
+            stage_label=stage_label,
+            reason=(
+                "periodic run — Cheetah has no closed-orbit solver; "
+                "no second backend available to verify against"
+            ),
+        )
     run_it = should_verify(config)
     if config.verify_override is not None:
         reason = f"verify_override={config.verify_override} (explicit caller override)"

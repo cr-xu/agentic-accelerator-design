@@ -145,15 +145,45 @@ class ParsedRequirements(BaseModel):
     optimization_budget: int | None = Field(default=None, ge=4)
 
 
+def is_periodic_run(req: "ParsedRequirements") -> bool:
+    """True when this run wants Elegant's periodic / matched-Twiss solver
+    (ring cell, storage ring, etc.). Every place that would dispatch to a
+    simulation should ask this instead of ``isinstance(req.incoming,
+    PeriodicSolution)`` inline — keeps the periodic-detection policy in one
+    spot so we can widen it later (e.g., rule-based safety net over the
+    LLM parser's classification)."""
+    return isinstance(req.incoming, PeriodicSolution)
+
+
+def beam_for_pipeline(req: "ParsedRequirements") -> BeamInput:
+    """Return a ``BeamInput`` that downstream steps can use for unit
+    conversions and (for transport runs) actual tracking.
+
+    For transport / file requests this delegates to :func:`resolved_beam`
+    (so an unresolved BeamFileReference still surfaces as a pipeline bug).
+    For periodic requests, returns the synthetic beam built from the
+    PeriodicSolution's particle + energy — Elegant's matched=1 path
+    ignores the Twiss/emittance placeholder values, but downstream code
+    that needs a beam (planner unit augmentation, chromaticity solver's
+    reference-momentum lookup) still gets a valid object rather than a
+    ValueError.
+    """
+    if is_periodic_run(req):
+        assert isinstance(req.incoming, PeriodicSolution)
+        return synthetic_beam_from_periodic(req.incoming)
+    return resolved_beam(req)
+
+
 def resolved_beam(req: "ParsedRequirements") -> BeamInput:
     """Return the described-form ``BeamInput`` for downstream simulation.
 
     Raises ``ValueError`` when the request is for a periodic solution (there
     is no incoming beam to resolve — the pipeline must handle periodic at
-    the ingestion layer). Raises ``RuntimeError`` when ``incoming`` is
-    still a file reference: that indicates the ingestion layer failed to
-    resolve the file to a described beam before dispatching, which is a
-    pipeline bug rather than a caller error.
+    the ingestion layer via :func:`beam_for_pipeline`). Raises
+    ``RuntimeError`` when ``incoming`` is still a file reference: that
+    indicates the ingestion layer failed to resolve the file to a described
+    beam before dispatching, which is a pipeline bug rather than a caller
+    error.
     """
     source = req.incoming
     if isinstance(source, BeamDescription):

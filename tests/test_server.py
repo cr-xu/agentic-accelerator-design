@@ -145,10 +145,11 @@ def test_api_set_budget_accepts_large_value_in_prod_mode():
         server_module.app.state.runs.pop(run.run_id, None)
 
 
-def test_guard_incoming_beam_rejects_periodic_with_clean_error():
-    """Periodic-solution requests can't be simulated (solver not implemented);
-    the guard must fail the run cleanly rather than crashing later in
-    resolved_beam."""
+def test_guard_incoming_beam_admits_periodic_runs_post_b2():
+    """Post-B2 periodic-solution requests are supported via Elegant's
+    matched=1 solver (see plan/BackendChoice.md). The guard must ADMIT
+    them (return True) instead of rejecting — routing to Elegant happens
+    downstream via _backend_kwargs_for_run."""
     loop = asyncio.new_event_loop()
     threading.Thread(target=loop.run_forever, daemon=True).start()
     run = Run(run_id="r-periodic", loop=loop, prompt="find a periodic cell")
@@ -163,9 +164,34 @@ def test_guard_incoming_beam_rejects_periodic_with_clean_error():
         original_push(event, payload),
     )[1]
 
+    assert _guard_incoming_beam(run) is True
+    assert not any(e["event"] == "error_msg" for e in errors)
+
+
+def test_guard_incoming_beam_rejects_unresolved_beam_file_reference():
+    """A BeamFileReference reaching the guard is a pipeline bug (the
+    ingestion layer should have converted it to a described beam). Surface
+    that with a clean error rather than crashing deeper."""
+    from agentic_accelerator_design.models import BeamFileReference
+
+    loop = asyncio.new_event_loop()
+    threading.Thread(target=loop.run_forever, daemon=True).start()
+    run = Run(run_id="r-unresolved", loop=loop, prompt="test")
+    run.confirmed_requirements = ParsedRequirements(
+        goal="run something",
+        incoming=BeamFileReference(path="/tmp/unresolved.pkl"),
+    )
+    errors: list[dict] = []
+    original_push = run.push
+    run.push = lambda event, payload: (
+        errors.append({"event": event, "payload": payload}),
+        original_push(event, payload),
+    )[1]
+
     assert _guard_incoming_beam(run) is False
     assert any(
-        e["event"] == "error_msg" and "periodic" in e["payload"]["message"]
+        e["event"] == "error_msg"
+        and "unresolved.pkl" in e["payload"]["message"]
         for e in errors
     )
 
@@ -834,7 +860,7 @@ def _install_design_loop_stubs(
 
     sim_call_index = {"i": 0}
 
-    def fake_sim(beam, lattice, *, seed=0, num_particles=2000):
+    def fake_sim(beam, lattice, *, seed=0, num_particles=2000, backend="cheetah", matched=False):
         i = sim_call_index["i"]
         sim_call_index["i"] += 1
         status = sim_statuses[min(i, len(sim_statuses) - 1)]
@@ -1186,7 +1212,7 @@ def test_design_loop_skips_judge_for_clearly_worse_attempts(tmp_path, monkeypatc
 
     sim_call_idx = {"i": 0}
 
-    def fake_sim(beam, lattice, *, seed=0, num_particles=2000):
+    def fake_sim(beam, lattice, *, seed=0, num_particles=2000, backend="cheetah", matched=False):
         sim_call_idx["i"] += 1
         return SimulationResult(
             status="ok",
@@ -1242,7 +1268,7 @@ def test_design_loop_exits_on_no_improvement_streak_even_when_llm_says_retry(
         lambda *args, **kwargs: (_make_quad_lattice("L", 1.0), []),
     )
 
-    def fake_sim(beam, lattice, *, seed=0, num_particles=2000):
+    def fake_sim(beam, lattice, *, seed=0, num_particles=2000, backend="cheetah", matched=False):
         return SimulationResult(
             status="ok",
             incoming=_twiss(),
@@ -1490,7 +1516,7 @@ def test_design_loop_continues_when_judge_llm_errors_midway(tmp_path, monkeypatc
         lambda *args, **kwargs: (_make_quad_lattice("L", 1.0), []),
     )
 
-    def fake_sim(beam, lattice, *, seed=0, num_particles=2000):
+    def fake_sim(beam, lattice, *, seed=0, num_particles=2000, backend="cheetah", matched=False):
         return SimulationResult(
             status="ok",
             incoming=_twiss(),

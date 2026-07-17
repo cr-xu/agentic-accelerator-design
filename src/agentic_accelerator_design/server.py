@@ -33,6 +33,7 @@ from .ingest import (
 )
 from .models import (
     BeamDescription,
+    BeamFileReference,
     LatticeDesign,
     NotesBundle,
     OptimizationProblem,
@@ -47,7 +48,8 @@ from .models import (
     VerificationSummary,
     VocsOverride,
     VocsVariable,
-    resolved_beam,
+    beam_for_pipeline,
+    is_periodic_run,
 )
 from .objectives_transform import (
     ChromaticityMatch,
@@ -825,30 +827,42 @@ def _populate_typed_objectives(run: Run) -> None:
 
 
 def _guard_incoming_beam(run: Run) -> bool:
-    """Reject the run early when it needs a beam the executor can't yet
-    resolve.
+    """Reject the run early when it needs a beam the executor can't resolve.
 
-    Today the only such case is ``PeriodicSolution`` — the schema seat is
-    reserved for the periodic-matching solver but the solver itself isn't
-    implemented, so we surface a clean error rather than crash deeper in
-    the pipeline when ``resolved_beam`` raises. Returns True when the run
-    is OK to proceed, False when it was rejected (caller should return).
+    Post-B2 periodic runs are supported (routed to Elegant's matched=1
+    solver via :func:`_backend_kwargs_for_run`); the only remaining
+    rejection case is an unresolved ``BeamFileReference`` reaching this
+    point without ingestion having converted it — a pipeline bug, but
+    surfacing it here beats crashing inside :func:`resolved_beam`.
+    Returns True when the run is OK to proceed, False when rejected.
     """
     assert run.confirmed_requirements is not None
     incoming = run.confirmed_requirements.incoming
-    if isinstance(incoming, PeriodicSolution):
+    if isinstance(incoming, BeamFileReference):
         run.push("step", {"step": "step-parser", "status": "error"})
         run.push(
             "error_msg",
             {
                 "message": (
-                    "periodic-solution solver is not yet implemented; "
-                    "provide a beam via natural language or a beam file."
+                    f"beam file reference {incoming.path!r} reached the "
+                    "pipeline unresolved — the ingestion layer must convert "
+                    "BeamFileReference to a described beam before dispatch."
                 )
             },
         )
         return False
     return True
+
+
+def _backend_kwargs_for_run(run: Run) -> dict[str, object]:
+    """Backend + matched kwargs for simulate_design / run_optimization /
+    run_stage_plan on this run. Periodic runs route to Elegant with
+    matched=1 (Cheetah has no periodic solver — see plan/BackendChoice.md);
+    every other run keeps the pre-B2 default of Cheetah + transport."""
+    assert run.confirmed_requirements is not None
+    if is_periodic_run(run.confirmed_requirements):
+        return {"backend": "elegant", "matched": True}
+    return {"backend": "cheetah", "matched": False}
 
 
 def _requirements_from_beam_file(run: Run) -> ParsedRequirements | None:
@@ -1157,7 +1171,9 @@ def _design_step(run: Run) -> None:
         )
     finally:
         run.push("thinking", {"active": False, "step": "step-planner"})
-    design = augment_lattice_units(resolved_beam(run.confirmed_requirements), design)
+    design = augment_lattice_units(
+        beam_for_pipeline(run.confirmed_requirements), design
+    )
     run.lattice_design = design
     _save_artifact(run, "lattice.json", design.model_dump(mode="json"))
     run.push("step", {"step": "step-planner", "status": "done"})
@@ -1185,7 +1201,7 @@ def _design_from_lattice_file(run: Run) -> bool:
         return False
 
     design = augment_lattice_units(
-        resolved_beam(run.confirmed_requirements), parsed.lattice
+        beam_for_pipeline(run.confirmed_requirements), parsed.lattice
     )
     run.lattice_design = design
     _save_artifact(run, "lattice.json", design.model_dump(mode="json"))
@@ -1533,9 +1549,10 @@ def _simulation_step(run: Run) -> None:
     assert run.lattice_design is not None
     run.push("step", {"step": "step-sim", "status": "running"})
     result = simulate_design(
-        resolved_beam(run.confirmed_requirements),
+        beam_for_pipeline(run.confirmed_requirements),
         run.lattice_design,
         seed=run.seed,
+        **_backend_kwargs_for_run(run),
     )
     run.simulation_result = result
     _save_artifact(run, "simulation.json", result.model_dump(mode="json"))
@@ -1591,7 +1608,7 @@ def _run_sparse_pass(run: Run) -> bool:
 
     sparse = run_optimization(
         problem=problem,
-        beam=resolved_beam(run.confirmed_requirements),
+        beam=beam_for_pipeline(run.confirmed_requirements),
         lattice=run.lattice_design,
         requirements=run.confirmed_requirements,
         objective_program=_program_kwarg_for(run, problem),
@@ -1600,6 +1617,7 @@ def _run_sparse_pass(run: Run) -> bool:
         bayes_evaluations=0,
         seed=run.seed,
         stop_event=run.stop_event,
+        **_backend_kwargs_for_run(run),
     )
     run.sparse_eval_result = sparse
     _save_artifact(run, "sparse_eval.json", sparse.model_dump(mode="json"))
@@ -1804,7 +1822,7 @@ def _optimization_step(run: Run) -> None:
 
     result = run_optimization(
         problem=problem,
-        beam=resolved_beam(run.confirmed_requirements),
+        beam=beam_for_pipeline(run.confirmed_requirements),
         lattice=run.lattice_design,
         requirements=run.confirmed_requirements,
         objective_program=_program_kwarg_for(run, problem),
@@ -1813,6 +1831,7 @@ def _optimization_step(run: Run) -> None:
         bayes_evaluations=bayes_n,
         seed=run.seed,
         stop_event=run.stop_event,
+        **_backend_kwargs_for_run(run),
     )
     run.optimization_result = result
     _save_artifact(run, "optimization.json", result.model_dump(mode="json"))
@@ -2027,6 +2046,7 @@ def _stages_step(run: Run) -> None:
         judge=stage_judge_fn,
         max_stage_retries=max_stage_retries(run.config),
         objective_program=_program_kwarg_for(run, run.optimization_problem),
+        **_backend_kwargs_for_run(run),
     )
     run.stage_results = stage_results
 
@@ -2148,7 +2168,10 @@ def _verification_step(run: Run) -> None:
     if run.tuned_lattice is None or run.tuned_simulation is None:
         return
 
-    plan = plan_verification(run.config)
+    plan = plan_verification(
+        run.config,
+        periodic=is_periodic_run(run.confirmed_requirements),
+    )
     if not plan.should_run:
         return
 
@@ -2167,7 +2190,7 @@ def _verification_step(run: Run) -> None:
 
     run.push("step", {"step": "step-verification", "status": "running"})
     summary = compute_verification(
-        resolved_beam(run.confirmed_requirements),
+        beam_for_pipeline(run.confirmed_requirements),
         run.tuned_lattice,
         run.tuned_simulation,
         plan,
@@ -2198,9 +2221,11 @@ def _emit_best_solution(
     base = lattice if lattice is not None else run.lattice_design
     run.push("step", {"step": "step-best", "status": "running"})
     tuned = apply_parameters(base, result.best_params)
-    beam = resolved_beam(run.confirmed_requirements)
+    beam = beam_for_pipeline(run.confirmed_requirements)
     tuned = augment_lattice_units(beam, tuned)
-    tuned_sim = simulate_design(beam, tuned, seed=run.seed)
+    tuned_sim = simulate_design(
+        beam, tuned, seed=run.seed, **_backend_kwargs_for_run(run)
+    )
     run.tuned_lattice = tuned
     run.tuned_simulation = tuned_sim
     best_payload: dict = {
