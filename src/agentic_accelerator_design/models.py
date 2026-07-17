@@ -803,7 +803,18 @@ class StageVerdict(BaseModel):
     confidence: float = Field(ge=0.0, le=1.0)
     reason: str = Field(min_length=1, max_length=600)
     should_reoptimize: bool = False
-    next_action: Literal["accept", "retry_same_stage", "abort_plan"] = "accept"
+    # A2: ``redesign_topology`` is the outer-loop vote — the LLM has decided
+    # this stage's LATTICE is wrong for the goal (not just under-converged
+    # or unlucky-seeded, which are ``retry_same_stage``'s domain) and asks
+    # the orchestrator to re-invoke the planner with a fresh topology.
+    # Meant for cases like "chromaticity target missed and the tuned β_x
+    # profile shows there's no dispersion generated anywhere — the LLM
+    # topology has no dipole where one is needed." Orchestrator wiring
+    # bounds this to ``max_plan_redesigns`` per run (see ``RunConfig``)
+    # so an over-eager judge can't loop forever.
+    next_action: Literal[
+        "accept", "retry_same_stage", "redesign_topology", "abort_plan"
+    ] = "accept"
 
 
 class StageResult(BaseModel):

@@ -163,3 +163,24 @@ _MAX_STAGE_RETRIES_BY_MODE: dict[RunMode, int] = {
 def max_stage_retries(config: RunConfig) -> int:
     """Per-stage retry cap for the given run mode. Zero disables retries."""
     return _MAX_STAGE_RETRIES_BY_MODE[config.mode]
+
+
+# A2 outer-loop cap: how many times the judge can vote ``redesign_topology``
+# and trigger a fresh planner call within a single run. Total lattices
+# considered = 1 (initial) + this. Zero disables the redesign loop
+# entirely (test mode — deterministic single-lattice runs). Dev/hpc get
+# a small budget (2) so an over-eager judge can't burn LLM tokens on
+# repeated topology mutations for a goal that's actually infeasible.
+_MAX_PLAN_REDESIGNS_BY_MODE: dict[RunMode, int] = {
+    "test": 0,
+    "dev": 2,
+    "hpc": 2,
+}
+
+
+def max_plan_redesigns(config: RunConfig) -> int:
+    """A2 outer-loop cap: how many times ``redesign_topology`` verdicts can
+    trigger a fresh planner call in one run. Zero disables the redesign
+    loop (test mode); dev/hpc allow up to 2 redesigns per run.
+    """
+    return _MAX_PLAN_REDESIGNS_BY_MODE[config.mode]

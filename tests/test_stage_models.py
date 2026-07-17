@@ -407,6 +407,30 @@ def test_stage_verdict_accepts_reason_at_600_char_boundary():
     assert len(v.reason) == 600
 
 
+def test_stage_verdict_next_action_accepts_all_four_values():
+    """A2 widens next_action from 3 values to 4 (adds redesign_topology).
+    Guard the enum surface so a downstream refactor doesn't quietly drop
+    one of the branches the orchestrator switches on."""
+    for action in ("accept", "retry_same_stage", "redesign_topology", "abort_plan"):
+        v = StageVerdict(
+            feasible=True, confidence=0.5, reason="test", next_action=action
+        )
+        assert v.next_action == action
+
+
+def test_stage_verdict_rejects_unknown_next_action():
+    """Guardrail: a stray next_action value (typo, stale enum) must fail
+    validation up front — the orchestrator has no fallback branch for
+    unknown actions and would silently accept without honoring the vote."""
+    with pytest.raises(ValidationError):
+        StageVerdict(
+            feasible=True,
+            confidence=0.5,
+            reason="test",
+            next_action="restart_run",  # not in the enum
+        )
+
+
 @pytest.mark.parametrize("action", ["accept", "retry_same_stage", "abort_plan"])
 def test_stage_verdict_next_action_accepts_all_enum_values(action):
     v = StageVerdict(feasible=False, confidence=0.3, reason="ξ off", next_action=action)

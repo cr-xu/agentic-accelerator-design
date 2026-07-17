@@ -19,7 +19,7 @@ have one contract::
         "event": Literal[
             "stage_started", "stage_program", "stage_iter",
             "stage_verdict", "stage_done", "stage_failed",
-            "stage_aborted", "stage_skipped",
+            "stage_aborted", "stage_skipped", "stage_redesign_requested",
         ],
         "payload": dict,        # per-event fields, see below
     }
@@ -33,6 +33,12 @@ Per-event ``payload``:
     stage_iter:    <the iter dict run_optimization's on_iteration passes>
     stage_verdict: {"stage_id": str,
                     "verdict": StageVerdict.model_dump(mode="json")}
+    stage_redesign_requested:
+                   {"stage_id": str,
+                    "attempt_index": int,
+                    "reason": str,
+                    "failing_lattice": dict | None,
+                    "best_loss": float | None}
     stage_done:    {"result": StageResult.model_dump(mode="json")}
     stage_failed:  {"result": StageResult.model_dump(mode="json"),
                     "error":  str}
@@ -93,6 +99,7 @@ StageEvent = Literal[
     "stage_failed",
     "stage_aborted",
     "stage_skipped",
+    "stage_redesign_requested",
 ]
 OnStageEvent = Callable[[dict[str, Any]], None]
 
@@ -572,6 +579,37 @@ def run_stage_plan(
                     "stage %s hit retry cap (%d attempts); accepting last attempt",
                     stage.id,
                     max_stage_retries + 1,
+                )
+
+            # A2 redesign_topology: the judge decided this stage's LATTICE
+            # is wrong for the goal (not just under-converged) and asks the
+            # planner to emit a new topology. Orchestrator-level: accept
+            # THIS attempt (freeze it, emit stage_done) AND emit
+            # stage_redesign_requested with the judge's reason so the
+            # outer loop (server _run_pipeline, A2b) can re-invoke the
+            # planner. The stage still freezes because if the outer loop
+            # runs out of redesign budget or the planner fails, the
+            # current attempt's tuned lattice is the best we've got and
+            # downstream stages should have SOMETHING to work with.
+            if (
+                candidate.verdict is not None
+                and candidate.verdict.next_action == "redesign_topology"
+            ):
+                _emit(
+                    "stage_redesign_requested",
+                    stage,
+                    index,
+                    {
+                        "stage_id": stage.id,
+                        "attempt_index": attempt_index,
+                        "reason": candidate.verdict.reason,
+                        "failing_lattice": (
+                            candidate.tuned_lattice.model_dump(mode="json")
+                            if candidate.tuned_lattice is not None
+                            else None
+                        ),
+                        "best_loss": opt_result.best_loss,
+                    },
                 )
 
             # accept: this attempt is the winner. Attach prior_attempts,

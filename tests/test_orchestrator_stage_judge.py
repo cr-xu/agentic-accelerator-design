@@ -557,6 +557,62 @@ def test_run_stage_plan_judge_sees_prior_attempts_on_retry(monkeypatch):
     )
 
 
+def test_run_stage_plan_emits_stage_redesign_requested_and_still_accepts(monkeypatch):
+    """A2: when the judge votes ``redesign_topology`` the orchestrator MUST
+    (a) emit a ``stage_redesign_requested`` event carrying the judge's
+    reason + the failing tuned lattice + the best_loss (so the outer loop
+    in server can hand these to the planner as a fresh prior_attempt),
+    AND (b) still accept the current attempt (freeze it) so downstream
+    stages have SOMETHING to work with if the outer loop runs out of
+    redesign budget or the planner fails."""
+    _install_stubs(monkeypatch)
+
+    def _redesign_judge(**_kwargs):
+        return StageVerdict(
+            feasible=False,
+            confidence=0.9,
+            reason=(
+                "β_x diverged and the tuned lattice has no dipole — the "
+                "chromaticity objective can't reach zero without dispersion. "
+                "Ask the planner to emit a topology with at least one bend."
+            ),
+            should_reoptimize=True,
+            next_action="redesign_topology",
+        )
+
+    typed = [TwissMatch(beta_x_m=3.0)]
+    plan = derive_stage_plan(_reqs(), typed, lattice=_lattice())
+    events: list[dict] = []
+    results = run_stage_plan(
+        plan,
+        _lattice(),
+        _reqs(),
+        typed,
+        on_event=events.append,
+        runtime=_stub_runtime(),
+        judge=_redesign_judge,
+    )
+
+    # (a) stage_redesign_requested event fires with the reason + best_loss
+    # + failing lattice payload the outer loop needs.
+    redesign_events = [e for e in events if e["event"] == "stage_redesign_requested"]
+    assert len(redesign_events) == 1
+    payload = redesign_events[0]["payload"]
+    assert payload["stage_id"] == "stage-1"
+    assert "dipole" in payload["reason"].lower()
+    assert payload["best_loss"] is not None
+    assert payload["failing_lattice"] is not None
+    assert isinstance(payload["failing_lattice"], dict)
+    assert "elements" in payload["failing_lattice"]
+
+    # (b) The stage still accepts (status='ok', not aborted). Freezing this
+    # attempt gives downstream code a fallback if the outer redesign loop
+    # can't produce a better lattice.
+    assert len(results) == 1
+    assert results[0].status == "ok"
+    assert results[0].verdict.next_action == "redesign_topology"
+
+
 def test_build_stage_judge_prompt_summarizes_prior_attempts(monkeypatch):
     """Direct test of the reporter-side prompt builder: prior_attempts entries
     are summarized with the fields the LLM needs (attempt_index, best_loss,
