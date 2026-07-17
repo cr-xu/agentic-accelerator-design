@@ -176,8 +176,14 @@ def simulate_design(
     seed: int = 0,
     num_particles: int = DEFAULT_NUM_PARTICLES,
     backend: str = "cheetah",
+    matched: bool = False,
 ) -> SimulationResult:
     """Track BeamInput through LatticeDesign using the named simulation backend.
+
+    ``matched=True`` requests ring / periodic-solution mode. Only the
+    Elegant backend supports it today — Cheetah has no closed-orbit
+    finder and will raise ``NotImplementedError``. See
+    ``plan/BackendChoice.md`` for the transport-vs-ring policy.
 
     Returns the flat SimulationResult so today's downstream consumers
     (reporter, verification, artifact writer) keep working unchanged.
@@ -185,7 +191,12 @@ def simulate_design(
     use simulate_design_full instead.
     """
     return simulate_design_full(
-        beam, lattice, seed=seed, num_particles=num_particles, backend=backend
+        beam,
+        lattice,
+        seed=seed,
+        num_particles=num_particles,
+        backend=backend,
+        matched=matched,
     ).result
 
 
@@ -196,9 +207,15 @@ def simulate_design_full(
     seed: int = 0,
     num_particles: int = DEFAULT_NUM_PARTICLES,
     backend: str = "cheetah",
+    matched: bool = False,
 ):
     """Track BeamInput through LatticeDesign and return the backend-native
     SimulationOutput subclass.
+
+    ``matched=True`` requests ring / periodic-solution mode. Only the
+    Elegant backend supports it (see ``plan/BackendChoice.md``); the
+    Cheetah backend raises ``NotImplementedError`` for matched=True
+    because it has no closed-orbit / matched-Twiss solver.
 
     Objective functions and any code that wants to reach backend-specific
     handles (Cheetah segment, Elegant SDDS files) call this instead of
@@ -209,5 +226,5 @@ def simulate_design_full(
     from .simulation_backends import get_backend
 
     return get_backend(backend).simulate(
-        beam, lattice, seed=seed, num_particles=num_particles
+        beam, lattice, seed=seed, num_particles=num_particles, matched=matched
     )

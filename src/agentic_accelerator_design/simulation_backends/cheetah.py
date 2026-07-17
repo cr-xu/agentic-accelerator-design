@@ -248,8 +248,20 @@ class CheetahBackend:
         *,
         seed: int = 0,
         num_particles: int = DEFAULT_NUM_PARTICLES,
+        matched: bool = False,
     ) -> CheetahOutput:
         from ..simulation import MissingDependencyError
+
+        if matched:
+            # Cheetah exposes first_order_transfer_map but has no closed-
+            # orbit / periodic solver. Ring runs must route to Elegant —
+            # see plan/BackendChoice.md.
+            raise NotImplementedError(
+                "CheetahBackend does not support matched=True (ring / periodic "
+                "solution). Route ring runs to the Elegant backend, or add a "
+                "manual one-turn-matrix diagonalization path to Cheetah "
+                "(see plan/BackendChoice.md)."
+            )
 
         try:
             import cheetah

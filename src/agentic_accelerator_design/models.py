@@ -53,9 +53,40 @@ class BeamFileReference(BaseModel):
 
 
 class PeriodicSolution(BaseModel):
-    """Request for a matched periodic solution rather than a specific incoming beam."""
+    """Request for a matched periodic solution rather than a specific incoming beam.
+
+    Carries the minimum reference-beam metadata Elegant needs to set
+    ``p_central_mev`` (particle + energy) and downstream code needs for
+    unit conversions (beam rigidity, k1 ↔ gradient). No Twiss / emittance
+    fields — the whole point of matched=1 is that Elegant computes those
+    from the closed-orbit + one-turn matrix rather than accepting them
+    as input.
+    """
 
     kind: Literal["periodic"] = "periodic"
+    particle: Literal["electron", "positron", "proton"] = "electron"
+    energy_eV: float = Field(default=1.0e9, gt=0.0)
+
+
+def synthetic_beam_from_periodic(source: PeriodicSolution) -> BeamInput:
+    """Fabricate a placeholder :class:`BeamInput` for periodic-mode runs.
+
+    Some pipeline pieces (planner unit augmentation, chromaticity solver)
+    need a beam only for reference-momentum lookups (β·γ, magnetic rigidity)
+    and don't touch Twiss/emittance at all. This helper hands them a
+    consistent stand-in whose particle + energy come from the periodic
+    request and whose Twiss/emittance are placeholder floats — Elegant's
+    matched=1 path ignores them, and any caller that DOES look at them
+    for a periodic run is a bug we want to surface loudly.
+    """
+    return BeamInput(
+        particle=source.particle,
+        energy_eV=source.energy_eV,
+        twiss_x=TwissPlane(beta_m=1.0, alpha=0.0),
+        twiss_y=TwissPlane(beta_m=1.0, alpha=0.0),
+        emittance_x_normalized_m_rad=1.0e-9,
+        emittance_y_normalized_m_rad=1.0e-9,
+    )
 
 
 BeamSource = Annotated[

@@ -236,6 +236,50 @@ def test_resolved_beam_raises_for_periodic():
         resolved_beam(req)
 
 
+def test_periodic_solution_defaults_to_electron_1gev():
+    """PeriodicSolution() with no args should validate; the defaults give
+    the most common ring case (1 GeV electron storage ring) so most call
+    sites can construct it without spelling out particle + energy."""
+    p = PeriodicSolution()
+    assert p.particle == "electron"
+    assert p.energy_eV == 1.0e9
+
+
+def test_periodic_solution_accepts_explicit_particle_and_energy():
+    p = PeriodicSolution(particle="positron", energy_eV=6.0e9)
+    assert p.particle == "positron"
+    assert p.energy_eV == 6.0e9
+
+
+def test_periodic_solution_rejects_non_positive_energy():
+    with pytest.raises(ValidationError):
+        PeriodicSolution(energy_eV=0.0)
+    with pytest.raises(ValidationError):
+        PeriodicSolution(energy_eV=-1.0)
+
+
+def test_synthetic_beam_from_periodic_carries_particle_and_energy():
+    """The pipeline uses synthetic_beam_from_periodic for unit conversions
+    and planner physics on periodic runs. It MUST carry the periodic
+    request's particle + energy verbatim; Twiss / emittance in the return
+    are dummy values Elegant's matched=1 path ignores."""
+    from agentic_accelerator_design.models import synthetic_beam_from_periodic
+
+    beam = synthetic_beam_from_periodic(
+        PeriodicSolution(particle="proton", energy_eV=7.0e12)
+    )
+    assert beam.particle == "proton"
+    assert beam.energy_eV == 7.0e12
+    # Twiss/emittance are placeholders — assert they exist and are finite,
+    # not any specific value. Downstream code that reads them for periodic
+    # runs is a bug we want to surface via `synthetic_beam_from_periodic`'s
+    # docstring, not via clever placeholder values.
+    assert beam.twiss_x.beta_m > 0
+    assert beam.twiss_y.beta_m > 0
+    assert beam.emittance_x_normalized_m_rad > 0
+    assert beam.emittance_y_normalized_m_rad > 0
+
+
 def test_resolved_beam_raises_for_unresolved_file_reference():
     """A file reference at simulation time means the ingestion layer failed
     to convert the file to a described beam — that's a bug, not a caller

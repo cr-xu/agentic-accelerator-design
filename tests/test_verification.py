@@ -96,11 +96,13 @@ class _StubBackend:
     def supported_kinds(self):
         return {"drift", "quadrupole"}
 
-    def simulate(self, beam, lattice, *, seed, num_particles):
+    def simulate(self, beam, lattice, *, seed, num_particles, matched=False):
         if self._raises is not None:
             raise self._raises
         # Backend contract post-M1: return a SimulationOutput wrapping the
         # flat SimulationResult; simulate_design unwraps at the boundary.
+        # ``matched`` is part of the post-B2 backend contract; stub ignores
+        # it because these verification tests only exercise transport mode.
         from agentic_accelerator_design.simulation_backends.output import (
             SimulationOutput,
         )

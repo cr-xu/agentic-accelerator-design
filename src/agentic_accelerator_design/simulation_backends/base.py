@@ -49,7 +49,15 @@ class SimulationBackend(Protocol):
         *,
         seed: int,
         num_particles: int,
+        matched: bool = False,
     ) -> SimulationOutput:
         """Track the beam through the lattice; return a per-backend
-        SimulationOutput wrapping the per-element Twiss."""
+        SimulationOutput wrapping the per-element Twiss.
+
+        ``matched=True`` requests ring / periodic-solution mode (closed-orbit
+        + matched-Twiss solver). Backends that don't support periodic runs
+        must raise ``NotImplementedError`` — see ``plan/BackendChoice.md``
+        for the routing policy. Elegant supports both matched=False
+        (transport, default) and matched=True; Cheetah is transport-only.
+        """
         ...

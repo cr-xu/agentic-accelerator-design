@@ -243,6 +243,88 @@ def test_elegant_r16_after_dipole_matches_analytical_and_dispersion():
     )
 
 
+def test_elegant_matched_ring_populates_alpha_c_and_returns_periodic_twiss():
+    """Ring / periodic-solution mode: matched=True in the Elegant call
+    switches the backend to `&twiss_output matched=1` + `&closed_orbit`.
+    A FODO cell that's stable as a ring produces:
+      1. status='ok' — Elegant found the closed orbit + matched Twiss.
+      2. Non-trivial β (matched values Elegant computed, NOT the placeholder
+         β=1 we handed in via synthetic_beam_from_periodic).
+      3. Ring-only twiss_scalars.alpha_c populated (matched=0 leaves this
+         None) — the invariant that proves matched=1 actually ran.
+    """
+    from agentic_accelerator_design.models import (
+        PeriodicSolution,
+        synthetic_beam_from_periodic,
+    )
+    from agentic_accelerator_design.simulation import simulate_design_full
+    from agentic_accelerator_design.simulation_backends.output import ElegantOutput
+
+    # FODO cell: QF-drift-QD-drift, symmetric around QD → periodic in x AND y.
+    k = 0.4
+    l_quad = 0.5
+    l_drift = 2.0
+    cell = LatticeDesign(
+        name="fodo-ring-cell",
+        description="a symmetric FODO cell for a ring test",
+        elements=[
+            Quadrupole(name="qf", length_m=l_quad, k1_1_per_m2=k),
+            Drift(name="d1", length_m=l_drift),
+            Quadrupole(name="qd", length_m=l_quad, k1_1_per_m2=-k),
+            Drift(name="d2", length_m=l_drift),
+        ],
+    )
+    periodic = PeriodicSolution(particle="electron", energy_eV=1.0e9)
+    beam = synthetic_beam_from_periodic(periodic)
+
+    out = simulate_design_full(beam, cell, backend="elegant", matched=True)
+    assert isinstance(out, ElegantOutput)
+    assert out.result.status == "ok", (
+        f"matched=1 run failed: {out.result.error} (warnings: {out.result.warnings})"
+    )
+
+    # The matched β Elegant returns must be its own solution, NOT the β=1
+    # placeholder we handed in. Anything larger than the placeholder proves
+    # the closed-form periodic solve fired.
+    exit_beta = out.result.outgoing.beta_x_m
+    assert exit_beta > 1.5, (
+        f"outgoing β_x={exit_beta!r} suggests the placeholder input "
+        "leaked into the output instead of the matched value"
+    )
+    assert out.result.outgoing.beta_y_m > 1.5
+
+    # Ring-only twiss_scalars: momentum_compaction (α_c) is populated
+    # ONLY on matched=1 runs — transport-line runs leave it None. This is
+    # the strongest single-value proof that the matched path actually ran.
+    assert out.twiss_scalars is not None
+    assert out.twiss_scalars.momentum_compaction is not None
+    import math
+
+    assert math.isfinite(out.twiss_scalars.momentum_compaction)
+
+
+def test_cheetah_rejects_matched_mode_with_notimplementederror():
+    """Cheetah has no closed-orbit / matched-Twiss solver. Calling into it
+    with matched=True must raise NotImplementedError with a clear pointer
+    to the routing policy — not silently degrade or produce garbage."""
+    import pytest as _pytest
+
+    from agentic_accelerator_design.models import (
+        PeriodicSolution,
+        synthetic_beam_from_periodic,
+    )
+    from agentic_accelerator_design.simulation import simulate_design_full
+
+    periodic = PeriodicSolution()
+    beam = synthetic_beam_from_periodic(periodic)
+    cell = LatticeDesign(
+        name="dummy",
+        elements=[Drift(name="d", length_m=1.0)],
+    )
+    with _pytest.raises(NotImplementedError, match="matched=True"):
+        simulate_design_full(beam, cell, backend="cheetah", matched=True)
+
+
 def test_elegant_output_carries_twiss_scalars():
     """ElegantOutput.twiss_scalars carries the whole-line SDDS parameters
     (tunes, ξ, α_c, damping) — a transport-line run (matched=0) still

@@ -48,7 +48,14 @@ class ElegantBackend:
         *,
         seed: int = 0,  # accepted for interface parity; twiss_output is deterministic
         num_particles: int = 0,  # accepted for interface parity; not used here
+        matched: bool = False,
     ) -> ElegantOutput:
+        """Run Elegant on ``lattice``. ``matched=True`` switches Elegant into
+        ring/periodic mode (closed-orbit + matched-Twiss solver); the caller
+        is responsible for supplying a lattice that actually closes (LINE
+        that returns to the start). See ``build_ele_body`` for the
+        matched-vs-transport LTE differences.
+        """
         available, reason = self.is_available()
         if not available:
             raise ElegantMissingError(reason)
@@ -65,6 +72,7 @@ class ElegantBackend:
                     twiss_output_filename=_TWISS_FILENAME,
                     matrix_output_filename=_MATRIX_FILENAME,
                     beam=beam,
+                    matched=matched,
                 )
             )
 
