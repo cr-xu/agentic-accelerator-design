@@ -31,6 +31,8 @@ Design decisions covering which backend can handle which kind of accelerator pro
 
 A run is periodic when `ParsedRequirements.incoming` is a `PeriodicSolution`. Today the LLM parser produces this for prompts naming rings, storage rings, achromat cells, or "periodic" / "matched" solutions (see `parser.py:31` prompt fragment).
 
+The planner LLM (`planner.py:_build_user_prompt`) branches on `is_periodic_run(requirements)` and prepends a **PERIODIC MODE** block explaining the closure geometry constraint (`sum(bend_angle_rad) = 2π` for a full ring / `2π/N` for a single N-cell ring), the "don't try to match entrance β/α" rule (Elegant's `matched=1` solves for them), and the ring-native scalars that become available (α_c, U₀, ε₀, damping times). This makes the planner LLM produce lattices whose one-turn geometry actually closes — an unclosed lattice makes Elegant's matched solver return `status='failed'` with an unstable-tune warning.
+
 `PeriodicSolution` carries the minimum reference-beam metadata Elegant needs:
 - `particle` — for `p_central_mev` and element-strength conversions.
 - `energy_eV` — same.

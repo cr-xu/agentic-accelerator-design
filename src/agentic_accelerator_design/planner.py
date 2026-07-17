@@ -10,7 +10,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from .config import LLMRuntimeConfig
-from .models import LatticeDesign, ParsedRequirements, RetryAttempt
+from .models import LatticeDesign, ParsedRequirements, RetryAttempt, is_periodic_run
 from .simulation import MissingDependencyError
 
 CompletionClient = Callable[..., Any]
@@ -58,6 +58,47 @@ _SYSTEM_PROMPT = (
     "A Sextupole sitting in a drift-only region or before any bend has no "
     "effect on chromaticity and the optimizer will drop its k2 from the "
     "BO variable set with a visible warning. "
+    "PHYSICS-INFORMED TOPOLOGY — before choosing the element sequence, "
+    "reason about which physics the objectives actually need, and reject the "
+    "goal as infeasible-with-current-elements if the required physics has no "
+    "element that provides it. Common patterns: "
+    "(a) DISPERSION GENERATION — non-zero η_x only appears downstream of a "
+    "Dipole (or a chain of them). A goal that requires dispersion (matching "
+    "η_x → nonzero, correcting chromaticity, momentum resolution / R_16 "
+    "spectrometry, chicane R_56 for bunch compression) MUST include at least "
+    "one Dipole. If the user forbids dipoles and asks for dispersive physics, "
+    "state this in an emitted Marker's name (e.g. 'INFEASIBLE_NO_BEND') and "
+    "still emit a best-effort lattice — the judge will vote abort_plan. "
+    "(b) CHICANE — bunch compression uses a symmetric 4-bend structure "
+    "(dipole, dipole, dipole, dipole with alternating angles: +θ, −θ, −θ, +θ) "
+    "separated by drifts. R_56 scales roughly with the drift lengths between "
+    "the outer and inner dipole pairs. When the goal names 'bunch "
+    "compression', 'chirp', or 'R_56', emit a chicane structure. "
+    "(c) ACHROMAT — dispersion cancellation across a section uses a "
+    "symmetric multi-dipole layout (double-bend or triple-bend achromat) with "
+    "quadrupoles between the dipoles arranged to zero out η_x and η'_x at "
+    "the exit. When the goal names 'achromat' or 'dispersion cancellation', "
+    "emit ≥2 dipoles with a quadrupole triplet between each pair. "
+    "(d) MATCHED CELL / RING CLOSURE — for periodic/ring designs (see the "
+    "PERIODIC MODE block below when the request is periodic), the lattice's "
+    "one-turn geometry must close: sum of all Dipole.bend_angle_rad values "
+    "must equal 2π for a full ring, or 2π/N for a single cell of an N-cell "
+    "ring. Emit dipole angles consistent with the geometry the user names "
+    "('7-BA cell', 'FODO cell for a 12-cell ring', etc.). The matched Twiss "
+    "and tunes are solved for by Elegant — you don't need to match β/α at "
+    "the cell boundary yourself, only ensure the geometry closes. "
+    "(e) FODO — the workhorse cell for stable focusing: alternating "
+    "focusing/defocusing quadrupoles (QF, drift, QD, drift) sized so the "
+    "phase advance per cell is around π/2 (90°) for good acceptance. When "
+    "the user names 'FODO' or asks for a periodic transport line, emit that "
+    "shape; drift lengths and quad strengths let the optimizer land the tune. "
+    "(f) DAMPING PARTITIONS — radiation damping in a ring redistributes "
+    "cooling among (x, y, δ) via partitions (Jx + Jy + JΔ = 4 for a "
+    "separated-function ring). Combined-function dipoles or interspersed "
+    "gradient dipoles shift the partitions. When the goal names 'damping "
+    "time' targets or an equilibrium ε_x, prefer a lattice with pure dipoles "
+    "so Jx ≈ 1 and Jδ ≈ 2 (the standard baseline); combined-function "
+    "modifications are a follow-on if the target isn't reachable. "
     "USER-SPECIFIED CONSTRAINTS — read the 'constraints' list (free-text "
     "entries such as 'exactly two quadrupoles', 'no dipoles', 'FODO topology', "
     "'total length < 5 m') and the 'available_elements' list (element-kind "
@@ -71,6 +112,34 @@ _SYSTEM_PROMPT = (
     "the planner's job is to comply, the verdict LLM will judge feasibility "
     "afterward. "
     "Return ONLY a JSON object — no markdown fences, no commentary."
+)
+
+
+_PERIODIC_MODE_BLOCK = (
+    "PERIODIC MODE — this request has no incoming beam. The lattice you emit "
+    "will be executed through Elegant's `&twiss_output matched=1` closed-orbit "
+    "+ matched-Twiss solver (see plan/BackendChoice.md). What that means for "
+    "your design:\n"
+    "  • The lattice must CLOSE geometrically — the sum of all Dipole.bend_angle_rad "
+    "values must equal 2π for a full ring, or 2π/N for a single N-fold-symmetric "
+    "cell (read the goal for N; '7-BA cell of a 12-cell ring' → single cell with "
+    "bend_angle_rad summing to 2π/12).\n"
+    "  • DO NOT try to match β/α/η at the entrance — there is no entrance beam. "
+    "Elegant computes the matched Twiss from the closed-orbit + one-turn matrix. "
+    "Objectives that reference entrance β / α will be silently ignored.\n"
+    "  • Ring-native objectives are available once matched=1 runs: tunes (ν_x, ν_y), "
+    "chromaticities (ξ_x, ξ_y — natural chromaticity BEFORE sextupole correction), "
+    "momentum compaction (α_c), equilibrium emittance (ε_x^0), energy loss per turn "
+    "(U_0), damping times (τ_x, τ_y, τ_δ). All populate on sim_output.twiss_scalars "
+    "for LLM-written objective functions to read.\n"
+    "  • For the lattice to have a real matched solution, the beta functions must "
+    "stay finite (no unstable cell). A cell with |trace(M/2)| > 1 for the one-turn "
+    "matrix M is unstable and Elegant will return status='failed'. Keep phase "
+    "advance per cell well below π (per plane) — FODO strength around k ≈ 1/(f·L_cell) "
+    "with f ≈ L_cell/√8 for a 90° cell is a safe starting point.\n"
+    "  • Cheetah cannot run this lattice at all — the pipeline routes ring runs "
+    "to Elegant exclusively (Cheetah has no closed-orbit solver). Verification is "
+    "skipped because there's no second backend to cross-check.\n"
 )
 
 
@@ -102,12 +171,15 @@ def design_lattice(
 
 def _build_user_prompt(requirements: ParsedRequirements) -> str:
     schema = LatticeDesign.model_json_schema()
-    return (
-        "Schema:\n"
-        f"{json.dumps(schema, indent=2)}\n\n"
-        "Requirements:\n"
-        f"{requirements.model_dump_json(indent=2)}"
-    )
+    parts: list[str] = []
+    # Periodic-run block goes FIRST — the physics constraints it declares
+    # (must close, no entrance Twiss, tune-stability) shape the topology
+    # decisions the LLM makes as it reads the schema + requirements below.
+    if is_periodic_run(requirements):
+        parts.append(_PERIODIC_MODE_BLOCK)
+    parts.append(f"Schema:\n{json.dumps(schema, indent=2)}")
+    parts.append(f"Requirements:\n{requirements.model_dump_json(indent=2)}")
+    return "\n\n".join(parts)
 
 
 def _build_retry_prompt(

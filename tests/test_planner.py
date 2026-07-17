@@ -161,6 +161,100 @@ def test_design_lattice_omits_retry_block_when_no_prior_attempts():
     assert "PRIOR ATTEMPTS" not in captured["messages"][1]["content"]
 
 
+# ---------------------------------------------------------------------------
+# A1: physics-informed topology guidance + periodic-mode branch
+# ---------------------------------------------------------------------------
+
+
+def test_system_prompt_documents_physics_informed_topology_patterns():
+    """The system prompt must teach the LLM the load-bearing physics patterns
+    so it can pick a topology that actually reaches the objectives instead of
+    producing something and letting BO fail. Each of these is called out
+    explicitly in plan/LongTermDesign.md as a required design capability."""
+    from agentic_accelerator_design.planner import _SYSTEM_PROMPT
+
+    # Section header — the physics-informed topology block exists.
+    assert "PHYSICS-INFORMED TOPOLOGY" in _SYSTEM_PROMPT
+
+    # Each named physics pattern must appear so the LLM can reason about
+    # which one applies to a given goal.
+    for pattern in (
+        "DISPERSION GENERATION",
+        "CHICANE",
+        "ACHROMAT",
+        "MATCHED CELL",
+        "FODO",
+        "DAMPING PARTITIONS",
+    ):
+        assert pattern in _SYSTEM_PROMPT, f"missing physics pattern: {pattern}"
+
+    # The dispersion rule must connect "needs dispersion" → "needs a dipole",
+    # since chromaticity / R_16 / R_56 objectives are all downstream of that
+    # single implication and the LLM otherwise emits sextupoles with nowhere
+    # to work.
+    assert "downstream of a" in _SYSTEM_PROMPT
+    assert "Dipole" in _SYSTEM_PROMPT
+
+
+def _periodic_requirements() -> ParsedRequirements:
+    from agentic_accelerator_design.models import PeriodicSolution
+
+    return ParsedRequirements(
+        goal="Design a 7-BA cell for a 12-cell storage ring at 3 GeV.",
+        incoming=PeriodicSolution(particle="electron", energy_eV=3.0e9),
+        objectives=["equilibrium emittance below 100 pm·rad"],
+        constraints=[],
+        notes=NotesBundle(),
+    )
+
+
+def test_user_prompt_prepends_periodic_mode_block_for_periodic_requests():
+    """When the request is periodic (PeriodicSolution incoming), the user
+    prompt MUST include the PERIODIC MODE block BEFORE the schema+requirements
+    so the LLM reasons about ring closure and the Elegant matched=1 solver
+    while it reads the schema, not after."""
+    captured: dict = {}
+
+    def fake_completion(**kwargs):
+        captured["messages"] = kwargs["messages"]
+        return {"choices": [{"message": {"content": json.dumps(_valid_design())}}]}
+
+    design_lattice(_periodic_requirements(), CONFIG, fake_completion)
+
+    user_msg = captured["messages"][1]["content"]
+    assert "PERIODIC MODE" in user_msg
+    # Closure constraint: bend angles must sum to 2π (or 2π/N for a cell).
+    assert "close" in user_msg.lower()
+    assert "bend_angle_rad" in user_msg
+    # No-entrance-Twiss note: Elegant's matched=1 computes β/α — the LLM
+    # shouldn't try to match β/α at the entrance.
+    assert "matched=1" in user_msg
+    # Ring-native objectives (α_c, U_0, damping times, ε_x^0) — the LLM
+    # needs to know these become available for the objective function to read.
+    assert "momentum compaction" in user_msg.lower() or "alpha_c" in user_msg
+    # Periodic block appears BEFORE the schema block.
+    periodic_idx = user_msg.index("PERIODIC MODE")
+    schema_idx = user_msg.index("Schema:")
+    assert periodic_idx < schema_idx
+
+
+def test_user_prompt_omits_periodic_block_for_transport_requests():
+    """A transport-line request (BeamDescription or BeamFileReference incoming)
+    must NOT get the periodic block — the periodic guidance ('do not match
+    β/α at the entrance') actively contradicts what a transport-line design
+    needs to do."""
+    captured: dict = {}
+
+    def fake_completion(**kwargs):
+        captured["messages"] = kwargs["messages"]
+        return {"choices": [{"message": {"content": json.dumps(_valid_design())}}]}
+
+    design_lattice(_requirements(), CONFIG, fake_completion)
+
+    user_msg = captured["messages"][1]["content"]
+    assert "PERIODIC MODE" not in user_msg
+
+
 def test_extract_lattice_constraints_picks_up_exact_count_phrasings():
     assert extract_lattice_constraints(
         "Use exactly two quadrupoles in this matching section."
