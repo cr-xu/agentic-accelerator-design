@@ -794,3 +794,138 @@ def test_run_stage_plan_stage_program_event_carries_source_and_rationale(monkeyp
     assert payload["program_name"] == "stage-scoped"
     assert payload["program_rationale"] == "per-stage physics note"
     assert "def objective" in payload["program_source"]
+
+
+def test_run_stage_plan_stage_program_swaps_regex_fallback_on_canonical_key_drift(
+    monkeypatch,
+):
+    """Regression from verify workflow (per-stage-program-1): when the
+    per-stage LLM program emits residual keys that don't match the VOCS
+    (canonical-key drift — LLM writes 'beta_x_target' where the VOCS
+    expects 'beta_x_match'), evaluate_objectives would filter them all
+    out on every iteration and BO would starve silently. The coverage
+    check on stage_program must catch this and fall back to the
+    stage-scoped regex program whose keys match _select_objectives by
+    construction."""
+    from pydantic import AnyUrl
+
+    from agentic_accelerator_design.config import LLMRuntimeConfig
+    from agentic_accelerator_design.objectives_transform import ObjectiveProgram
+    from agentic_accelerator_design.simulation_backends.output import SimulationOutput
+
+    def _drifted_transform(*args, **kwargs):
+        # LLM emitted a program that returns 'beta_x_target' (non-canonical)
+        # instead of 'beta_x_match'. Compiles + runs cleanly — no exception —
+        # but the residual key doesn't match what build_optimization_problem
+        # put in problem.objectives.
+        return ObjectiveProgram(
+            name="llm_generated",
+            source=(
+                "def objective(sim_output):\n"
+                "    return {'beta_x_target': "
+                "    float(sim_output.result.outgoing.beta_x_m)}\n"
+            ),
+            rationale="LLM invented a non-canonical residual key",
+        )
+
+    def _fake_run_opt(*, objective_program=None, **kwargs):
+        # Capture which program the retry loop received — that's what the
+        # coverage-check + regex-fallback swap should replace.
+        _fake_run_opt.received = objective_program
+        return _stub_opt_result({"QF.k1_1_per_m2": 1.0, "QD.k1_1_per_m2": -1.0})
+
+    _fake_run_opt.received = None
+    monkeypatch.setattr(orch_module, "transform_stage_typed_to_program", _drifted_transform)
+    monkeypatch.setattr(orch_module, "run_optimization", _fake_run_opt)
+    monkeypatch.setattr(orch_module, "simulate_design", _stub_simulate)
+
+    sample = SimulationOutput(
+        result=SimulationResult(
+            status="ok",
+            incoming=_twiss(5.0),
+            outgoing=_twiss(5.0),
+            per_element=[_twiss(5.0)],
+            total_length_m=1.9,
+        )
+    )
+    sample.chromaticity = None
+
+    typed = [TwissMatch(beta_x_m=3.0)]
+    plan = derive_stage_plan(_reqs(), typed, lattice=_lattice())
+    runtime = LLMRuntimeConfig(
+        model="fake",
+        provider="openai",
+        api_key="k",
+        api_base=AnyUrl("https://x.example/v1"),
+    )
+    events: list[dict] = []
+    run_stage_plan(
+        plan,
+        _lattice(),
+        _reqs(),
+        typed,
+        on_event=events.append,
+        runtime=runtime,
+        coverage_sample=sample,
+    )
+
+    # The canonical-key-drifted LLM program must have been REPLACED with
+    # the regex fallback before hitting run_optimization.
+    assert _fake_run_opt.received is not None
+    assert _fake_run_opt.received.name != "llm_generated", (
+        "canonical-key-drifted LLM program leaked through to run_optimization; "
+        "the coverage check + regex fallback should have swapped it out"
+    )
+    assert "beta_x_match" in _fake_run_opt.received.source, (
+        "regex fallback should produce the canonical beta_x_match key that "
+        "build_optimization_problem's VOCS was built to expect"
+    )
+    # And the stage_program event's payload must reflect the fallback
+    # program, not the discarded LLM output.
+    prog_events = [e for e in events if e["event"] == "stage_program"]
+    assert len(prog_events) == 1
+    assert prog_events[0]["payload"]["program_name"] != "llm_generated"
+
+
+def test_run_stage_plan_stage_program_skips_coverage_check_when_no_sample(monkeypatch):
+    """When coverage_sample is None (test / single-stage caller that didn't
+    plumb it), the orchestrator must NOT run the coverage check and must
+    hand the LLM's program through unchanged — same pre-B2 behavior for
+    unaware callers."""
+    from pydantic import AnyUrl
+
+    from agentic_accelerator_design.config import LLMRuntimeConfig
+    from agentic_accelerator_design.objectives_transform import ObjectiveProgram
+
+    def _fake_transform(*args, **kwargs):
+        return ObjectiveProgram(
+            name="llm_generated",
+            source="def objective(sim_output):\n    return {'beta_x_target': 0.0}\n",
+            rationale="drifted key intentionally",
+        )
+
+    def _fake_run_opt(*, objective_program=None, **kwargs):
+        _fake_run_opt.received = objective_program
+        return _stub_opt_result({"QF.k1_1_per_m2": 1.0, "QD.k1_1_per_m2": -1.0})
+
+    _fake_run_opt.received = None
+    monkeypatch.setattr(orch_module, "transform_stage_typed_to_program", _fake_transform)
+    monkeypatch.setattr(orch_module, "run_optimization", _fake_run_opt)
+    monkeypatch.setattr(orch_module, "simulate_design", _stub_simulate)
+
+    typed = [TwissMatch(beta_x_m=3.0)]
+    plan = derive_stage_plan(_reqs(), typed, lattice=_lattice())
+    runtime = LLMRuntimeConfig(
+        model="fake",
+        provider="openai",
+        api_key="k",
+        api_base=AnyUrl("https://x.example/v1"),
+    )
+    run_stage_plan(
+        plan, _lattice(), _reqs(), typed, runtime=runtime
+    )  # NO coverage_sample kwarg
+
+    assert _fake_run_opt.received is not None
+    assert _fake_run_opt.received.name == "llm_generated", (
+        "coverage-sample-less callers must NOT trigger the fallback swap"
+    )

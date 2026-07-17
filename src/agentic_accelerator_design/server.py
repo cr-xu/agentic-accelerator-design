@@ -2146,6 +2146,7 @@ def _stages_step(run: Run) -> None:
         judge=stage_judge_fn,
         max_stage_retries=max_stage_retries(run.config),
         objective_program=_program_kwarg_for(run, run.optimization_problem),
+        coverage_sample=_build_coverage_sample(run, run.optimization_problem),
         **_backend_kwargs_for_run(run),
     )
     run.stage_results = stage_results

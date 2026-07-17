@@ -68,8 +68,12 @@ from .objectives_transform import (
     ObjectiveProgram,
     TwissMatch,
     TypedObjective,
+    program_covers_problem,
+    synthesize_free_text_from_typed,
+    transform_objectives_regex_to_program,
     transform_stage_typed_to_program,
 )
+from .simulation_backends.output import SimulationOutput
 from .optimization import (
     TUNABLE_FIELDS,
     apply_parameters,
@@ -236,6 +240,7 @@ def run_stage_plan(
     objective_program: ObjectiveProgram | None = None,
     backend: str = "cheetah",
     matched: bool = False,
+    coverage_sample: SimulationOutput | None = None,
 ) -> list[StageResult]:
     """Sequentially drive each ``StageSpec``, feeding tuned lattices forward.
 
@@ -352,6 +357,38 @@ def run_stage_plan(
                     exc,
                 )
                 stage_program = objective_program
+
+        # Coverage check on the per-stage program — mirrors server's
+        # _program_kwarg_for on the whole-run program. Canonical-key drift
+        # ('beta_x_target' vs canonical 'beta_x_match') would starve BO on
+        # every iteration because evaluate_objectives filters to
+        # problem.objectives.keys(). When coverage_sample is None (test /
+        # single-stage caller that didn't plumb it) we skip the check and
+        # commit to the LLM's program — same pre-B2 behavior.
+        if stage_program is not None and coverage_sample is not None:
+            expected_keys = set(problem.objectives.keys())
+            if not program_covers_problem(
+                stage_program, expected_keys, coverage_sample
+            ):
+                # Drop the LLM's program and rebuild a regex-fallback
+                # scoped to THIS stage's typed subset — same
+                # synthesized-from-typed path _program_kwarg_for uses for
+                # whole-run coverage recovery.
+                logger.warning(
+                    "per-stage program %r for %s doesn't cover VOCS keys "
+                    "%s; falling back to regex-scoped-to-stage",
+                    stage_program.name,
+                    stage.id,
+                    sorted(expected_keys),
+                )
+                stage_reqs = requirements.model_copy(
+                    update={
+                        "objectives": synthesize_free_text_from_typed(
+                            stage_objectives
+                        )
+                    }
+                )
+                stage_program = transform_objectives_regex_to_program(stage_reqs)
         _emit(
             "stage_program",
             stage,
