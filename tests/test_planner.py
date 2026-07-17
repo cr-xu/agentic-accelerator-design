@@ -17,6 +17,7 @@ from agentic_accelerator_design.models import (
 from agentic_accelerator_design.planner import (
     _extract_json,
     check_lattice_against_constraints,
+    check_lattice_against_physics,
     derive_lattice_constraints,
     design_lattice,
     design_lattice_with_constraint_retry,
@@ -253,6 +254,179 @@ def test_user_prompt_omits_periodic_block_for_transport_requests():
 
     user_msg = captured["messages"][1]["content"]
     assert "PERIODIC MODE" not in user_msg
+
+
+# ---------------------------------------------------------------------------
+# A1: physics-sanity checker (check_lattice_against_physics)
+# ---------------------------------------------------------------------------
+
+
+def _lattice_from_kinds(*kinds_and_angles: tuple[str, float] | str) -> LatticeDesign:
+    """Build a minimal LatticeDesign from a shorthand list. Each entry is
+    either a kind string (drift/quadrupole/dipole) that uses safe defaults,
+    or a (kind, bend_angle_rad) tuple for dipoles.
+
+    Emits one element per entry with unique names so the lattice validates."""
+    from agentic_accelerator_design.models import Dipole, Drift, Quadrupole
+
+    elements = []
+    for i, entry in enumerate(kinds_and_angles):
+        if isinstance(entry, tuple):
+            kind, angle = entry
+        else:
+            kind, angle = entry, None
+        name = f"{kind[:2].upper()}{i}"
+        if kind == "drift":
+            elements.append(Drift(name=name, length_m=1.0))
+        elif kind == "quadrupole":
+            elements.append(
+                Quadrupole(name=name, length_m=0.3, k1_1_per_m2=1.0)
+            )
+        elif kind == "dipole":
+            elements.append(
+                Dipole(
+                    name=name,
+                    length_m=1.0,
+                    bend_angle_rad=angle if angle is not None else 0.01,
+                )
+            )
+    return LatticeDesign(name="physics_test", elements=elements)
+
+
+def _reqs_with_goal(goal: str, objectives=None, periodic: bool = False):
+    """Build a ParsedRequirements with the given goal + optional
+    periodic-incoming so the physics checker sees the right context."""
+    from agentic_accelerator_design.models import PeriodicSolution
+
+    incoming = (
+        PeriodicSolution(particle="electron", energy_eV=1.0e9)
+        if periodic
+        else BeamDescription(
+            beam=BeamInput(
+                particle="electron",
+                energy_eV=1.0e9,
+                twiss_x=TwissPlane(beta_m=5.0),
+                twiss_y=TwissPlane(beta_m=5.0),
+                emittance_x_normalized_m_rad=1e-6,
+                emittance_y_normalized_m_rad=1e-6,
+            )
+        )
+    )
+    return ParsedRequirements(
+        goal=goal,
+        incoming=incoming,
+        objectives=objectives or [],
+        notes=NotesBundle(),
+    )
+
+
+def test_physics_check_flags_chromaticity_goal_without_dipole():
+    """A goal that names chromaticity correction on a dipole-free lattice
+    is a topology bug the LLM emitted — sextupole kicks scale with η_x
+    which is zero everywhere without a bend. The check must catch it and
+    tell the LLM to add a Dipole."""
+    lattice = _lattice_from_kinds("quadrupole", "drift", "quadrupole")
+    reqs = _reqs_with_goal("correct chromaticity to zero")
+    violations = check_lattice_against_physics(lattice, reqs)
+    assert len(violations) == 1
+    assert "dispersion" in violations[0].lower()
+    assert "no dipole" in violations[0].lower()
+    assert "chromaticity" in violations[0].lower()
+
+
+def test_physics_check_flags_r16_objective_without_dipole():
+    """Same rule via a different keyword — momentum-resolution / R_16
+    objectives also need dispersion, so require a Dipole."""
+    lattice = _lattice_from_kinds("quadrupole", "quadrupole")
+    reqs = _reqs_with_goal(
+        "maximize momentum resolution at a spectrometer screen",
+        objectives=["minimize |R_16| / sigma_x at the exit"],
+    )
+    violations = check_lattice_against_physics(lattice, reqs)
+    assert any("no dipole" in v.lower() for v in violations)
+
+
+def test_physics_check_ignores_dispersion_free_goals():
+    """Goals that don't require dispersion (Twiss matching, β minimization,
+    plain beam transport) must NOT trip the check — false positives here
+    poison the retry loop."""
+    lattice = _lattice_from_kinds("quadrupole", "drift", "quadrupole")
+    reqs = _reqs_with_goal("match beta_x to 3 m")
+    assert check_lattice_against_physics(lattice, reqs) == []
+
+
+def test_physics_check_flags_chicane_goal_with_too_few_dipoles():
+    """A chicane / bunch-compression goal requires 4 dipoles; the checker
+    must catch a design with fewer and tell the LLM the count."""
+    lattice = _lattice_from_kinds(
+        ("dipole", 0.01), "drift", ("dipole", -0.01)
+    )  # only 2 dipoles
+    reqs = _reqs_with_goal("compress the bunch with a chicane, target R_56 = 0.01 m")
+    violations = check_lattice_against_physics(lattice, reqs)
+    assert any(
+        "chicane" in v.lower() and "4 dipoles" in v.lower()
+        for v in violations
+    )
+
+
+def test_physics_check_flags_achromat_goal_with_no_dipoles():
+    """Achromats need ≥2 dipoles arranged symmetrically; zero dipoles for
+    an achromat request is a hard failure the LLM needs to fix."""
+    lattice = _lattice_from_kinds("quadrupole", "drift", "quadrupole")
+    reqs = _reqs_with_goal("design a double-bend achromat cell")
+    violations = check_lattice_against_physics(lattice, reqs)
+    assert any("achromat" in v.lower() for v in violations)
+
+
+def test_physics_check_flags_ring_goal_periodic_but_zero_dipoles():
+    """A periodic request whose goal explicitly names a ring geometry MUST
+    have dipoles or the geometry can't close. Zero dipoles → hard fail."""
+    lattice = _lattice_from_kinds("quadrupole", "drift", "quadrupole")
+    reqs = _reqs_with_goal(
+        "design a 12-cell storage ring cell at 3 GeV", periodic=True
+    )
+    violations = check_lattice_against_physics(lattice, reqs)
+    assert any("ring" in v.lower() and "no dipoles" in v.lower() for v in violations)
+
+
+def test_physics_check_flags_ring_goal_periodic_but_bend_sum_negligible():
+    """A periodic ring lattice whose dipoles sum to essentially zero total
+    bend (e.g. LLM emitted 1 dipole with angle 0.0001 rad) cannot close as
+    a ring. Elegant's matched=1 would fail; catch it here."""
+    lattice = _lattice_from_kinds(
+        "quadrupole", ("dipole", 0.0001), "quadrupole"
+    )
+    reqs = _reqs_with_goal(
+        "design a storage ring at 3 GeV", periodic=True
+    )
+    violations = check_lattice_against_physics(lattice, reqs)
+    assert any("2π/N" in v or "close" in v.lower() for v in violations)
+
+
+def test_physics_check_lets_valid_ring_pass():
+    """A ring lattice whose bend angles sum to a reasonable 2π/N must NOT
+    trip the closure check. 4 dipoles of 0.5 rad each sum to 2 rad — well
+    within a plausible N."""
+    lattice = _lattice_from_kinds(
+        ("dipole", 0.5), ("dipole", 0.5), ("dipole", 0.5), ("dipole", 0.5)
+    )
+    reqs = _reqs_with_goal(
+        "design a 4-BA cell of a 3-cell storage ring", periodic=True
+    )
+    violations = check_lattice_against_physics(lattice, reqs)
+    assert violations == []
+
+
+def test_physics_check_periodic_transport_cell_without_ring_keyword_allowed():
+    """A periodic request WITHOUT ring vocabulary in the goal (e.g. a
+    repeating FODO matching cell that never has to close a ring) can
+    legitimately have zero dipoles — the checker must not fire."""
+    lattice = _lattice_from_kinds("quadrupole", "drift", "quadrupole", "drift")
+    reqs = _reqs_with_goal(
+        "design a repeating FODO transport cell for matched Twiss",
+        periodic=True,
+    )
+    assert check_lattice_against_physics(lattice, reqs) == []
 
 
 def test_extract_lattice_constraints_picks_up_exact_count_phrasings():

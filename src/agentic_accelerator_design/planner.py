@@ -408,6 +408,140 @@ def check_lattice_against_constraints(
     return violations
 
 
+# Regex heuristics for the physics-sanity checker. Goal / objectives text
+# gets lowercased before matching. These are intentionally NOT exhaustive
+# — the physics checker's job is to catch obvious contradictions between
+# what the goal asks for and what the emitted lattice can provide, not to
+# replace the LLM's own physics reasoning. False positives here poison
+# the retry loop, so keep the patterns tight and only match when a physics
+# quantity is unambiguously named.
+_DISPERSION_KEYWORDS = re.compile(
+    r"\b(chromatic(?:ity)?|dispersion|eta[_\s]?x|momentum[\s-]?resolution|"
+    r"r[_\s]?16|r[_\s]?56|bunch[\s-]?compress|chirp|spectrometer)\b",
+    re.IGNORECASE,
+)
+_CHICANE_KEYWORDS = re.compile(
+    r"\b(chicane|bunch[\s-]?compress|four[\s-]bend|r[_\s]?56)\b", re.IGNORECASE
+)
+_ACHROMAT_KEYWORDS = re.compile(
+    r"\b(achromat(?:ic)?|dispersion[\s-]cancel|double[\s-]bend|triple[\s-]bend|"
+    r"[0-9]+[\s-]?ba[\s-]?cell|[0-9]+[\s-]bend[\s-]?achromat)\b",
+    re.IGNORECASE,
+)
+_RING_KEYWORDS = re.compile(
+    r"\b(ring|storage[\s-]?ring|synchrotron|booster|damping[\s-]?ring)\b",
+    re.IGNORECASE,
+)
+
+
+def check_lattice_against_physics(
+    lattice: LatticeDesign, requirements: ParsedRequirements
+) -> list[str]:
+    """Physics-sanity checks between what the goal / objectives ask for and
+    what the emitted lattice can actually provide. Companion to
+    :func:`check_lattice_against_constraints` — that one catches
+    user-specified structural constraints (counts, forbidden kinds);
+    this one catches physics contradictions the LLM's topology missed.
+
+    Each violation is a natural-language string the retry loop feeds back
+    to the planner as a synthetic prior-attempt reason, so wording should
+    tell the LLM WHY the check fired and WHAT topology change would fix it.
+
+    Deliberately conservative: only fires when the goal / objectives text
+    UNAMBIGUOUSLY names a physics quantity that requires a specific element
+    class. A goal that says "match beta" doesn't trip any check here; a
+    goal that says "correct chromaticity" trips the dispersion check
+    because chromaticity correction requires a sextupole at nonzero η_x,
+    which requires a dipole upstream.
+    """
+    violations: list[str] = []
+    counts: dict[str, int] = {}
+    for el in lattice.elements:
+        counts[el.kind] = counts.get(el.kind, 0) + 1
+    n_dipoles = counts.get("dipole", 0)
+
+    goal_text = requirements.goal or ""
+    objectives_text = " ".join(requirements.objectives or [])
+    all_text = f"{goal_text}\n{objectives_text}"
+
+    # (1) Dispersion-needing physics requires ≥1 dipole. Every downstream
+    # quantity here (chromaticity, momentum resolution, R_16 spectrometry,
+    # R_56 compression) needs nonzero η_x, which only exists downstream of
+    # a bend. A sextupole in a drift-only lattice has k2 dropped from the
+    # BO variable set with a warning — the run wastes evaluations before
+    # anyone notices the topology can't achieve the goal.
+    if n_dipoles == 0:
+        m = _DISPERSION_KEYWORDS.search(all_text)
+        if m is not None:
+            violations.append(
+                f"goal / objectives mention {m.group(0)!r}, which requires "
+                "non-zero horizontal dispersion η_x — but the emitted lattice "
+                "has NO Dipole elements, so η_x stays zero everywhere and the "
+                "requested physics can't work. Add at least one Dipole upstream "
+                "of the section where the objective is scored."
+            )
+
+    # (2) Chicane goals need ≥4 dipoles (alternating +θ, −θ, −θ, +θ). A
+    # single dipole cannot compress a bunch; the compression comes from the
+    # R_56 accumulated across the whole four-bend structure.
+    if _CHICANE_KEYWORDS.search(all_text) and n_dipoles < 4:
+        violations.append(
+            "goal / objectives name a chicane / bunch-compression topology, "
+            "which requires 4 dipoles in an alternating (+θ, −θ, −θ, +θ) "
+            f"layout separated by drifts — emitted lattice has only {n_dipoles} "
+            "dipole(s). Add dipoles to complete the four-bend structure."
+        )
+
+    # (3) Achromat goals need ≥2 dipoles for dispersion cancellation. Fewer
+    # than 2 dipoles cannot cancel dispersion (a single bend generates it;
+    # you need a second symmetric bend to close η_x back to zero).
+    if _ACHROMAT_KEYWORDS.search(all_text) and n_dipoles < 2:
+        violations.append(
+            "goal / objectives name an achromat / dispersion-cancellation "
+            "topology, which requires ≥2 dipoles arranged symmetrically to "
+            f"cancel η_x at the section exit — emitted lattice has only "
+            f"{n_dipoles} dipole(s). Add dipoles to complete the achromatic "
+            "structure."
+        )
+
+    # (4) Ring goals (periodic incoming + explicit ring keyword) need ≥1
+    # dipole for the geometry to close as a real ring. A periodic transport
+    # line without ring-vocabulary in the goal (e.g. a repeating FODO
+    # matching section) can legitimately have zero dipoles, so we only
+    # trip this check when BOTH signals are present.
+    if is_periodic_run(requirements) and _RING_KEYWORDS.search(all_text):
+        if n_dipoles == 0:
+            violations.append(
+                "request is periodic AND the goal names a ring topology, but "
+                "the emitted lattice has NO dipoles — a real ring must bend "
+                "the beam around a closed geometry. Add dipoles whose bend "
+                "angles sum to 2π (full ring) or 2π/N (single cell of an "
+                "N-cell ring)."
+            )
+        else:
+            total_bend = sum(
+                float(el.bend_angle_rad or 0.0)
+                for el in lattice.elements
+                if el.kind == "dipole"
+            )
+            # Tolerance: 5% of the smallest reasonable cell (2π/50 ≈ 0.126 rad).
+            # Below that, we can't distinguish "user meant a 50-cell ring" from
+            # "user's angles happen to be small and non-closing" — err toward
+            # not tripping.
+            tol = 0.05 * (2 * 3.141592653589793 / 50)
+            if total_bend < tol:
+                violations.append(
+                    "request is periodic AND the goal names a ring topology, "
+                    f"but the emitted lattice's dipoles sum to only "
+                    f"{total_bend:.4g} rad of bend — nowhere close to 2π/N for "
+                    "any reasonable N. Elegant's matched=1 solver will fail "
+                    "to close. Adjust dipole bend angles so the sum equals "
+                    "2π (full ring) or 2π/N for the cell count the goal names."
+                )
+
+    return violations
+
+
 MAX_VALIDATION_RETRIES = 3
 
 
@@ -466,6 +600,23 @@ def _synthetic_attempt_for_validation_error(
     )
 
 
+def _combined_violations(
+    lattice: LatticeDesign,
+    requirements: ParsedRequirements,
+    constraints: dict,
+) -> list[str]:
+    """Merge user-constraint and physics-sanity violations into one list.
+
+    Constraint violations first (the user's explicit "exactly two quads"
+    is more load-bearing than an inferred physics rule), physics second.
+    An empty list means the lattice is BOTH structurally compliant AND
+    physically able to reach the goal.
+    """
+    return check_lattice_against_constraints(
+        lattice, constraints
+    ) + check_lattice_against_physics(lattice, requirements)
+
+
 def design_lattice_with_constraint_retry(
     requirements: ParsedRequirements,
     config: LLMRuntimeConfig,
@@ -473,8 +624,17 @@ def design_lattice_with_constraint_retry(
     prior_attempts: list[RetryAttempt] | None = None,
     max_constraint_retries: int = 2,
 ) -> tuple[LatticeDesign, list[str]]:
-    """Design a lattice, re-calling the planner up to N times on constraint violations.
+    """Design a lattice, re-calling the planner up to N times on constraint
+    violations OR physics-sanity violations.
 
+    Two-tier validation loop:
+      1. User-specified structural constraints (exact counts, forbidden
+         kinds, allowed_kinds) from :func:`check_lattice_against_constraints`.
+      2. Physics-sanity checks (dispersion needed → dipole required, ring
+         goal → bend closure, etc.) from :func:`check_lattice_against_physics`.
+
+    Both classes share the same retry budget — the LLM sees violations from
+    either source as a unified failure reason and produces a new lattice.
     Returns (final_lattice, remaining_violations) so the caller can decide
     whether to proceed and warn or abort when violations persist.
     """
@@ -484,7 +644,7 @@ def design_lattice_with_constraint_retry(
     design, attempts = _design_lattice_handling_validation(
         requirements, config, completion_client, attempts
     )
-    violations = check_lattice_against_constraints(design, constraints)
+    violations = _combined_violations(design, requirements, constraints)
     if not violations:
         return design, []
 
@@ -494,13 +654,16 @@ def design_lattice_with_constraint_retry(
             lattice=design,
             sim_status="ok",
             verdict_reason=(
-                "Lattice violates the user's hard structural constraints: "
+                "Lattice violates the user's hard structural constraints "
+                "OR the physics required by the stated goal: "
                 + "; ".join(violations)
-                + ". Produce a NEW lattice that exactly satisfies these counts/kinds. "
-                "Constraints derived from the constraints / available_elements "
-                "lists are NOT optional even if you think they reduce design "
-                "quality — comply first, the verdict LLM judges feasibility "
-                "afterward."
+                + ". Produce a NEW lattice that resolves EVERY violation "
+                "above. Structural constraints (exact counts / forbidden "
+                "kinds / allowed kinds) are NOT optional — comply first. "
+                "Physics violations mean the topology can't reach the goal "
+                "as emitted — add or remove elements as directed (e.g. "
+                "if the goal needs dispersion, add a Dipole; if ring closure "
+                "fails, adjust bend angles to sum correctly)."
             ),
             verdict_confidence="high",
         )
@@ -508,7 +671,7 @@ def design_lattice_with_constraint_retry(
         design, attempts = _design_lattice_handling_validation(
             requirements, config, completion_client, attempts
         )
-        violations = check_lattice_against_constraints(design, constraints)
+        violations = _combined_violations(design, requirements, constraints)
         if not violations:
             return design, []
     return design, violations
