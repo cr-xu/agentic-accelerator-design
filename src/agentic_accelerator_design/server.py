@@ -6,6 +6,7 @@ import asyncio
 import datetime as _dt
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -87,12 +88,15 @@ from .run_config import (
     get_current_mode,
     load_run_config_from_env,
     max_budget,
+    max_plan_redesigns,
     max_stage_retries,
     set_current_mode,
 )
 from .simulation import augment_lattice_units, simulate_design
 from .simulation_backends import get_backend
 from .verification import compute_verification, plan_verification
+
+logger = logging.getLogger(__name__)
 
 _FRIENDLY_LABELS = {
     "goal": "Goal",
@@ -187,6 +191,17 @@ class Run:
         self.stage_plan: StagePlan | None = None
         self.stage_results: list[StageResult] = []
         self.stage_ids: list[str] = []
+        # A2b outer-loop state. When the orchestrator emits
+        # stage_redesign_requested (judge voted next_action=redesign_topology
+        # on some stage), the server-side handler captures the failing
+        # lattice + judge reason here so _run_post_confirm's outer while
+        # loop can hand them to the planner as a synthetic RetryAttempt
+        # and re-run the stages. The counter caps the loop at
+        # max_plan_redesigns(config) so an over-eager judge can't spin.
+        self.plan_redesign_count: int = 0
+        self.pending_redesign_reason: str | None = None
+        self.pending_redesign_failing_lattice: LatticeDesign | None = None
+        self.pending_redesign_stage_id: str | None = None
         self.budget_event = threading.Event()
         self.budget_value: int | None = None
         self.tuned_lattice: LatticeDesign | None = None
@@ -644,6 +659,14 @@ def _run_post_confirm(run: Run) -> None:
     explicit-prefill path (user or fast-path supplied requirements) and
     the hpc-mode auto-confirm path (LLM parsed, mode is autonomous so we
     don't wait for a human Confirm click).
+
+    A2b outer redesign loop: after ``_stages_step`` finishes, if the
+    orchestrator captured a ``stage_redesign_requested`` vote on
+    ``run.pending_redesign_reason`` AND we're still under the run mode's
+    ``max_plan_redesigns`` cap, re-invoke the planner with the failing
+    lattice as a synthetic ``RetryAttempt`` and re-run the stages. This
+    lets the judge escape a wrong-topology situation without the run
+    ending in a suboptimal lattice.
     """
     if not _guard_incoming_beam(run):
         return
@@ -652,7 +675,173 @@ def _run_post_confirm(run: Run) -> None:
         _apply_user_objectives(run)
         if _budget_step(run):
             _stages_step(run)
+            # Outer redesign loop. Each iteration consumes a pending
+            # redesign vote (if any), asks the planner for a fresh
+            # topology, resets the mid-pipeline state, and re-runs
+            # stages. The cap-check lives inside _consume_pending_redesign
+            # so a single well-placed exit condition governs the loop.
+            while _consume_pending_redesign(run):
+                _stages_step(run)
     _report_step(run)
+
+
+def _consume_pending_redesign(run: Run) -> bool:
+    """When the last ``_stages_step`` pass captured a redesign vote,
+    invoke the planner with a synthetic RetryAttempt built from the
+    failing lattice + judge's reason, reset the stage-scoped state, and
+    return True so the caller re-invokes ``_stages_step``. Returns
+    False when there's no pending vote or the cap has been reached.
+
+    Cap behavior: ``max_plan_redesigns(run.config)`` is the ceiling on
+    how many redesigns a single run can trigger. Test mode is 0
+    (deterministic single-lattice runs); dev/hpc allow up to 2.
+    Hitting the cap clears the pending fields (so a subsequent stages
+    pass would see them as absent) and logs at INFO — the run still
+    completes with the last stages result rather than aborting.
+
+    Redesign flow when triggered:
+      1. Build ``RetryAttempt`` — the planner treats it the same as a
+         validation-error retry, but ``verdict_reason`` carries the
+         stage judge's physics-informed critique so the LLM knows WHY
+         the topology was wrong.
+      2. Re-invoke ``design_lattice_with_constraint_retry`` with the
+         appended attempt in ``run.retry_history``; on planner failure
+         we log at WARNING and return False (accepting the current
+         lattice — same shape as any planner failure during the
+         initial ``_design_loop``).
+      3. Reset the stage-scoped state so ``_stages_step`` reruns
+         cleanly: ``simulation_result``, ``optimization_problem``,
+         ``stage_plan / stage_results / stage_ids``, ``tuned_lattice /
+         tuned_simulation``, ``objective_program``, ``chromaticity``.
+         ``confirmed_requirements`` and ``typed_objectives`` stay
+         (topology changed, but the goal and its typed decomposition
+         didn't) so ``_populate_typed_objectives`` doesn't need to
+         re-fire.
+      4. Re-simulate + re-derive the whole-run problem on the new
+         lattice so the next ``_stages_step`` has a fresh coverage
+         sample and a fresh derived VOCS.
+    """
+    if run.pending_redesign_reason is None:
+        return False
+    cap = max_plan_redesigns(run.config)
+    if run.plan_redesign_count >= cap:
+        logger.info(
+            "plan-redesign cap (%d) reached on run %s; accepting last stages "
+            "result instead of triggering another redesign (reason was: %s)",
+            cap,
+            run.run_id,
+            run.pending_redesign_reason[:200],
+        )
+        # Clear pending so a re-invoked _stages_step doesn't see a stale
+        # vote. Note that plan_redesign_count is NOT reset — the run's
+        # remaining budget for redesigns is exhausted.
+        run.pending_redesign_reason = None
+        run.pending_redesign_failing_lattice = None
+        run.pending_redesign_stage_id = None
+        return False
+
+    reason = run.pending_redesign_reason
+    failing = run.pending_redesign_failing_lattice or run.lattice_design
+    stage_id = run.pending_redesign_stage_id
+    if failing is None or run.confirmed_requirements is None:
+        # Defensive: no lattice to hand the planner. Clear pending and
+        # bail — same "just report what we have" shape as cap-hit.
+        run.pending_redesign_reason = None
+        run.pending_redesign_failing_lattice = None
+        run.pending_redesign_stage_id = None
+        return False
+
+    attempt_index = len(run.retry_history) + 1
+    run.retry_history.append(
+        RetryAttempt(
+            attempt_index=attempt_index,
+            lattice=failing,
+            sim_status="ok",  # the failing lattice DID simulate — the judge just wants a different topology
+            verdict_reason=(
+                f"Stage {stage_id!r} judge voted redesign_topology: {reason}"
+            )[:800],
+            verdict_confidence="high",
+            was_feasible=False,
+            sparse_best_loss=None,
+        )
+    )
+    run.push(
+        "plan_redesigning",
+        {
+            "redesign_index": run.plan_redesign_count + 1,
+            "max_redesigns": cap,
+            "reason": reason,
+            "stage_id": stage_id,
+        },
+    )
+    # Clear pending BEFORE re-planning so a planner exception falls
+    # through to the same "no redesign happened" shape as an empty vote.
+    run.pending_redesign_reason = None
+    run.pending_redesign_failing_lattice = None
+    run.pending_redesign_stage_id = None
+
+    try:
+        new_design = _replan_after_redesign_request(run)
+    except Exception as exc:
+        logger.warning(
+            "plan-redesign re-invocation of planner failed on run %s (%s); "
+            "keeping current lattice",
+            run.run_id,
+            exc,
+        )
+        return False
+
+    # Reset stage-scoped state. Preserved: confirmed_requirements,
+    # typed_objectives, objective_program (LLM-authored, derived from
+    # requirements not lattice), retry_history (accumulates across
+    # redesigns), user_variables (an explicit override the caller
+    # asserted).
+    run.lattice_design = new_design
+    run.simulation_result = None
+    run.optimization_problem = None
+    run.stage_plan = None
+    run.stage_results = []
+    run.stage_ids = []
+    run.tuned_lattice = None
+    run.tuned_simulation = None
+    run.chromaticity = None
+    run.tuned_chromaticity = None
+    run.optimization_result = None
+    run.plan_redesign_count += 1
+
+    # Persist + emit the fresh lattice under the standard step-planner
+    # "done" frame so the frontend rerenders sec-planner with the new
+    # design (physicists reviewing the run will see BOTH lattices — the
+    # planner section always shows the most-recent one; the earlier
+    # attempts live in run.retry_history and are surfaced by the
+    # per-attempt panel).
+    _save_artifact(run, "lattice.json", new_design.model_dump(mode="json"))
+    run.push("lattice_design", new_design.model_dump(mode="json"))
+    _simulation_step(run)
+    # _stages_step re-derives OptimizationProblem from lattice_design +
+    # user_variables, so we don't need to preserve the old one.
+    return True
+
+
+def _replan_after_redesign_request(run: Run) -> LatticeDesign:
+    """Invoke the LLM planner with ``run.retry_history`` (already
+    augmented with a synthetic RetryAttempt describing the redesign
+    request) and return the fresh LatticeDesign. Isolated in its own
+    helper so unit tests can stub it and drive _consume_pending_redesign
+    end-to-end without hitting a real LLM. Applies the same
+    augment-units pass ``_design_step`` does so downstream code
+    (physics-derivations, VOCS bounds) sees a consistent lattice.
+    """
+    assert run.confirmed_requirements is not None
+    config = resolve_report_llm_config()
+    design, _violations = design_lattice_with_constraint_retry(
+        run.confirmed_requirements,
+        config,
+        prior_attempts=list(run.retry_history),
+    )
+    return augment_lattice_units(
+        beam_for_pipeline(run.confirmed_requirements), design
+    )
 
 
 def _run_pipeline(run: Run, prefilled: ParsedRequirements | None) -> None:
@@ -2114,6 +2303,31 @@ def _stages_step(run: Run) -> None:
             # event to update the accordion pill and reset per-iter
             # buffers.
             run.push("stage_retry_attempting", event)
+        elif kind == "stage_redesign_requested":
+            # A2b: judge voted next_action=redesign_topology on this
+            # stage. The orchestrator's retry loop still ACCEPTS the
+            # current attempt (so downstream stages have something to
+            # work with if we run out of redesign budget), but bubbles
+            # the vote up here so _run_post_confirm's outer loop can
+            # re-invoke the planner with the failing lattice + judge
+            # reason and re-run stages on a fresh topology. Only the
+            # FIRST stage to vote redesign in a given _stages_step pass
+            # wins — later stages voting the same way would clobber the
+            # first stage's failing_lattice with a further-downstream
+            # (potentially tuned-by-frozen-values) lattice that's less
+            # informative for the planner.
+            if run.pending_redesign_reason is None:
+                run.pending_redesign_reason = payload.get("reason") or (
+                    "stage judge requested a topology redesign but did not "
+                    "supply a reason"
+                )
+                failing = payload.get("failing_lattice")
+                if failing is not None:
+                    run.pending_redesign_failing_lattice = (
+                        LatticeDesign.model_validate(failing)
+                    )
+                run.pending_redesign_stage_id = stage_id
+            run.push("stage_redesign_requested", event)
 
     # Step-5 gate: skip the LLM judge on the fast path (both lattice and
     # beam files supplied — invariant "fast path never calls LLM"). Off
