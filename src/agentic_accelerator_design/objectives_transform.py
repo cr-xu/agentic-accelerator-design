@@ -334,19 +334,29 @@ class ObjectiveProgram:
 def compile_objective_program(
     program: ObjectiveProgram,
 ) -> Callable[[Any], dict[str, float] | None]:
-    """Compile the program's source once and return the ``objective(sim_output)``
-    callable. Raises ``SyntaxError`` if the source doesn't parse, ``ValueError``
-    if it doesn't define a callable named ``objective``."""
-    namespace: dict[str, Any] = {}
-    code = compile(program.source, f"<objective:{program.name}>", "exec")
-    exec(code, namespace)
-    fn = namespace.get("objective")
-    if fn is None or not callable(fn):
-        raise ValueError(
-            f"ObjectiveProgram {program.name!r} source did not define a "
-            "callable named `objective`"
-        )
-    return fn
+    """Compile the program's source in the H1 sandbox and return the
+    ``objective(sim_output)`` callable.
+
+    The sandbox (see :mod:`.objective_sandbox`) enforces:
+      * Static AST validation — non-allowlisted imports, forbidden
+        builtins (``exec`` / ``open`` / ``__import__`` / ...), and
+        dunder attribute access all get rejected at compile time.
+      * Runtime namespace restriction — the compiled function runs
+        with a curated ``__builtins__`` dict that omits I/O helpers
+        and installs a restricted ``__import__``.
+
+    Raises:
+      * :class:`SandboxViolationError` when the AST layer flags any
+        violation. The message lists every violation so a downstream
+        retry loop can hand the LLM one consolidated fix list.
+      * :class:`SyntaxError` (via ``SandboxViolationError`` wrapping)
+        when the source doesn't parse.
+      * :class:`ValueError` when the source parses but doesn't define
+        a top-level callable named ``objective``.
+    """
+    from .objective_sandbox import compile_sandboxed
+
+    return compile_sandboxed(program.source, program.name)
 
 
 def run_objective_program(
