@@ -23,6 +23,15 @@ logger = logging.getLogger(__name__)
 RUN_MODE_ENV_VAR = "AAD_RUN_MODE"
 DEFAULT_RUN_MODE = "dev"
 
+# F1a: execution-backend selector (where simulate() runs — local in-process
+# vs a remote HPC endpoint). See plan/ExecutionBackend.md. Today only
+# "local" is registered; future backends (globus, slurm) plug in via the
+# execution package's register_backend on import. Unknown values fall back
+# to "local" with a warning at run-config load time so a typo doesn't
+# crash the pipeline mid-run.
+EXECUTION_BACKEND_ENV_VAR = "AAD_EXECUTION_BACKEND"
+DEFAULT_EXECUTION_BACKEND = "local"
+
 RunMode = Literal["test", "dev", "hpc"]
 
 # ``prod`` accepted as a back-compat alias for ``hpc`` (renamed in the UI
@@ -45,6 +54,11 @@ class RunConfig:
 
     mode: RunMode = DEFAULT_RUN_MODE
     verify_override: bool | None = None
+    # F1a: which registered ExecutionBackend to dispatch simulate() calls
+    # through. "local" is the default and always available; other
+    # values must match a name registered by an execution.* module
+    # (globus, slurm, ...). See plan/ExecutionBackend.md.
+    execution_backend: str = DEFAULT_EXECUTION_BACKEND
 
     def __post_init__(self) -> None:
         # Canonicalise legacy 'prod' → 'hpc'. Dataclass is frozen so we
@@ -99,11 +113,20 @@ def _canonicalize_mode(raw: str) -> RunMode | None:
 
 def load_run_config_from_env() -> RunConfig:
     """Build a RunConfig from the runtime override (if set) or AAD_RUN_MODE;
-    fall back to dev on missing or bad values."""
+    fall back to dev on missing or bad values.
+
+    Also resolves ``AAD_EXECUTION_BACKEND`` (default ``"local"``).
+    Unknown execution-backend names warn and fall back to ``"local"`` so
+    a typo in production config doesn't crash the pipeline at first
+    simulate call.
+    """
     if _current_mode is not None:
-        return RunConfig(mode=_current_mode)
+        return RunConfig(
+            mode=_current_mode, execution_backend=_load_execution_backend()
+        )
     raw = os.environ.get(RUN_MODE_ENV_VAR, "")
     canon = _canonicalize_mode(raw)
+    execution_backend = _load_execution_backend()
     if canon is None:
         if raw.strip():
             logger.warning(
@@ -113,8 +136,36 @@ def load_run_config_from_env() -> RunConfig:
                 sorted(_VALID_MODES),
                 DEFAULT_RUN_MODE,
             )
-        return RunConfig(mode=DEFAULT_RUN_MODE)
-    return RunConfig(mode=canon)
+        return RunConfig(
+            mode=DEFAULT_RUN_MODE, execution_backend=execution_backend
+        )
+    return RunConfig(mode=canon, execution_backend=execution_backend)
+
+
+def _load_execution_backend() -> str:
+    """Resolve AAD_EXECUTION_BACKEND against the currently-registered
+    ExecutionBackend names. Falls back to "local" with a warning on
+    unknown values so the run keeps working — the safe default is the
+    one that requires no external service to be reachable.
+    """
+    raw = os.environ.get(EXECUTION_BACKEND_ENV_VAR, "").strip()
+    if not raw:
+        return DEFAULT_EXECUTION_BACKEND
+    # Lazy import to avoid a hard dep on the execution package at module
+    # load time (keeps run_config cheap to import from test fixtures).
+    from .execution import registered_execution_backend_names
+
+    known = set(registered_execution_backend_names())
+    if raw not in known:
+        logger.warning(
+            "%s=%r is not one of %s; falling back to %r",
+            EXECUTION_BACKEND_ENV_VAR,
+            raw,
+            sorted(known),
+            DEFAULT_EXECUTION_BACKEND,
+        )
+        return DEFAULT_EXECUTION_BACKEND
+    return raw
 
 
 def should_verify(config: RunConfig) -> bool:

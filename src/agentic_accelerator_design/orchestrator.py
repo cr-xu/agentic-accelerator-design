@@ -248,6 +248,7 @@ def run_stage_plan(
     backend: str = "cheetah",
     matched: bool = False,
     coverage_sample: SimulationOutput | None = None,
+    executor: object = None,
 ) -> list[StageResult]:
     """Sequentially drive each ``StageSpec``, feeding tuned lattices forward.
 
@@ -448,6 +449,7 @@ def run_stage_plan(
                 num_particles=num_particles,
                 backend=backend,
                 matched=matched,
+                executor=executor,
             )
 
             if opt_result.status == "failed":

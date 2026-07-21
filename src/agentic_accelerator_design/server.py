@@ -1144,14 +1144,25 @@ def _guard_incoming_beam(run: Run) -> bool:
 
 
 def _backend_kwargs_for_run(run: Run) -> dict[str, object]:
-    """Backend + matched kwargs for simulate_design / run_optimization /
-    run_stage_plan on this run. Periodic runs route to Elegant with
-    matched=1 (Cheetah has no periodic solver — see plan/BackendChoice.md);
-    every other run keeps the pre-B2 default of Cheetah + transport."""
+    """Backend + matched + executor kwargs for simulate_design /
+    run_optimization / run_stage_plan on this run.
+
+    Periodic runs route to Elegant with matched=1 (Cheetah has no
+    periodic solver — see plan/BackendChoice.md); every other run keeps
+    the pre-B2 default of Cheetah + transport.
+
+    ``executor`` (F1a) is the :class:`~agentic_accelerator_design.execution.ExecutionBackend`
+    selected by :class:`RunConfig.execution_backend` — "local"
+    (in-process, default) today, "globus" / "slurm" later. Resolved via
+    :func:`get_execution_backend` so an invalid config value would surface
+    here rather than mid-BO-iteration."""
     assert run.confirmed_requirements is not None
+    from .execution import get_execution_backend
+
+    executor = get_execution_backend(run.config.execution_backend)
     if is_periodic_run(run.confirmed_requirements):
-        return {"backend": "elegant", "matched": True}
-    return {"backend": "cheetah", "matched": False}
+        return {"backend": "elegant", "matched": True, "executor": executor}
+    return {"backend": "cheetah", "matched": False, "executor": executor}
 
 
 def _requirements_from_beam_file(run: Run) -> ParsedRequirements | None:

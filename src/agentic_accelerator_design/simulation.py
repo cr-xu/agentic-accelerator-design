@@ -177,6 +177,7 @@ def simulate_design(
     num_particles: int = DEFAULT_NUM_PARTICLES,
     backend: str = "cheetah",
     matched: bool = False,
+    executor: object = None,
 ) -> SimulationResult:
     """Track BeamInput through LatticeDesign using the named simulation backend.
 
@@ -184,6 +185,14 @@ def simulate_design(
     Elegant backend supports it today — Cheetah has no closed-orbit
     finder and will raise ``NotImplementedError``. See
     ``plan/BackendChoice.md`` for the transport-vs-ring policy.
+
+    ``executor`` selects WHERE the simulation runs — an
+    :class:`~agentic_accelerator_design.execution.ExecutionBackend`
+    (default: ``LocalExecutionBackend``, in-process). See
+    ``plan/ExecutionBackend.md`` for the two-axis (simulator × executor)
+    taxonomy. ``object`` in the type hint rather than the concrete
+    Protocol to keep this module import-cheap; the executor layer imports
+    lazily inside ``simulate_design_full``.
 
     Returns the flat SimulationResult so today's downstream consumers
     (reporter, verification, artifact writer) keep working unchanged.
@@ -197,6 +206,7 @@ def simulate_design(
         num_particles=num_particles,
         backend=backend,
         matched=matched,
+        executor=executor,
     ).result
 
 
@@ -208,6 +218,7 @@ def simulate_design_full(
     num_particles: int = DEFAULT_NUM_PARTICLES,
     backend: str = "cheetah",
     matched: bool = False,
+    executor: object = None,
 ):
     """Track BeamInput through LatticeDesign and return the backend-native
     SimulationOutput subclass.
@@ -217,14 +228,23 @@ def simulate_design_full(
     Cheetah backend raises ``NotImplementedError`` for matched=True
     because it has no closed-orbit / matched-Twiss solver.
 
+    ``executor`` selects the ExecutionBackend (default: LocalExecutionBackend
+    from the ``execution`` package). See ``plan/ExecutionBackend.md``.
+    ``None`` resolves at call time to the ``local`` registered backend so
+    the default path is one dict lookup + one method call — same cost as
+    the pre-executor pipeline.
+
     Objective functions and any code that wants to reach backend-specific
     handles (Cheetah segment, Elegant SDDS files) call this instead of
     simulate_design and isinstance-narrow the result.
     """
-    # Lazy import so simulation.py stays importable in environments that
-    # don't have every backend's runtime deps at module-load time.
-    from .simulation_backends import get_backend
+    if executor is None:
+        # Lazy import so simulation.py stays cheap to import — the
+        # execution package pulls in the SimulationBackend registry.
+        from .execution import get_execution_backend
 
-    return get_backend(backend).simulate(
-        beam, lattice, seed=seed, num_particles=num_particles, matched=matched
+        executor = get_execution_backend("local")
+
+    return executor.submit(
+        backend, beam, lattice, seed=seed, num_particles=num_particles, matched=matched
     )

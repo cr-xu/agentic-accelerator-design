@@ -558,6 +558,7 @@ def run_optimization(
     objective_program: ObjectiveProgram | None = None,
     backend: str = "cheetah",
     matched: bool = False,
+    executor: object = None,
 ) -> OptimizationResult:
     """`seed` is reused for every per-evaluation simulation so the particle realization is fixed across BO steps; otherwise sampling noise drowns the real signal in the BO surface. ``objective_program`` defines BO's loss surface via its ``objective(sim_output)`` callable; when omitted, the deterministic regex fallback is built once from ``requirements`` and reused for every iteration. The compiled callable is passed via ``_compiled_program_fn`` to :func:`evaluate_objectives` so each iteration reuses the same compiled function object. ``backend`` + ``matched`` are threaded to :func:`simulate_design_full` on every iteration — periodic runs pass ``backend="elegant", matched=True``; see ``plan/BackendChoice.md``."""
     if objective_program is None:
@@ -623,6 +624,7 @@ def run_optimization(
             num_particles=num_particles,
             backend=backend,
             matched=matched,
+            executor=executor,
         )
         return evaluate_objectives(
             sim_output.result,

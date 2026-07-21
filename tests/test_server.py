@@ -860,7 +860,7 @@ def _install_design_loop_stubs(
 
     sim_call_index = {"i": 0}
 
-    def fake_sim(beam, lattice, *, seed=0, num_particles=2000, backend="cheetah", matched=False):
+    def fake_sim(beam, lattice, *, seed=0, num_particles=2000, backend="cheetah", matched=False, executor=None):
         i = sim_call_index["i"]
         sim_call_index["i"] += 1
         status = sim_statuses[min(i, len(sim_statuses) - 1)]
@@ -1212,7 +1212,7 @@ def test_design_loop_skips_judge_for_clearly_worse_attempts(tmp_path, monkeypatc
 
     sim_call_idx = {"i": 0}
 
-    def fake_sim(beam, lattice, *, seed=0, num_particles=2000, backend="cheetah", matched=False):
+    def fake_sim(beam, lattice, *, seed=0, num_particles=2000, backend="cheetah", matched=False, executor=None):
         sim_call_idx["i"] += 1
         return SimulationResult(
             status="ok",
@@ -1268,7 +1268,7 @@ def test_design_loop_exits_on_no_improvement_streak_even_when_llm_says_retry(
         lambda *args, **kwargs: (_make_quad_lattice("L", 1.0), []),
     )
 
-    def fake_sim(beam, lattice, *, seed=0, num_particles=2000, backend="cheetah", matched=False):
+    def fake_sim(beam, lattice, *, seed=0, num_particles=2000, backend="cheetah", matched=False, executor=None):
         return SimulationResult(
             status="ok",
             incoming=_twiss(),
@@ -1516,7 +1516,7 @@ def test_design_loop_continues_when_judge_llm_errors_midway(tmp_path, monkeypatc
         lambda *args, **kwargs: (_make_quad_lattice("L", 1.0), []),
     )
 
-    def fake_sim(beam, lattice, *, seed=0, num_particles=2000, backend="cheetah", matched=False):
+    def fake_sim(beam, lattice, *, seed=0, num_particles=2000, backend="cheetah", matched=False, executor=None):
         return SimulationResult(
             status="ok",
             incoming=_twiss(),
