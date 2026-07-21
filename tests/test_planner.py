@@ -162,6 +162,294 @@ def test_design_lattice_omits_retry_block_when_no_prior_attempts():
     assert "PRIOR ATTEMPTS" not in captured["messages"][1]["content"]
 
 
+def test_design_lattice_retry_prompt_carries_physics_snapshot_when_populated():
+    """A2c: outer-loop redesign retries populate observables-agnostic
+    physics-snapshot fields on RetryAttempt (residuals, observables,
+    loss trace, rationale) so the planner LLM sees the failing
+    lattice's actual optimizer output — not just the judge's
+    compressed critique. Residuals + observables are rendered as
+    key=value dumps so ANY LLM-defined residual name and ANY
+    backend-populated observable surface directly, no hardcoded
+    field list. The renderer emits a 'Physics snapshot:' block ONLY
+    when at least one field is populated — sparse-eval retries
+    (built before any optimization) get NO physics block."""
+    prior_with_physics = RetryAttempt(
+        attempt_index=1,
+        lattice=LatticeDesign(
+            name="failed FODO",
+            elements=[Quadrupole(name="QF", length_m=0.3, k1_1_per_m2=2.0)],
+        ),
+        sim_status="ok",
+        verdict_reason=(
+            "chromaticity target missed and η_x=0 everywhere — no dipole"
+        ),
+        verdict_confidence="high",
+        best_loss=2.569,
+        initial_loss=2.573,
+        loss_trace_sample=[2.573, 2.571, 2.570, 2.569, 2.569, 2.569],
+        # A custom LLM-defined residual name (not one of the canonical
+        # 'beta_x_match' / 'chrom_x_match' ones) — proves the renderer
+        # surfaces whatever the ObjectiveProgram chose to score, no
+        # hardcoded key list.
+        residuals={"momentum_resolution": -0.042, "chrom_x_match": 0.17},
+        # Adaptive observables — Twiss exit fields plus a ring scalar
+        # (chromaticity_x from run.tuned_chromaticity) plus a custom
+        # metric a future execution might add. Renderer walks whatever's
+        # there.
+        observables={
+            "beta_x [m]": 3.14,
+            "alpha_x": 0.02,
+            "dispersion_x [m]": 0.0,
+            "chromaticity_x": -1.7,
+        },
+        objective_program_rationale=(
+            "chromaticity residual normalized by 0.1 floor; returns None "
+            "when chrom.well_defined is False"
+        ),
+    )
+    captured: dict = {}
+
+    def fake_completion(**kwargs):
+        captured["messages"] = kwargs["messages"]
+        return {"choices": [{"message": {"content": json.dumps(_valid_design())}}]}
+
+    design_lattice(
+        _requirements(), CONFIG, fake_completion, prior_attempts=[prior_with_physics]
+    )
+    user_msg = captured["messages"][1]["content"]
+    # Physics snapshot block present + every populated field surfaces
+    # in the rendered prompt so the LLM can reason about them.
+    assert "Physics snapshot:" in user_msg
+    assert "Loss: initial=2.573" in user_msg
+    assert "best=2.569" in user_msg
+    assert "Loss trace (downsampled)" in user_msg
+    # Custom residual name surfaces directly — no hardcoded key list.
+    assert "momentum_resolution=-0.042" in user_msg
+    assert "chrom_x_match=0.17" in user_msg
+    # Adaptive observables — including a ring scalar that came from
+    # tuned_chromaticity, not from SimulationResult.outgoing.
+    assert "beta_x [m]=3.14" in user_msg
+    assert "chromaticity_x=-1.7" in user_msg
+    assert "Optimizer was scoring: chromaticity residual" in user_msg
+    # And the redesign-instructing sentence references the snapshot so
+    # the LLM knows it should USE that data, not just the judge's line.
+    assert "reason about WHY the optimizer landed there" in user_msg
+
+
+def test_design_lattice_retry_prompt_omits_physics_block_when_snapshot_empty():
+    """Backward-compat: sparse-eval retries build a RetryAttempt with
+    no physics fields populated (there was no optimization yet to
+    snapshot). The renderer must emit NO physics block for such an
+    attempt, keeping the retry prompt byte-identical to pre-A2c
+    output for that path."""
+    prior_no_physics = RetryAttempt(
+        attempt_index=1,
+        lattice=LatticeDesign(
+            name="failed FODO",
+            elements=[Quadrupole(name="QF", length_m=0.3, k1_1_per_m2=2.0)],
+        ),
+        sim_status="ok",
+        verdict_reason="Simulation converged but the sparse-eval judge rejected it.",
+        verdict_confidence="medium",
+    )
+    captured: dict = {}
+
+    def fake_completion(**kwargs):
+        captured["messages"] = kwargs["messages"]
+        return {"choices": [{"message": {"content": json.dumps(_valid_design())}}]}
+
+    design_lattice(
+        _requirements(), CONFIG, fake_completion, prior_attempts=[prior_no_physics]
+    )
+    user_msg = captured["messages"][1]["content"]
+    assert "PRIOR ATTEMPTS THAT FAILED" in user_msg
+    assert "Attempt 1" in user_msg
+    # No physics block since nothing was populated.
+    assert "Physics snapshot:" not in user_msg
+    assert "Loss:" not in user_msg
+    assert "Tuned-lattice observables:" not in user_msg
+
+
+def _attempt_with_snapshot(
+    i: int,
+    best_loss: float,
+    residuals: dict[str, float] | None = None,
+    observables: dict[str, float] | None = None,
+) -> RetryAttempt:
+    return RetryAttempt(
+        attempt_index=i,
+        sim_status="ok",
+        lattice=LatticeDesign(
+            name=f"attempt{i}",
+            elements=[Quadrupole(name="QF", length_m=0.2, k1_1_per_m2=1.0)],
+        ),
+        verdict_reason=f"attempt {i} failure reason",
+        best_loss=best_loss,
+        initial_loss=2.5,
+        residuals=residuals,
+        observables=observables,
+    )
+
+
+def test_retry_prompt_renders_cross_attempt_comparison_with_multiple_snapshots():
+    """A2d: with ≥2 snapshotted prior attempts, the retry prompt gets a
+    CROSS-ATTEMPT COMPARISON block showing best_loss + per-residual +
+    per-observable trajectories, with a ✓best marker on the winning
+    entry per row. Lets the planner LLM see 'residual X improved 3→2→1
+    → keep pushing that direction' vs 'residual Y plateaued at
+    5.7→5.7→5.7 → try a different topology family'."""
+    captured: dict = {}
+
+    def fake_completion(**kwargs):
+        captured["messages"] = kwargs["messages"]
+        return {"choices": [{"message": {"content": json.dumps(_valid_design())}}]}
+
+    attempts = [
+        _attempt_with_snapshot(
+            1, best_loss=2.5,
+            residuals={"chrom_x_match": 6.25, "beta_x_match": 0.1},
+            observables={"beta_x [m]": 3.0, "chromaticity_x": -1.7},
+        ),
+        _attempt_with_snapshot(
+            2, best_loss=1.8,
+            residuals={"chrom_x_match": 3.24, "beta_x_match": 0.2},
+            observables={"beta_x [m]": 4.2, "chromaticity_x": -1.4},
+        ),
+        _attempt_with_snapshot(
+            3, best_loss=0.9,
+            residuals={"chrom_x_match": 0.81, "beta_x_match": 0.3},
+            observables={"beta_x [m]": 5.1, "chromaticity_x": -1.1},
+        ),
+    ]
+    design_lattice(_requirements(), CONFIG, fake_completion, prior_attempts=attempts)
+    user_msg = captured["messages"][1]["content"]
+
+    assert "CROSS-ATTEMPT COMPARISON" in user_msg
+    # best_loss trajectory + ✓best on the winner (attempt 3, lowest).
+    assert "best_loss: [2.5, 1.8, 0.9 ✓best]" in user_msg
+    # Residual trajectories with ✓best on the direction that improved.
+    assert "residual[chrom_x_match]: [6.25, 3.24, 0.81 ✓best]" in user_msg
+    # residual[beta_x_match] got WORSE across attempts — ✓best on
+    # attempt 1 since the framework is minimizing residuals.
+    assert "residual[beta_x_match]: [0.1 ✓best, 0.2, 0.3]" in user_msg
+    # Observables show the trajectory but NO ✓best marker — "best" for
+    # an observable is goal-dependent.
+    assert "observable[beta_x [m]]: [3, 4.2, 5.1]" in user_msg
+    assert "✓best" not in _extract_observable_lines(user_msg), (
+        "observable rows shouldn't carry the ✓best marker"
+    )
+    # The instruction sentence tells the LLM to READ the diff.
+    assert "CROSS-ATTEMPT COMPARISON block is\nprompt" not in user_msg  # sanity: block name preserved
+    assert "if a residual improved across attempts" in user_msg
+
+
+def _extract_observable_lines(prompt: str) -> str:
+    return "\n".join(
+        line for line in prompt.splitlines() if "observable[" in line
+    )
+
+
+def test_retry_prompt_omits_cross_attempt_diff_when_only_one_snapshot():
+    """Single snapshot → no trajectory to draw; the CROSS-ATTEMPT
+    COMPARISON block is omitted. Keeps the retry prompt token-cheap
+    on the first redesign iteration."""
+    captured: dict = {}
+
+    def fake_completion(**kwargs):
+        captured["messages"] = kwargs["messages"]
+        return {"choices": [{"message": {"content": json.dumps(_valid_design())}}]}
+
+    attempts = [
+        _attempt_with_snapshot(
+            1, best_loss=2.5, residuals={"chrom_x_match": 6.25}
+        ),
+    ]
+    design_lattice(_requirements(), CONFIG, fake_completion, prior_attempts=attempts)
+    user_msg = captured["messages"][1]["content"]
+    assert "Physics snapshot:" in user_msg  # per-attempt block still fires
+    assert "CROSS-ATTEMPT COMPARISON (trajectory" not in user_msg
+
+
+def test_retry_prompt_omits_cross_attempt_diff_when_no_attempts_have_snapshots():
+    """Mix of sparse-eval retries (no physics fields populated) with
+    just one plain attempt: no diff renders. Guards against emitting a
+    single-row 'comparison' that isn't actually a comparison."""
+    captured: dict = {}
+
+    def fake_completion(**kwargs):
+        captured["messages"] = kwargs["messages"]
+        return {"choices": [{"message": {"content": json.dumps(_valid_design())}}]}
+
+    plain = RetryAttempt(
+        attempt_index=1,
+        lattice=LatticeDesign(
+            name="plain",
+            elements=[Quadrupole(name="QF", length_m=0.3, k1_1_per_m2=2.0)],
+        ),
+        sim_status="ok",
+        verdict_reason="sparse-eval retry, no physics recorded",
+        verdict_confidence="medium",
+    )
+    design_lattice(_requirements(), CONFIG, fake_completion, prior_attempts=[plain])
+    user_msg = captured["messages"][1]["content"]
+    assert "CROSS-ATTEMPT COMPARISON (trajectory" not in user_msg
+
+
+def test_retry_prompt_cross_attempt_diff_skips_keys_only_present_in_one_attempt():
+    """A residual key that shows up in exactly ONE snapshot (e.g., the
+    LLM redesigned mid-run and its new ObjectiveProgram returned a
+    different residual set) is skipped from the diff — one datapoint
+    isn't a trajectory. The multi-attempt key still appears."""
+    captured: dict = {}
+
+    def fake_completion(**kwargs):
+        captured["messages"] = kwargs["messages"]
+        return {"choices": [{"message": {"content": json.dumps(_valid_design())}}]}
+
+    attempts = [
+        _attempt_with_snapshot(
+            1, best_loss=2.5,
+            residuals={"shared_key": 1.0, "only_in_attempt_1": 42.0},
+        ),
+        _attempt_with_snapshot(
+            2, best_loss=1.8,
+            residuals={"shared_key": 0.5, "only_in_attempt_2": 99.0},
+        ),
+    ]
+    design_lattice(_requirements(), CONFIG, fake_completion, prior_attempts=attempts)
+    user_msg = captured["messages"][1]["content"]
+    # The cross-attempt comparison row for shared_key must be present.
+    assert "residual[shared_key]:" in user_msg
+    # single-attempt keys don't get a comparison row — but each still
+    # appears in its own per-attempt Physics snapshot block. So we
+    # assert on the ROW form (residual[key]:) not the raw key.
+    assert "residual[only_in_attempt_1]" not in user_msg
+    assert "residual[only_in_attempt_2]" not in user_msg
+
+
+def test_retry_prompt_cross_attempt_diff_renders_na_for_missing_values():
+    """When an attempt's residual dict lacks a key another attempt has,
+    the missing cell reads 'n/a' rather than skipping the whole row.
+    This is different from "key only in one attempt" (which is
+    skipped entirely) — here the key appears in ≥2 attempts, so the
+    row renders, with n/a for the attempts that didn't populate."""
+    captured: dict = {}
+
+    def fake_completion(**kwargs):
+        captured["messages"] = kwargs["messages"]
+        return {"choices": [{"message": {"content": json.dumps(_valid_design())}}]}
+
+    attempts = [
+        _attempt_with_snapshot(1, best_loss=2.5, residuals={"key_a": 1.0, "key_b": 5.0}),
+        _attempt_with_snapshot(2, best_loss=1.8, residuals={"key_a": 0.5}),
+        _attempt_with_snapshot(3, best_loss=0.9, residuals={"key_a": 0.1, "key_b": 3.0}),
+    ]
+    design_lattice(_requirements(), CONFIG, fake_completion, prior_attempts=attempts)
+    user_msg = captured["messages"][1]["content"]
+    # key_b renders across attempts even though attempt 2 didn't populate it.
+    assert "residual[key_b]: [5, n/a, 3 ✓best]" in user_msg
+
+
 # ---------------------------------------------------------------------------
 # A1: physics-informed topology guidance + periodic-mode branch
 # ---------------------------------------------------------------------------

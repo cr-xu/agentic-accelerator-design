@@ -586,7 +586,19 @@ class SparseVerdict(BaseModel):
 
 
 class RetryAttempt(BaseModel):
-    """One design attempt captured during the outer loop. Winner is the lowest sparse_best_loss."""
+    """One design attempt captured during the outer loop. Winner is the
+    lowest sparse_best_loss.
+
+    Optional ``physics_snapshot`` fields populate on outer-loop
+    ``redesign_topology`` retries (A2b path). They let the planner LLM
+    read the failing lattice's actual tuned physics (Twiss at exit, loss
+    trajectory, ObjectiveProgram rationale) alongside the judge's
+    verdict summary, so it can reason about the results rather than
+    only trusting the judge's compressed critique. Left ``None`` on the
+    sparse-eval retry path (`_design_loop`) which builds a
+    ``RetryAttempt`` BEFORE any real optimization runs and has nothing
+    to snapshot yet.
+    """
 
     attempt_index: int = Field(ge=1)
     lattice: LatticeDesign
@@ -595,6 +607,45 @@ class RetryAttempt(BaseModel):
     verdict_confidence: Literal["low", "medium", "high"] | None = None
     was_feasible: bool = False
     sparse_best_loss: float | None = None
+    # Physics snapshot (A2c). All optional so pre-A2c code paths
+    # constructing RetryAttempt keep working unchanged. Designed to be
+    # observables-AGNOSTIC — nothing is hardcoded to Twiss / a particular
+    # SimulationBackend; whatever the LLM's ObjectiveProgram returned as
+    # residual keys is what shows up in ``residuals``, and whatever the
+    # SimulationOutput populated shows up in ``observables``. That way
+    # the planner sees relevant data for ANY goal the LLM might chase
+    # (Twiss match, ring ν/ξ, R_16 spectrometry, damping-time targets,
+    # dynamic-aperture proxies, custom user-defined residuals).
+    best_loss: float | None = None
+    initial_loss: float | None = None
+    # Downsampled loss trajectory (first / best / last few points) so
+    # the planner sees the OPTIMIZER'S convergence pattern, not just
+    # the final number. Bounded to keep the retry prompt from
+    # exploding on long runs.
+    loss_trace_sample: list[float] | None = None
+    # The residual dict BO minimized at its best point — exactly what
+    # the ObjectiveProgram's ``objective(sim_output)`` returned. Keys
+    # are program-defined ('beta_x_match', 'chrom_x_match',
+    # 'momentum_resolution', ...); values are the numbers BO drove to
+    # (or failed to). This is the DIRECT signal of "what did the
+    # optimizer actually accomplish"; the planner reads it to reason
+    # about which residuals were unreachable on the failing topology.
+    residuals: dict[str, float] | None = None
+    # Adaptive observables dict — whatever the SimulationOutput
+    # populated at the tuned-lattice exit that a physicist would want
+    # to see. Populated by the server's snapshot helper walking the
+    # available fields: Twiss exit for every backend, twiss_scalars
+    # (ν, ξ, α_c, damping) when Elegant was matched=1, R_16 / R_56 if
+    # matrix_R_cumulative is populated, normalized emittances if
+    # Cheetah's per_element_full is present. Keys use physicist
+    # notation ("beta_x_m [m]", "nu_x", "R_16 [m]") so the planner's
+    # rendered prompt is human-readable.
+    observables: dict[str, float] | None = None
+    # The ObjectiveProgram's own rationale (short physics blurb the
+    # LLM wrote when generating the residual function) — tells the
+    # planner what the optimizer THOUGHT it was scoring, which the
+    # judge may have critiqued indirectly.
+    objective_program_rationale: str | None = None
 
 
 class DesignVariable(BaseModel):

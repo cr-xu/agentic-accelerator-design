@@ -7,6 +7,7 @@ import datetime as _dt
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -685,6 +686,170 @@ def _run_post_confirm(run: Run) -> None:
     _report_step(run)
 
 
+def _snapshot_failing_stage(run: Run, stage_id: str | None) -> dict[str, object]:
+    """Extract a physics snapshot from the stage that voted
+    ``redesign_topology`` so the planner's retry prompt shows the LLM
+    what the OPTIMIZER actually produced, not just the judge's
+    compressed critique.
+
+    Observables-agnostic by design — nothing hardcodes Twiss or a
+    particular backend. Whatever the ObjectiveProgram's residual dict
+    returned is what surfaces as ``residuals``; whatever the
+    SimulationOutput populated (Twiss exit for every backend, plus
+    twiss_scalars / matrix_R_cumulative / normalized-emittance fields
+    when the backend exposes them) surfaces as ``observables``. That
+    way a run whose LLM wrote a custom momentum-resolution objective
+    sees R_16 in the snapshot alongside the residual; a ring-tuning
+    run sees ν, ξ, α_c; a Twiss-match run sees β and α. The planner's
+    retry-prompt renderer walks whatever's populated without knowing
+    the field list up front.
+
+    Reads ``run.stage_results`` (populated by ``run_stage_plan`` before
+    ``_stages_step`` returns) for the winning attempt of ``stage_id``,
+    plus ``run.objective_program`` for the LLM-authored rationale
+    that BO minimized against. Returns a dict with keys that map 1:1
+    onto :class:`RetryAttempt`'s A2c optional fields; missing keys
+    (unknown stage_id, no optimization_result, etc.) simply don't get
+    populated on the RetryAttempt and the retry-prompt renderer omits
+    them.
+    """
+    snapshot: dict[str, object] = {}
+    if stage_id is None:
+        return snapshot
+    stage_result = next(
+        (r for r in run.stage_results if r.stage_id == stage_id), None
+    )
+    if stage_result is None:
+        return snapshot
+    opt = stage_result.optimization_result
+    if opt is not None:
+        snapshot["best_loss"] = opt.best_loss
+        snapshot["initial_loss"] = opt.initial_loss
+        snapshot["loss_trace_sample"] = _sample_loss_trace(opt.iterations)
+        # Residuals: the exact dict BO minimized at its best point. This
+        # IS the ObjectiveProgram's return value — whatever residual
+        # keys the LLM chose (canonical or custom), the planner sees
+        # them here.
+        if opt.best_losses is not None:
+            snapshot["residuals"] = _sanitize_residuals(opt.best_losses)
+    sim = stage_result.simulation_result
+    if sim is not None and sim.status == "ok":
+        observables = _collect_lattice_observables(sim, run)
+        if observables:
+            snapshot["observables"] = observables
+    if run.objective_program is not None and run.objective_program.rationale:
+        snapshot["objective_program_rationale"] = (
+            run.objective_program.rationale[:400]
+        )
+    return snapshot
+
+
+def _sanitize_residuals(losses: dict[str, float]) -> dict[str, float]:
+    """Keep only finite float residuals from ``losses``. NaN / inf
+    would render as ``nan`` / ``inf`` in the prompt which the LLM
+    might misread as a well-defined target — better to drop those
+    keys entirely and let the planner see 'this residual wasn't
+    reported'."""
+    clean: dict[str, float] = {}
+    for k, v in losses.items():
+        try:
+            fv = float(v)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(fv):
+            clean[k] = fv
+    return clean
+
+
+def _collect_lattice_observables(
+    sim: SimulationResult, run: Run
+) -> dict[str, float]:
+    """Adaptive walk of everything the tuned lattice's simulation
+    populated that's worth showing the planner LLM. Never fails —
+    missing fields simply don't appear in the returned dict.
+
+    Sources:
+      * ``SimulationResult.outgoing`` (always available) — exit Twiss
+        (β, α, σ, η, energy).
+      * ``run.tuned_chromaticity`` — ξ_x, ξ_y (populated when the run
+        included chromaticity objectives; the reporter uses the same
+        surface).
+      * Twiss scalars from ring runs (α_c, ν_x, ν_y, U_0, damping
+        times) — not directly reachable from the flat SimulationResult;
+        deferred until the pipeline caches the SimulationOutput
+        subclass on Run (documented in module docstring).
+    """
+    obs: dict[str, float] = {}
+    out = sim.outgoing
+    for field, label in (
+        ("beta_x_m", "beta_x [m]"),
+        ("alpha_x", "alpha_x"),
+        ("beta_y_m", "beta_y [m]"),
+        ("alpha_y", "alpha_y"),
+        ("sigma_x_m", "sigma_x [m]"),
+        ("sigma_y_m", "sigma_y [m]"),
+        ("dispersion_x_m", "dispersion_x [m]"),
+        ("dispersion_y_m", "dispersion_y [m]"),
+    ):
+        val = getattr(out, field, None)
+        if val is None:
+            continue
+        try:
+            fv = float(val)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(fv):
+            continue
+        # Drop rows that read as pure noise (zero dispersion on a
+        # dispersion-free lattice would clutter the prompt without
+        # signal). Twiss β / α always show — they're never
+        # meaningfully "trivially zero".
+        if field.startswith("dispersion_") and abs(fv) < 1.0e-12:
+            continue
+        if field.startswith("sigma_") and abs(fv) < 1.0e-15:
+            continue
+        obs[label] = fv
+    # Ring-adjacent scalars the pipeline caches separately from the
+    # SimulationResult when a run's problem includes chromaticity.
+    chrom = run.tuned_chromaticity or run.chromaticity
+    if chrom is not None and chrom.well_defined:
+        if chrom.xi_x is not None:
+            obs["chromaticity_x"] = float(chrom.xi_x)
+        if chrom.xi_y is not None:
+            obs["chromaticity_y"] = float(chrom.xi_y)
+    return obs
+
+
+def _sample_loss_trace(iterations: list) -> list[float] | None:
+    """Downsample the loss trace to at most 6 finite floats — first,
+    best, last, plus up to 3 interior samples evenly spaced. Returns
+    ``None`` when there's nothing worth showing (empty trace, all-None
+    losses)."""
+    if not iterations:
+        return None
+    losses = [
+        float(it.loss)
+        for it in iterations
+        if it.loss is not None
+        and isinstance(it.loss, (int, float))
+        and math.isfinite(float(it.loss))
+    ]
+    if not losses:
+        return None
+    if len(losses) <= 6:
+        return losses
+    # First, three evenly-spaced interior, last. Then add the best
+    # separately if it isn't already one of those.
+    n = len(losses)
+    picks = [0, n // 4, n // 2, (3 * n) // 4, n - 1]
+    sampled = [losses[i] for i in sorted(set(picks))]
+    best_i = min(range(n), key=lambda i: losses[i])
+    if losses[best_i] not in sampled:
+        sampled.append(losses[best_i])
+        sampled.sort()
+    return sampled
+
+
 def _consume_pending_redesign(run: Run) -> bool:
     """When the last ``_stages_step`` pass captured a redesign vote,
     invoke the planner with a synthetic RetryAttempt built from the
@@ -752,6 +917,7 @@ def _consume_pending_redesign(run: Run) -> bool:
         return False
 
     attempt_index = len(run.retry_history) + 1
+    physics = _snapshot_failing_stage(run, stage_id)
     run.retry_history.append(
         RetryAttempt(
             attempt_index=attempt_index,
@@ -763,6 +929,12 @@ def _consume_pending_redesign(run: Run) -> bool:
             verdict_confidence="high",
             was_feasible=False,
             sparse_best_loss=None,
+            best_loss=physics.get("best_loss"),
+            initial_loss=physics.get("initial_loss"),
+            loss_trace_sample=physics.get("loss_trace_sample"),
+            residuals=physics.get("residuals"),
+            observables=physics.get("observables"),
+            objective_program_rationale=physics.get("objective_program_rationale"),
         )
     )
     run.push(

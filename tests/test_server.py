@@ -1645,9 +1645,15 @@ def test_consume_pending_redesign_reinvokes_planner_and_resets_state(monkeypatch
     monkeypatch.setattr(server_module, "_simulation_step", _no_op_sim)
 
     # Populate accumulated state that must be reset.
+    from agentic_accelerator_design.models import StageResult
+
     original_lattice = run.lattice_design
     run.stage_plan = object()  # opaque marker just to check it's cleared
-    run.stage_results = ["previous stage result"]
+    # StageResult (real model) rather than a placeholder string because
+    # _snapshot_failing_stage walks this list looking for the failing
+    # stage by id. The redesign-request path uses stage_id="stage-1" so
+    # give it a matching stage_id here.
+    run.stage_results = [StageResult(stage_id="stage-1", status="ok")]
     run.stage_ids = ["stage-1"]
     run.tuned_lattice = original_lattice
     run.tuned_simulation = run.simulation_result
@@ -1724,6 +1730,185 @@ def test_consume_pending_redesign_bails_on_planner_failure(monkeypatch):
     # — accepting this side-effect (the failing attempt IS a valid
     # history entry) rather than trying to roll it back.
     assert len(run.retry_history) == 1
+
+
+def test_snapshot_failing_stage_extracts_physics_from_stage_result():
+    """A2c: _snapshot_failing_stage reaches into run.stage_results for
+    the failing stage and pulls out the observables-agnostic snapshot —
+    loss trace (downsampled), initial/best loss, the RESIDUAL DICT BO
+    minimized (whatever keys the ObjectiveProgram returned), an
+    adaptive OBSERVABLES DICT walking the SimulationResult fields, and
+    the ObjectiveProgram's rationale. These populate the physics-
+    snapshot fields on the RetryAttempt the outer loop hands the
+    planner — the framework stays flexible for ANY LLM-generated
+    objective, since the residual and observable keys are whatever
+    the run's actual code exposed."""
+    from agentic_accelerator_design.models import (
+        OptimizationIteration,
+        OptimizationResult,
+        StageResult,
+    )
+    from agentic_accelerator_design.objectives_transform import ObjectiveProgram
+
+    run = _make_run()
+    iters = [
+        OptimizationIteration(
+            i=i, params={"QF.k1_1_per_m2": 1.0 + 0.01 * i},
+            loss=2.573 - 0.001 * i, losses=None, is_best_so_far=(i == 3),
+        )
+        for i in range(10)
+    ]
+    stage_result = StageResult(
+        stage_id="stage-1",
+        status="ok",
+        optimization_result=OptimizationResult(
+            status="ok",
+            initial_loss=iters[0].loss,
+            best_loss=iters[3].loss,
+            # Custom residual name (not one of the canonical
+            # 'beta_x_match' etc.) to prove the snapshot preserves
+            # whatever keys the ObjectiveProgram returned.
+            objective_names=["momentum_resolution"],
+            initial_losses={"momentum_resolution": 0.15},
+            best_losses={"momentum_resolution": -0.042},
+            pareto_front=[],
+            recommended_point_index=None,
+            best_params={"QF.k1_1_per_m2": 1.03},
+            iterations=iters,
+            total_iterations=len(iters),
+            error=None,
+        ),
+        simulation_result=SimulationResult(
+            status="ok",
+            incoming=_twiss(),
+            outgoing=_twiss(3.14),
+            per_element=[_twiss(3.14)],
+            total_length_m=0.4,
+        ),
+    )
+    run.stage_results = [stage_result]
+    run.objective_program = ObjectiveProgram(
+        name="llm_generated",
+        source="def objective(sim_output):\n    return {'momentum_resolution': 0.0}\n",
+        rationale=(
+            "|R_16|/sigma_x proxy at the tuned-lattice exit; assumes "
+            "no RF between injection and screen"
+        ),
+    )
+    snapshot = server_module._snapshot_failing_stage(run, "stage-1")
+    assert snapshot["best_loss"] == pytest.approx(iters[3].loss)
+    assert snapshot["initial_loss"] == pytest.approx(iters[0].loss)
+    # 10 iterations → downsampled to <=6.
+    assert isinstance(snapshot["loss_trace_sample"], list)
+    assert len(snapshot["loss_trace_sample"]) <= 6
+    # Residuals dict preserves the ObjectiveProgram's chosen key —
+    # framework stays flexible for any LLM-defined observable name.
+    assert snapshot["residuals"] == {"momentum_resolution": pytest.approx(-0.042)}
+    # Observables walk what's populated. Twiss exit always shows.
+    observables = snapshot["observables"]
+    assert observables["beta_x [m]"] == pytest.approx(3.14)
+    assert "alpha_x" in observables
+    # The zero-dispersion field on the placeholder Twiss is skipped as
+    # noise — a "dispersion_x=0" row on a dispersion-free run would
+    # clutter without signal.
+    assert "dispersion_x [m]" not in observables
+    assert "|R_16|/sigma_x" in snapshot["objective_program_rationale"]
+
+
+def test_snapshot_failing_stage_includes_ring_chromaticity_when_populated():
+    """A2c: when a run computed chromaticity (via
+    compute_chromaticity, populated on run.tuned_chromaticity / .chromaticity),
+    ξ_x and ξ_y show up in the observables dict alongside Twiss —
+    proves the snapshot is observables-agnostic across ring vs
+    transport, not hardcoded to Twiss-only."""
+    from agentic_accelerator_design.chromaticity import Chromaticity
+    from agentic_accelerator_design.models import (
+        OptimizationResult,
+        StageResult,
+    )
+
+    run = _make_run()
+    run.stage_results = [
+        StageResult(
+            stage_id="stage-1",
+            status="ok",
+            optimization_result=OptimizationResult(
+                status="ok",
+                initial_loss=1.0, best_loss=0.5,
+                objective_names=["chrom_x_match"],
+                initial_losses={"chrom_x_match": 1.0},
+                best_losses={"chrom_x_match": 0.5},
+                pareto_front=[],
+                recommended_point_index=None,
+                best_params={},
+                iterations=[],
+                total_iterations=0,
+                error=None,
+            ),
+            simulation_result=SimulationResult(
+                status="ok",
+                incoming=_twiss(),
+                outgoing=_twiss(5.0),
+                per_element=[_twiss(5.0)],
+                total_length_m=0.4,
+            ),
+        )
+    ]
+    run.tuned_chromaticity = Chromaticity(
+        xi_x=-1.7, xi_y=-0.9, well_defined=True
+    )
+    snapshot = server_module._snapshot_failing_stage(run, "stage-1")
+    obs = snapshot["observables"]
+    assert obs["chromaticity_x"] == pytest.approx(-1.7)
+    assert obs["chromaticity_y"] == pytest.approx(-0.9)
+    # The residual dict still shows the canonical key BO tracked.
+    assert snapshot["residuals"] == {"chrom_x_match": pytest.approx(0.5)}
+
+
+def test_snapshot_failing_stage_returns_empty_for_unknown_stage_id():
+    """Defensive: if the vote references a stage_id that isn't in
+    run.stage_results (shouldn't happen — the orchestrator populates
+    them before returning — but the outer loop shouldn't crash on it),
+    the snapshot is just an empty dict. The RetryAttempt then has no
+    physics fields populated, and the retry-prompt renderer omits the
+    block entirely."""
+    run = _make_run()
+    run.stage_results = []
+    assert server_module._snapshot_failing_stage(run, "stage-9") == {}
+
+
+def test_sample_loss_trace_downsamples_long_traces_to_at_most_6_points():
+    """A 200-iteration BO trace would blow the retry prompt if pasted
+    raw. The downsampler picks first, best, last, plus 3 interior
+    samples — 6 points total, enough to show the convergence shape."""
+    losses = [1.0 - i * 0.001 for i in range(200)]  # monotone decreasing
+
+    class _Iter:
+        def __init__(self, loss):
+            self.loss = loss
+
+    iterations = [_Iter(loss=loss) for loss in losses]
+    sampled = server_module._sample_loss_trace(iterations)
+    assert sampled is not None
+    assert len(sampled) <= 6
+    # First and last always in.
+    assert sampled[0] == losses[0]
+    assert sampled[-1] == losses[-1]
+    # Best value (last, since monotone) is present.
+    assert min(sampled) == min(losses)
+
+
+def test_sample_loss_trace_returns_none_for_empty_or_all_infinite():
+    """No finite losses = nothing worth showing. Return None so the
+    retry-prompt renderer omits the loss-trace bullet."""
+    assert server_module._sample_loss_trace([]) is None
+
+    class _Iter:
+        def __init__(self, loss):
+            self.loss = loss
+
+    infs = [_Iter(loss=float("inf")), _Iter(loss=float("nan"))]
+    assert server_module._sample_loss_trace(infs) is None
 
 
 def test_stages_step_on_event_captures_stage_redesign_requested_vote():

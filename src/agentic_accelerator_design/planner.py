@@ -187,20 +187,235 @@ def _build_retry_prompt(
 ) -> str:
     parts = [_build_user_prompt(requirements), "\nPRIOR ATTEMPTS THAT FAILED:"]
     for attempt in prior_attempts:
-        parts.append(
-            f"\nAttempt {attempt.attempt_index} "
-            f"(sim_status={attempt.sim_status}):"
-            f"\n  Lattice: {attempt.lattice.model_dump_json()}"
-            f"\n  Failure reason: {attempt.verdict_reason}"
-        )
+        parts.append(_format_prior_attempt(attempt))
+    diff = _build_cross_attempt_diff(prior_attempts)
+    if diff:
+        parts.append(diff)
     parts.append(
         "\nProduce a NEW LatticeDesign that addresses the failure(s) above. "
         "Make meaningful topology changes (different element kinds, different "
         "counts, different ordering, different drift lengths, different "
         "polarities) — do NOT just resubmit a near-identical lattice with "
-        "tweaked strengths, since the optimizer already tries that space."
+        "tweaked strengths, since the optimizer already tries that space. "
+        "When a prior attempt shows a physics snapshot (residuals / "
+        "observables / loss trace / objective rationale), reason about WHY "
+        "the optimizer landed there — not just what the judge said — and let "
+        "that shape which topology change you propose. When multiple "
+        "attempts have snapshots and a CROSS-ATTEMPT COMPARISON block is "
+        "present, treat it as evidence of the topology-space direction: if "
+        "a residual improved across attempts, keep pushing in that "
+        "direction; if it plateaued or got worse, the current family of "
+        "topologies is exhausted for that residual — try a structurally "
+        "different family."
     )
     return "\n".join(parts)
+
+
+def _build_cross_attempt_diff(prior_attempts: list[RetryAttempt]) -> str:
+    """Comparative per-residual + per-observable table across all
+    prior attempts that carried physics snapshots. Fires only when
+    ≥2 attempts have snapshots to compare — a single-attempt retry
+    can't show a trajectory.
+
+    Output shape: one line per residual / observable key showing its
+    value across attempts (marking best-so-far), plus a one-line best-
+    loss trajectory. Renderer keeps it token-cheap — no ANSI, no
+    tables, just key=[v1, v2, v3 ✓best].
+
+    Rendered ONLY for keys present in ≥2 attempts so a residual that
+    only one attempt happened to expose (e.g., LLM changed the
+    residual set mid-run) doesn't clutter the diff.
+    """
+    snapshotted = [a for a in prior_attempts if _has_physics_snapshot(a)]
+    if len(snapshotted) < 2:
+        return ""
+
+    lines = [
+        "\nCROSS-ATTEMPT COMPARISON (trajectory across the physics "
+        "snapshots above):"
+    ]
+
+    # Best-loss trajectory — one line, always shown when we're rendering
+    # the block. Marks the best-so-far row.
+    losses = [a.best_loss for a in snapshotted]
+    if any(v is not None for v in losses):
+        best_i = _argmin_ignore_none(losses)
+        loss_row = _fmt_trajectory_row(losses, best_i, better_is_lower=True)
+        lines.append(f"  best_loss: {loss_row}")
+
+    # Residual trajectory — one line per residual key present in ≥2
+    # snapshots. Best-so-far marked by argmin.
+    residual_trajs = _collect_key_trajectories(
+        snapshotted, lambda a: a.residuals
+    )
+    for key, values in residual_trajs.items():
+        best_i = _argmin_ignore_none(values)
+        row = _fmt_trajectory_row(values, best_i, better_is_lower=True)
+        lines.append(f"  residual[{key}]: {row}")
+
+    # Observable trajectory — same shape. NOT marked with best-so-far
+    # because "best" for an observable depends on the goal (a lower
+    # β_x isn't better in a matching context; a higher tune ν might be
+    # neither). Skip the marker and let the LLM interpret direction
+    # from the goal + residuals context.
+    obs_trajs = _collect_key_trajectories(
+        snapshotted, lambda a: a.observables
+    )
+    for key, values in obs_trajs.items():
+        row = _fmt_trajectory_row(values, best_i=None, better_is_lower=False)
+        lines.append(f"  observable[{key}]: {row}")
+
+    return "\n".join(lines)
+
+
+def _has_physics_snapshot(attempt: RetryAttempt) -> bool:
+    """True when the attempt carries at least one A2c physics field.
+    Used to decide whether to include the attempt in cross-attempt
+    diffs (sparse-eval retries built pre-optimization have no
+    physics to compare)."""
+    return any(
+        v is not None
+        for v in (
+            attempt.best_loss,
+            attempt.initial_loss,
+            attempt.loss_trace_sample,
+            attempt.residuals,
+            attempt.observables,
+        )
+    )
+
+
+def _collect_key_trajectories(
+    attempts: list[RetryAttempt],
+    getter: "Callable[[RetryAttempt], dict[str, float] | None]",
+) -> dict[str, list[float | None]]:
+    """For each key that appears in ≥2 attempts' dicts (via ``getter``),
+    build a value trajectory across all attempts (None for attempts
+    where the key wasn't present). Insertion order preserved so the
+    rendered diff mirrors the physics-snapshot ordering the planner
+    already sees."""
+    key_first_seen: dict[str, int] = {}
+    key_counts: dict[str, int] = {}
+    for i, attempt in enumerate(attempts):
+        d = getter(attempt) or {}
+        for key in d:
+            if key not in key_first_seen:
+                key_first_seen[key] = i
+            key_counts[key] = key_counts.get(key, 0) + 1
+    # Keep keys present in ≥2 attempts, ordered by first appearance.
+    keep = sorted(
+        (k for k, n in key_counts.items() if n >= 2),
+        key=lambda k: key_first_seen[k],
+    )
+    trajectories: dict[str, list[float | None]] = {}
+    for key in keep:
+        trajectories[key] = [
+            (getter(a) or {}).get(key) for a in attempts
+        ]
+    return trajectories
+
+
+def _argmin_ignore_none(values: list[float | None]) -> int | None:
+    """Index of the min value, skipping None entries. Returns None
+    when every entry is None."""
+    best_i: int | None = None
+    best_v: float | None = None
+    for i, v in enumerate(values):
+        if v is None:
+            continue
+        if best_v is None or v < best_v:
+            best_v = v
+            best_i = i
+    return best_i
+
+
+def _fmt_trajectory_row(
+    values: list[float | None],
+    best_i: int | None,
+    *,
+    better_is_lower: bool,
+) -> str:
+    """Render a trajectory as ``[v1, v2, v3 ✓best]``. None entries
+    show as ``n/a``. best_i marks that position with ✓best when
+    provided (loss / residual trajectories); observable rows pass
+    None to skip the marker since "best" is goal-dependent.
+
+    ``better_is_lower`` currently only shapes the ✓best label; if a
+    future consumer wants ↑ / ↓ arrows relative to attempt-1 that
+    would go here."""
+    del better_is_lower  # reserved for a future arrow render; see docstring
+    cells: list[str] = []
+    for i, v in enumerate(values):
+        if v is None:
+            cell = "n/a"
+        else:
+            cell = f"{v:.4g}"
+        if best_i is not None and i == best_i:
+            cell = f"{cell} ✓best"
+        cells.append(cell)
+    return "[" + ", ".join(cells) + "]"
+
+
+def _format_prior_attempt(attempt: RetryAttempt) -> str:
+    """Render one RetryAttempt for the retry prompt. Base fields
+    (attempt index, lattice JSON, verdict reason) are always shown;
+    the optional physics-snapshot fields (A2c) are shown as a
+    ``Physics snapshot:`` block ONLY when the corresponding attempt
+    populated them — sparse-eval retries (built before optimization
+    runs) skip the physics block entirely.
+
+    Residuals and observables are rendered as key=value dumps rather
+    than free text so the framework stays observables-agnostic: any
+    LLM-defined residual name ('momentum_resolution', a custom
+    physicist-invented metric) surfaces directly rather than being
+    reformatted through a hardcoded field list.
+    """
+    lines = [
+        f"\nAttempt {attempt.attempt_index} "
+        f"(sim_status={attempt.sim_status}):",
+        f"  Lattice: {attempt.lattice.model_dump_json()}",
+        f"  Failure reason: {attempt.verdict_reason}",
+    ]
+    physics_bits: list[str] = []
+    if attempt.initial_loss is not None or attempt.best_loss is not None:
+        physics_bits.append(
+            f"Loss: initial={_fmt_loss(attempt.initial_loss)} → "
+            f"best={_fmt_loss(attempt.best_loss)}"
+        )
+    if attempt.loss_trace_sample:
+        trace = ", ".join(f"{v:.3g}" for v in attempt.loss_trace_sample)
+        physics_bits.append(f"Loss trace (downsampled): [{trace}]")
+    if attempt.residuals:
+        physics_bits.append(
+            f"Best residuals BO minimized: {_fmt_kv(attempt.residuals)}"
+        )
+    if attempt.observables:
+        physics_bits.append(
+            f"Tuned-lattice observables: {_fmt_kv(attempt.observables)}"
+        )
+    if attempt.objective_program_rationale:
+        physics_bits.append(
+            f"Optimizer was scoring: {attempt.objective_program_rationale}"
+        )
+    if physics_bits:
+        lines.append("  Physics snapshot:")
+        for bit in physics_bits:
+            lines.append(f"    - {bit}")
+    return "\n".join(lines)
+
+
+def _fmt_loss(v: float | None) -> str:
+    return "n/a" if v is None else f"{v:.4g}"
+
+
+def _fmt_kv(d: dict[str, float]) -> str:
+    """Render an observables / residuals dict as ``key=value`` pairs
+    with .4g formatting — precise enough for a physicist to reason
+    about while staying token-cheap. Preserves insertion order (Python
+    3.7+ dict guarantee) so the planner sees fields in the order the
+    server populated them, which is a physicist-friendly grouping
+    (Twiss then dispersion then ξ etc.)."""
+    return ", ".join(f"{k}={v:.4g}" for k, v in d.items())
 
 
 _NUMBER_WORDS = {
