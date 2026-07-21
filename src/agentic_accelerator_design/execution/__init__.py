@@ -61,3 +61,14 @@ __all__ = [
 # call at module import). Import order: local first so it's the default
 # when config resolution can't find a requested name.
 from . import local  # noqa: E402, F401
+
+# Globus Compute backend is soft-imported — a machine without
+# globus-compute-sdk (e.g., a headless test environment) skips it
+# rather than failing package import. When the SDK IS present, the
+# backend self-registers under name="globus" and its is_available()
+# reports remaining prerequisites (endpoint UUID env var) at check
+# time.
+try:
+    from . import globus  # noqa: E402, F401
+except ImportError:  # pragma: no cover - depends on optional dep install
+    pass

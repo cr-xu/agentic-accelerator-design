@@ -73,17 +73,23 @@ The default. `submit()` is a one-line delegate to `get_backend(backend_name).sim
 
 New field, defaults to `"local"`. Reads from `AAD_EXECUTION_BACKEND` env var. Valid values today: `"local"`. Future: `"globus"`, `"slurm"`. Unknown values fall back to `"local"` with a warning at run-config load time.
 
-## Future: `GlobusComputeBackend` (deferred)
+## `GlobusComputeBackend` (F1b — shipped)
 
-The commit that adds real Globus support will:
+`src/agentic_accelerator_design/execution/globus.py`:
 
-1. Add `globus-compute-sdk` to `pyproject.toml` (needs explicit user approval per `Agents.md`).
-2. Create `src/agentic_accelerator_design/execution/globus.py`:
-   - `GlobusComputeBackend(name="globus")`, `__init__(endpoint_id, function_registry_path)`.
-   - `is_available()` pings the endpoint; caches for 60 seconds.
-   - `submit()` serializes the args via `pickle` (Globus's default), invokes the registered `_remote_simulate` function on the endpoint, awaits the task result with a configurable timeout, deserializes the SimulationOutput.
-3. Register the backend on import (if `globus_compute_sdk` importable) — otherwise the import is a no-op so runs on machines without Globus stay working.
-4. Add a `scripts/globus_smoke_test.py` — hello world + FODO round-trip against a real endpoint.
+- `GlobusComputeBackend(name="globus")` — reads endpoint UUID from `AAD_GLOBUS_ENDPOINT_ID`, task timeout from `AAD_GLOBUS_TASK_TIMEOUT_SECONDS` (default 600 s).
+- `is_available()` checks SDK import + endpoint UUID presence. Cheap; doesn't ping the endpoint (that health-check would matter for a follow-up but isn't load-bearing — a downed endpoint fails at submit with a clear traceback).
+- `submit()` lazy-initializes a single `Executor` (handles Globus auth on first use, reused across submits) and dispatches the shipped `_remote_simulate` function with the args. Blocks on `future.result(timeout=self.task_timeout_seconds)` — a hung worker doesn't wedge the pipeline.
+- `_remote_simulate(backend_name, beam, lattice, ...)` — the function body that runs on the endpoint. Imports `get_backend` lazily, delegates. Exceptions (Cheetah's `NotImplementedError` on `matched=True`, `MissingDependencyError`, `SimulationResult(status='failed')`) propagate back to `future.result()` with tracebacks preserved by Globus Compute's default serializer.
+- Registered unconditionally on package import via a soft `try/except ImportError` in `execution/__init__.py` — machines without `globus-compute-sdk` skip registration silently.
+
+`scripts/globus_smoke_test.py` — 4-step operator-facing smoke test: availability check → hello function round-trip → Cheetah transport round-trip against a local baseline → Elegant matched=1 ring round-trip. Requires operator-supplied `AAD_GLOBUS_ENDPOINT_ID` + a live endpoint with `agentic_accelerator_design` installed on the worker.
+
+**Prereqs on the endpoint** (a Globus Compute endpoint you or your admin has set up):
+
+1. `agentic_accelerator_design` installed in the endpoint's Python env — the shipped function imports it at runtime on the worker.
+2. Whichever simulation backends the client dispatches remotely (Cheetah, Elegant) must have their runtime deps installed on the worker.
+3. Auth is Globus's problem — `Executor()` opens a browser or reads a stored token on first use. Headless deployments should pre-run the `globus-compute-endpoint` login flow to seed the token cache.
 
 ## Non-goals (deferred)
 
@@ -94,7 +100,7 @@ The commit that adds real Globus support will:
 
 ## What "F1 done" looks like
 
-- F1a (this commit): Protocol + LocalExecutionBackend + config + wiring + tests. No new deps.
-- F1b (approval needed): `globus-compute-sdk` dep + GlobusComputeBackend + smoke test.
-- F1c: warm-restart + checkpoint after N stages so a crashed / interrupted long HPC run resumes without re-running everything. Uses the artifact directory as the checkpoint store.
-- F1d: cost tracking (LLM tokens per run, GPU hours per stage) surfaced as run.cost_summary — the hard cap that lets an unattended HPC run stop itself when it hits the mode's budget ceiling.
+- F1a ✅: Protocol + LocalExecutionBackend + config + wiring + tests. No new deps.
+- F1b ✅: `globus-compute-sdk` dep + GlobusComputeBackend + smoke test.
+- F1c ❌: warm-restart + checkpoint after N stages so a crashed / interrupted long HPC run resumes without re-running everything. Uses the artifact directory as the checkpoint store.
+- F1d ❌: cost tracking (LLM tokens per run, GPU hours per stage) surfaced as run.cost_summary — the hard cap that lets an unattended HPC run stop itself when it hits the mode's budget ceiling.
