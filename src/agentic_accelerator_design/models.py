@@ -422,6 +422,13 @@ class OptimizationProblem(BaseModel):
     # hypervolume reference point by MOBO when len(objectives) > 1.
     reference_point: dict[str, float]
     objective_description: str
+    # Per-residual-key target value, populated when the objective program came
+    # from the deterministic template composition (target values live in the
+    # regex captures). ``None`` for LLM-generated programs where targets are
+    # baked into the residual formula and can't be recovered structurally.
+    # Consumed by the reporter to render target-vs-actual rows without needing
+    # a typed-class round-trip.
+    expected_targets: dict[str, float] | None = None
     # True when only one objective is active; run_optimization takes the
     # legacy ExpectedImprovement path in that case so the one-target run is
     # bit-for-bit comparable to pre-MOBO behavior.
@@ -697,8 +704,8 @@ class VocsOverride(BaseModel):
 
     Precedence on the fast path: ``variables`` wins over any planner-emitted
     ``*_min``/``*_max`` on the lattice and over physics-default bounds;
-    ``objectives`` wins over the free-text objective list built from the
-    prompt in ``_requirements_from_beam_file``.
+    ``objectives`` wins over whatever the unified parser (LLM path or
+    deterministic fallback) emitted for the run's objective list.
     """
 
     variables: dict[str, VocsVariable] = Field(default_factory=dict)

@@ -94,9 +94,14 @@ def test_populates_via_regex_when_llm_config_unavailable(monkeypatch):
     assert events[0]["deterministic"] is True
 
 
-def test_populates_via_llm_when_config_available(monkeypatch):
-    """resolve_report_llm_config returns → LLM path runs → event carries
-    deterministic=False when the user's objectives were non-empty."""
+def test_populates_via_llm_when_prose_objective_needs_llm(monkeypatch):
+    """resolve_report_llm_config returns AND the input is prose that doesn't
+    match any template → LLM path runs → event carries deterministic=False.
+
+    Post-refactor the LLM only fires when the input is prose / mixed /
+    constraint (routing rules 3/4/5). β-target strings take the template
+    path deterministically. So we probe the LLM path with a prose objective.
+    """
 
     def _ok_config(*_a, **_kw):
         return LLMRuntimeConfig(
@@ -106,39 +111,104 @@ def test_populates_via_llm_when_config_available(monkeypatch):
             api_base=AnyUrl("https://fake.example.com/v1"),
         )
 
-    calls: list[dict] = []
+    llm_calls: list[dict] = []
 
-    def _fake_transform(requirements, config):
-        calls.append({"n_obj": len(requirements.objectives)})
-        return [TwissMatch(beta_x_m=3.0)]
-
-    def _fake_program_transform(requirements, config):
-        # Mirror _fake_transform for the ObjectiveProgram path so the test
-        # doesn't make a real HTTP call to LiteLLM.
-        return ObjectiveProgram(
-            name="test", source="def objective(sim_output):\n    return {}\n"
-        )
+    def _fake_llm(**kwargs):
+        llm_calls.append({"messages": kwargs["messages"]})
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": (
+                            '"""maximize momentum resolution"""\n'
+                            "def objective(sim_output):\n"
+                            "    return {'neg_mom_res': 0.0}\n"
+                        )
+                    }
+                }
+            ]
+        }
 
     monkeypatch.setattr(server_module, "resolve_report_llm_config", _ok_config)
-    monkeypatch.setattr(server_module, "transform_objectives", _fake_transform)
-    monkeypatch.setattr(
-        server_module, "transform_objectives_to_program", _fake_program_transform
-    )
+    # Patch the litellm loader at its ONE callsite in objectives_transform
+    # so render_objective_program's LLM branch uses our stub.
+    from agentic_accelerator_design import objectives_transform as ot_module
 
-    run = _run(objectives=["match beta_x = 3.0 m"])
+    monkeypatch.setattr(ot_module, "_load_litellm_completion", lambda: _fake_llm)
+
+    run = _run(objectives=["maximize momentum resolution at YAGBEND"])
     _populate_typed_objectives(run)
 
-    assert calls == [{"n_obj": 1}]
+    assert len(llm_calls) == 1
+    # Compat shim: typed_objectives is still populated via transform_objectives_regex.
+    # Prose gets no scorable match, so the regex default-inject adds MinimizeFinalBeta.
     assert run.typed_objectives is not None
-    assert len(run.typed_objectives) == 1
-    assert isinstance(run.typed_objectives[0], TwissMatch)
+    assert any(isinstance(o, MinimizeFinalBeta) for o in run.typed_objectives)
+    # The real check: objective_program comes from the LLM path.
     assert run.objective_program is not None
-    assert run.objective_program.name == "test"
+    assert run.objective_program.name == "llm_generated"
 
     events = _step_events(run, "step-objectives")
     assert len(events) == 1
     assert events[0]["status"] == "done"
     assert events[0]["deterministic"] is False
+
+
+def test_populates_via_template_when_beta_target_matches(monkeypatch):
+    """β-target objectives take the deterministic template path even when the
+    LLM is available — templates are cheaper and don't need a network call.
+    """
+
+    def _ok_config(*_a, **_kw):
+        return LLMRuntimeConfig(
+            model="fake",
+            provider="openai",
+            api_key="sk-fake",
+            api_base=AnyUrl("https://fake.example.com/v1"),
+        )
+
+    def _bomb_llm(**_):
+        raise AssertionError("LLM must not be called on the template path")
+
+    monkeypatch.setattr(server_module, "resolve_report_llm_config", _ok_config)
+    from agentic_accelerator_design import objectives_transform as ot_module
+
+    monkeypatch.setattr(ot_module, "_load_litellm_completion", lambda: _bomb_llm)
+
+    run = _run(objectives=["match beta_x = 3.0 m"])
+    _populate_typed_objectives(run)
+
+    assert run.objective_program is not None
+    assert run.objective_program.name == "template_library"
+    events = _step_events(run, "step-objectives")
+    assert len(events) == 1
+    assert events[0]["deterministic"] is True
+
+
+def test_populates_refuses_on_unprocessable_prose_without_llm(monkeypatch):
+    """Load-bearing negative: prose input + no LLM must push a
+    step-objectives status=error event and raise, so ``_run_pipeline``
+    finalizes without launching BO. No silent β-minimization fallback."""
+    from agentic_accelerator_design.objectives_transform import (
+        ObjectivesUnprocessable,
+    )
+
+    def _no_config(*_a, **_kw):
+        raise RuntimeError("no env vars")
+
+    monkeypatch.setattr(server_module, "resolve_report_llm_config", _no_config)
+
+    run = _run(objectives=["maximize momentum resolution at YAGBEND"])
+    import pytest as _pytest
+
+    with _pytest.raises(ObjectivesUnprocessable):
+        _populate_typed_objectives(run)
+
+    events = _step_events(run, "step-objectives")
+    assert len(events) == 1
+    assert events[0]["status"] == "error"
+    assert events[0]["refused"] is True
+    assert "maximize momentum resolution at YAGBEND" in events[0]["untemplated"]
 
 
 def test_populates_deterministic_true_when_objectives_empty_even_with_config(
@@ -170,9 +240,10 @@ def test_populates_deterministic_true_when_objectives_empty_even_with_config(
 
 def test_populates_objective_program_alongside_typed_objectives(monkeypatch, tmp_path):
     """M2 seam: run.objective_program is populated on the same call as
-    run.typed_objectives, and the source is persisted to
+    run.typed_objectives (compat shim), and the source is persisted to
     runs/<id>/objective_program.json so past-run replay + the reporter can
-    surface the LLM's translation."""
+    surface the translation. Post-refactor the deterministic path is named
+    ``template_library``, not ``regex_fallback``."""
 
     def _no_config(*_a, **_kw):
         raise RuntimeError("no env vars set")
@@ -184,7 +255,7 @@ def test_populates_objective_program_alongside_typed_objectives(monkeypatch, tmp
     _populate_typed_objectives(run)
 
     assert run.objective_program is not None
-    assert run.objective_program.name == "regex_fallback"
+    assert run.objective_program.name == "template_library"
     assert "beta_x_match" in run.objective_program.source
     # Artifact was written next to requirements.json / stage_plan.json etc.
     artifact_path = tmp_path / run.run_id / "objective_program.json"
@@ -192,9 +263,11 @@ def test_populates_objective_program_alongside_typed_objectives(monkeypatch, tmp
     import json
 
     payload = json.loads(artifact_path.read_text())
-    assert payload["name"] == "regex_fallback"
+    assert payload["name"] == "template_library"
     assert "def objective(sim_output)" in payload["source"]
     assert isinstance(payload["rationale"], str)
+    # New: expected_targets populated on the template path.
+    assert payload["expected_targets"] == {"beta_x_match": 3.0}
 
 
 # --- _program_kwarg_for: the caller-side gate that supplies a covering

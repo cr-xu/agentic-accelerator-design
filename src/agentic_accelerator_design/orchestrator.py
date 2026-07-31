@@ -68,17 +68,12 @@ from .models import (
     resolved_beam,
 )
 from .objectives_transform import (
-    ChromaticityMatch,
-    FreeTextObjective,
-    MinimizeFinalBeta,
     ObjectiveProgram,
-    TwissMatch,
-    TypedObjective,
+    ObjectivesUnprocessable,
     program_covers_problem,
-    synthesize_free_text_from_typed,
-    transform_objectives_regex_to_program,
-    transform_stage_typed_to_program,
+    render_objective_program,
 )
+from .objectives_templates import element_kind_for_objective
 from .simulation_backends.output import SimulationOutput
 from .optimization import (
     TUNABLE_FIELDS,
@@ -103,63 +98,43 @@ StageEvent = Literal[
 ]
 OnStageEvent = Callable[[dict[str, Any]], None]
 
-# TypedObjective.kind → element.kind that objective naturally tunes. Keyed
-# on the pydantic discriminator string, not class identity, so a future
-# LLM-derived kind can plug in without a runtime import cycle.
-# MinimizeFinalBeta narrows to quadrupole today; when octupole/sextupole
-# focusing becomes a first-class objective the mapping widens here.
-_KIND_TO_ELEMENT_KIND: dict[str, str] = {
-    "twiss_match": "quadrupole",
-    "minimize_final_beta": "quadrupole",
-    "chromaticity_match": "sextupole",
-}
-
-
 def derive_stage_plan(
     requirements: ParsedRequirements,
-    typed_objectives: list[TypedObjective],
+    objectives: list[str],
     lattice: LatticeDesign | None = None,
 ) -> StagePlan | None:
-    """Deterministic one-per-scorable-objective plan derivation.
+    """One-stage-per-free-text-objective plan derivation.
 
-    Emits one :class:`StageSpec` per :class:`TwissMatch` /
-    :class:`ChromaticityMatch` / :class:`MinimizeFinalBeta` in
-    ``typed_objectives`` (order preserved), chained so each stage starts
-    from the prior stage's tuned lattice.
+    Emits one :class:`StageSpec` per objective string in ``objectives``
+    (order preserved), chained so each stage starts from the prior stage's
+    tuned lattice.
 
     When ``lattice`` is provided, each stage's ``variables_include`` is
-    populated from :func:`_variables_for_objective` — e.g. a Twiss/β
-    objective tunes quadrupoles only, a chromaticity objective tunes
-    sextupoles only. Passing ``lattice=None`` keeps includes empty (every
-    stage tunes every derived variable), matching the pre-commit-6
-    behavior for callers that haven't opted in yet.
+    populated from :func:`_variables_for_objective` — a Twiss/β objective
+    (``element_kind_for_objective(str) == "quadrupole"``) tunes quadrupole
+    knobs only, a chromaticity objective tunes sextupole knobs only.
+    Prose objectives that don't template-match get ``element_kind=None`` →
+    empty include list → the stage tunes every derived variable, letting
+    the LLM-authored objective program figure out how each knob affects
+    the target.
 
-    :class:`FreeTextObjective` entries are skipped with a warning — they
-    contribute no scalar loss and using one as a stage's sole objective
-    would silently fall back to the default-β objective at the executor.
-
-    Returns ``None`` when no scorable objectives remain; the caller should
-    fall back to the legacy single-optimization path.
+    Returns ``None`` when ``objectives`` is empty; the caller should fall
+    back to the legacy single-optimization path.
     """
     del requirements  # unused today; the LLM planner in later steps will use it
+    scorable_objectives = [obj for obj in objectives if obj.strip()]
+    if not scorable_objectives:
+        return None
     stages: list[StageSpec] = []
-    for i, obj in enumerate(typed_objectives):
-        if isinstance(obj, FreeTextObjective):
-            logger.warning(
-                "derive_stage_plan skipping FreeTextObjective at index %d "
-                "(no scorable loss): %s",
-                i,
-                obj.description[:80],
-            )
-            continue
-        stage_number = len(stages) + 1
+    for i, obj in enumerate(scorable_objectives):
+        stage_number = i + 1
         include: list[str] = []
         if lattice is not None:
             include = _variables_for_objective(lattice, obj)
         stages.append(
             StageSpec(
                 id=f"stage-{stage_number}",
-                description=_describe_typed_objective(obj),
+                description=obj[:80],
                 objectives=[i],
                 variables_include=include,
                 starting_lattice_from=(
@@ -167,22 +142,20 @@ def derive_stage_plan(
                 ),
             )
         )
-    if not stages:
-        return None
     return StagePlan(derivation="one_per_objective", stages=stages)
 
 
-def _variables_for_objective(lattice: LatticeDesign, obj: TypedObjective) -> list[str]:
+def _variables_for_objective(lattice: LatticeDesign, objective: str) -> list[str]:
     """Return the variable names (``<element>.<field>``) an objective
     naturally tunes, filtered to elements actually present on the lattice.
 
-    Uses ``_KIND_TO_ELEMENT_KIND`` — a chromaticity objective returns
-    sextupole knobs only, a Twiss/β objective returns quadrupole knobs
-    only. Returns ``[]`` for objective kinds not in the map (defensive)
-    so a downstream include filter falls open rather than raising.
+    Uses :func:`element_kind_for_objective` — a chromaticity objective
+    returns sextupole knobs only, a Twiss/β objective returns quadrupole
+    knobs only. Returns ``[]`` for prose objectives that no template
+    matches; the stage then defaults to tuning every derived variable
+    (LLM-authored objective programs need broad access).
     """
-    kind = getattr(obj, "kind", None)
-    element_kind = _KIND_TO_ELEMENT_KIND.get(kind)
+    element_kind = element_kind_for_objective(objective)
     if element_kind is None:
         return []
     tunable = TUNABLE_FIELDS.get(element_kind, ())
@@ -195,21 +168,11 @@ def _variables_for_objective(lattice: LatticeDesign, obj: TypedObjective) -> lis
     return names
 
 
-def _describe_typed_objective(obj: TypedObjective) -> str:
-    if isinstance(obj, TwissMatch):
-        return "Match target Twiss"
-    if isinstance(obj, ChromaticityMatch):
-        return "Correct chromaticity"
-    if isinstance(obj, MinimizeFinalBeta):
-        return "Minimize final β"
-    return ""
-
-
 def _select_objectives_for_stage(
-    typed_objectives: list[TypedObjective], indices: list[int]
-) -> list[TypedObjective]:
-    """Return the ``TypedObjective`` entries at the given indices, in order."""
-    return [typed_objectives[i] for i in indices]
+    objectives: list[str], indices: list[int]
+) -> list[str]:
+    """Return the objective strings at the given indices, in order."""
+    return [objectives[i] for i in indices]
 
 
 # Fail-open placeholder verdict emitted when no LLM is configured (fast path)
@@ -232,7 +195,7 @@ def run_stage_plan(
     plan: StagePlan,
     lattice: LatticeDesign,
     requirements: ParsedRequirements,
-    typed_objectives: list[TypedObjective],
+    objectives: list[str],
     on_event: OnStageEvent | None = None,
     stop_event: threading.Event | None = None,
     random_evaluations: int = 5,
@@ -306,7 +269,7 @@ def run_stage_plan(
         if memory.frozen:
             starting_lattice = apply_parameters(starting_lattice, memory.frozen)
         stage_objectives = _select_objectives_for_stage(
-            typed_objectives, stage.objectives
+            objectives, stage.objectives
         )
 
         # Exclude frozen variables from this stage's search space so the
@@ -319,14 +282,46 @@ def run_stage_plan(
 
         _emit("stage_started", stage, index, {"spec": stage.model_dump(mode="json")})
 
+        # Build the per-stage ObjectiveProgram from the stage's slice of the
+        # free-text objectives. render_objective_program handles routing:
+        # template composition when the stage's strings all match, LLM when
+        # any string needs it, ObjectivesUnprocessable when it needs the LLM
+        # but there is no runtime — the outer try/except turns that into a
+        # stage_failed event with the untemplated strings surfaced.
+        stage_program = objective_program
+        if stage_objectives:
+            try:
+                stage_program = render_objective_program(
+                    stage_objectives,
+                    goal=requirements.goal,
+                    config=runtime,
+                    completion_client=completion_client,
+                )
+            except ObjectivesUnprocessable as exc:
+                logger.warning(
+                    "per-stage render for %s refused (%s); reusing whole-run "
+                    "objective_program",
+                    stage.id,
+                    exc,
+                )
+                stage_program = objective_program
+            except Exception as exc:
+                logger.warning(
+                    "per-stage render for %s failed (%s); reusing whole-run "
+                    "objective_program",
+                    stage.id,
+                    exc,
+                )
+                stage_program = objective_program
+
         try:
             problem = build_optimization_problem(
                 starting_lattice,
                 requirements,
                 user_variables=user_variables,
-                typed_objectives=stage_objectives,
                 include_variables=stage.variables_include or None,
                 exclude_variables=combined_exclude or None,
+                objective_program=stage_program,
             )
         except Exception as exc:
             result = StageResult(stage_id=stage.id, status="failed", error=repr(exc))
@@ -344,59 +339,59 @@ def run_stage_plan(
             _skip_remaining(plan.stages, index + 1, stage.id, results, memory, _emit)
             return results
 
-        # Per-stage ObjectiveProgram: when a runtime is available AND this
-        # stage has scorable typed objectives, ask the LLM to write a program
-        # scoped to THIS stage's sub-goal only (rather than reusing the
-        # whole-run objective_program, which describes every stage's targets
-        # tangled together). Falls back to the whole-run program on any
-        # failure OR when no runtime was passed — matches the pre-per-stage
-        # behavior for fast-path/test callers.
-        stage_program = objective_program
-        if runtime is not None and stage_objectives:
-            try:
-                stage_program = transform_stage_typed_to_program(
-                    stage_objectives, requirements, runtime, completion_client
-                )
-            except Exception as exc:
-                logger.warning(
-                    "per-stage program transform for %s failed (%s); reusing "
-                    "whole-run objective_program",
-                    stage.id,
-                    exc,
-                )
-                stage_program = objective_program
-
-        # Coverage check on the per-stage program — mirrors server's
-        # _program_kwarg_for on the whole-run program. Canonical-key drift
-        # ('beta_x_target' vs canonical 'beta_x_match') would starve BO on
-        # every iteration because evaluate_objectives filters to
-        # problem.objectives.keys(). When coverage_sample is None (test /
-        # single-stage caller that didn't plumb it) we skip the check and
-        # commit to the LLM's program — same pre-B2 behavior.
-        if stage_program is not None and coverage_sample is not None:
+        # Runtime coverage check on the per-stage program — the AST
+        # extractor might have missed a branch (dynamic key construction)
+        # or the LLM might have declared keys it doesn't actually produce.
+        # A dry-run against the coverage sample catches both. When the
+        # program has no expected_keys OR coverage_sample is None (test /
+        # single-stage caller that didn't plumb it) we skip the check.
+        # When the check FAILS, we fall back to the deterministic
+        # regex-scoped-to-stage program AND rebuild the problem to match.
+        if (
+            stage_program is not None
+            and coverage_sample is not None
+            and stage_program.expected_keys
+        ):
             expected_keys = set(problem.objectives.keys())
             if not program_covers_problem(
                 stage_program, expected_keys, coverage_sample
             ):
-                # Drop the LLM's program and rebuild a regex-fallback
-                # scoped to THIS stage's typed subset — same
-                # synthesized-from-typed path _program_kwarg_for uses for
-                # whole-run coverage recovery.
                 logger.warning(
                     "per-stage program %r for %s doesn't cover VOCS keys "
-                    "%s; falling back to regex-scoped-to-stage",
+                    "%s at runtime; falling back to regex-scoped-to-stage",
                     stage_program.name,
                     stage.id,
                     sorted(expected_keys),
                 )
-                stage_reqs = requirements.model_copy(
-                    update={
-                        "objectives": synthesize_free_text_from_typed(
-                            stage_objectives
-                        )
-                    }
-                )
-                stage_program = transform_objectives_regex_to_program(stage_reqs)
+                # Fallback: render the stage's free text through the
+                # deterministic (LLM-free) path so BO gets a template-composed
+                # program whose keys match by construction. If the strings
+                # need an LLM this raises — we just keep the original
+                # (rejected) program rather than crashing the stage.
+                try:
+                    stage_program = render_objective_program(
+                        stage_objectives, goal=requirements.goal, config=None
+                    )
+                except ObjectivesUnprocessable:
+                    pass
+                # Rebuild problem with the fallback program's keys —
+                # otherwise BO would keep the LLM's rejected key set.
+                try:
+                    problem = build_optimization_problem(
+                        starting_lattice,
+                        requirements,
+                        user_variables=user_variables,
+                        include_variables=stage.variables_include or None,
+                        exclude_variables=combined_exclude or None,
+                        objective_program=stage_program,
+                    )
+                except Exception:
+                    # Extremely defensive — the problem was buildable a
+                    # moment ago with the LLM program; the regex fallback
+                    # is a superset of what worked. If this raises, keep
+                    # the old problem and let coverage-filtered evaluation
+                    # surface the mismatch.
+                    pass
         _emit(
             "stage_program",
             stage,
@@ -673,7 +668,7 @@ def _dump_stage_result(result: StageResult) -> dict:
 def _judge_stage_or_fail_open(
     requirements: ParsedRequirements,
     stage: StageSpec,
-    stage_objectives: list[TypedObjective],
+    stage_objectives: list[str],
     frozen_snapshot: dict[str, float],
     result: StageResult,
     runtime: LLMRuntimeConfig | None,

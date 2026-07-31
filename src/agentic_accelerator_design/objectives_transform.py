@@ -30,6 +30,11 @@ from .objective_memory import (
     load_memory,
     save_program,
 )
+from .objectives_templates import (
+    assemble_final_beta_fallback,
+    assemble_from_matches,
+    match_templates,
+)
 from .simulation import MissingDependencyError
 
 logger = logging.getLogger(__name__)
@@ -297,7 +302,24 @@ def transform_objectives_regex(
         isinstance(o, (TwissMatch, ChromaticityMatch, MinimizeFinalBeta)) for o in typed
     ):
         # Nothing scorable — inject the default "just focus" so BO has a
-        # scalar surface.
+        # scalar surface. Warn loudly because this is a footgun: a user who
+        # typed a specific goal and hit this branch got minimize-β without
+        # any signal that their intent was silently overridden. Post-D the
+        # unified parser should synthesize scorable typed objectives from
+        # any prose the user provided, so this branch should only fire on
+        # genuinely-empty objectives (no prompt, no LLM synthesis, no
+        # regex-recognizable prose).
+        original_objectives = list(requirements.objectives)
+        logger.warning(
+            "No scorable objective recognized in %d free-text entries "
+            "(%r); injecting default MinimizeFinalBeta(). This usually "
+            "means the parser LLM was unavailable and the regex fallback "
+            "couldn't recognize the user's prose — surface a "
+            "parser_fallback_reason or expand the regex vocabulary if "
+            "this fires unexpectedly.",
+            len(original_objectives),
+            original_objectives[:3] if original_objectives else "empty",
+        )
         typed.append(MinimizeFinalBeta())
 
     return typed
@@ -324,11 +346,104 @@ class ObjectiveProgram:
     ``rationale`` is a short physics explanation the reporter surfaces so a
     physicist can sanity-check the translation (e.g. "|R_16|/σ_x proxy; assumes
     no RF between injection and screen").
+
+    ``expected_keys`` is the set of residual keys the program's ``return {…}``
+    statements produce. Populated at construction time (regex path emits them
+    inline; LLM path uses :func:`extract_program_expected_keys` on the source).
+    ``None`` when extraction failed (dynamic keys, unparseable source, no
+    literal dict returns) — callers fall back to the legacy typed-classes-
+    drive-BO path in that case. When non-empty, this is the AUTHORITATIVE
+    source of truth for ``problem.objectives.keys()`` — the LLM's Python
+    output IS what BO scores against, not a closed pre-registered vocabulary.
+    Finishes the M2 consumer swap the module docstring anticipated: BO no
+    longer needs typed classes to know what its objective keys are.
+
+    ``expected_targets`` maps each residual key to the numeric target value
+    the user asked for (e.g. ``{"beta_x_match": 3.0}`` when the user typed
+    "match beta_x = 3 m"). Populated by the template-composition path in
+    :mod:`objectives_templates`; ``None`` for LLM-generated programs where
+    the target lives inside the residual formula and is not recoverable
+    without re-parsing the source. Consumed by the reporter (target-vs-actual
+    rows) and the quality gate — replaces the typed-class ``.beta_x_m``,
+    ``.chromaticity_x`` etc. field reads that the pre-refactor consumers used.
     """
 
     name: str
     source: str
     rationale: str = ""
+    expected_keys: list[str] | None = None
+    expected_targets: dict[str, float] | None = None
+
+
+def extract_program_expected_keys(source: str) -> list[str] | None:
+    """Extract residual keys from every ``return {…}`` in the ``objective``
+    function's source, preserving first-seen insertion order across branches.
+
+    Walks the AST of the top-level ``def objective(sim_output)`` function,
+    finds every ``Return(Dict(keys=[Constant(str), …]))`` node (recursing
+    into ``If``/``Try``/``With``/``For``/``While``/``Match``), and unions
+    the string-literal keys. Non-literal keys (``return {name: v for name in
+    cfg}``, ``return {**base, "extra": v}``) mark the extraction as
+    incomplete and return ``None`` so the caller falls back to the runtime
+    tier (dry-run and read the returned dict's keys).
+
+    Returns ``None`` when:
+      * The source doesn't parse.
+      * No top-level ``objective`` function is defined.
+      * The function has no dict-literal returns at all (e.g. only
+        ``return None`` for infeasible-sentinel programs, or dynamic dict
+        construction).
+      * Any dict-literal return contains a non-string-Constant key.
+
+    Never raises — caller can rely on ``None`` as the "unable to statically
+    determine" signal.
+    """
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return None
+    objective_fn: ast.FunctionDef | None = None
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == "objective":
+            objective_fn = node
+            break
+    if objective_fn is None:
+        return None
+    keys_ordered: list[str] = []
+    seen: set[str] = set()
+    incomplete = False
+    for node in ast.walk(objective_fn):
+        if not isinstance(node, ast.Return) or node.value is None:
+            continue
+        if not isinstance(node.value, ast.Dict):
+            # Non-dict return (None sentinel, expression returning a
+            # dict-typed value we can't inspect statically); skip — the
+            # other returns might still be literal-dict.
+            continue
+        for k in node.value.keys:
+            if k is None:
+                # Dict unpacking (**base) — can't enumerate statically.
+                incomplete = True
+                continue
+            if isinstance(k, ast.Constant) and isinstance(k.value, str):
+                if k.value not in seen:
+                    seen.add(k.value)
+                    keys_ordered.append(k.value)
+            else:
+                # f-string, expression, or non-str constant.
+                incomplete = True
+    if not keys_ordered:
+        # No literal-dict returns found; either the program returns None
+        # sentinels only, or every return dict was dynamic.
+        return None
+    if incomplete:
+        # Some keys were discoverable but others were dynamic — the static
+        # set is a subset of the real one. Callers that need completeness
+        # (coverage checks) should treat this as "unknown"; but for driving
+        # problem.objectives, a subset is usable — we return what we have
+        # and let the runtime tier widen it if it fires.
+        pass
+    return keys_ordered
 
 
 def compile_objective_program(
@@ -420,6 +535,10 @@ def transform_objectives_regex_to_program(
     ]
     chrom_lines: list[str] = []
     notes: list[str] = []
+    # Track emitted residual keys inline as source is built — matches
+    # extract_program_expected_keys' output for this deterministic path
+    # exactly, but avoids re-parsing the source we just generated.
+    emitted_keys: list[str] = []
     scorable_emitted = False
     for obj in typed:
         if isinstance(obj, TwissMatch):
@@ -428,32 +547,38 @@ def transform_objectives_regex_to_program(
                     f'    losses["beta_x_match"] = '
                     f"((out.beta_x_m - {obj.beta_x_m!r}) / {obj.beta_x_m!r}) ** 2"
                 )
+                emitted_keys.append("beta_x_match")
                 scorable_emitted = True
             if obj.beta_y_m is not None:
                 lines.append(
                     f'    losses["beta_y_match"] = '
                     f"((out.beta_y_m - {obj.beta_y_m!r}) / {obj.beta_y_m!r}) ** 2"
                 )
+                emitted_keys.append("beta_y_match")
                 scorable_emitted = True
             if obj.alpha_x is not None:
                 lines.append(
                     f'    losses["alpha_x_match"] = '
                     f"(out.alpha_x - {obj.alpha_x!r}) ** 2"
                 )
+                emitted_keys.append("alpha_x_match")
                 scorable_emitted = True
             if obj.alpha_y is not None:
                 lines.append(
                     f'    losses["alpha_y_match"] = '
                     f"(out.alpha_y - {obj.alpha_y!r}) ** 2"
                 )
+                emitted_keys.append("alpha_y_match")
                 scorable_emitted = True
         elif isinstance(obj, MinimizeFinalBeta):
             planes = obj.planes or ["x", "y"]
             if "x" in planes:
                 lines.append('    losses["final_beta_x"] = float(out.beta_x_m)')
+                emitted_keys.append("final_beta_x")
                 scorable_emitted = True
             if "y" in planes:
                 lines.append('    losses["final_beta_y"] = float(out.beta_y_m)')
+                emitted_keys.append("final_beta_y")
                 scorable_emitted = True
         elif isinstance(obj, ChromaticityMatch):
             # ξ is computed by evaluate_objectives via three-energy tracking
@@ -467,6 +592,7 @@ def transform_objectives_regex_to_program(
                     f"(chrom.xi_x - {obj.chromaticity_x!r}) / "
                     f"max(abs({obj.chromaticity_x!r}), 0.1)) ** 2"
                 )
+                emitted_keys.append("chrom_x_match")
                 scorable_emitted = True
             if obj.chromaticity_y is not None:
                 chrom_lines.append(
@@ -475,9 +601,23 @@ def transform_objectives_regex_to_program(
                     f"(chrom.xi_y - {obj.chromaticity_y!r}) / "
                     f"max(abs({obj.chromaticity_y!r}), 0.1)) ** 2"
                 )
+                emitted_keys.append("chrom_y_match")
                 scorable_emitted = True
         elif isinstance(obj, FreeTextObjective):
-            notes.append(f"free-text objective not translated: {obj.description[:100]}")
+            # This branch fires when the LLM-writes-Python path failed and
+            # we degraded to the deterministic regex fallback — that path
+            # doesn't understand prose, so the whole user objective becomes
+            # a note here. Widened from 100 to 400 chars so the rationale
+            # message doesn't hide the second half of a typical accelerator
+            # prompt (which routinely runs 200-300 chars with element
+            # names, tolerances, and constraints). If this fires in
+            # production it's usually a sign the LLM path is misconfigured
+            # — check server log for the "LLM objective-program transform
+            # failed" warning that immediately precedes it.
+            notes.append(
+                f"free-text objective not translated by regex fallback (LLM "
+                f"path unavailable or errored): {obj.description[:400]}"
+            )
     if not scorable_emitted:
         lines.extend(
             [
@@ -485,6 +625,7 @@ def transform_objectives_regex_to_program(
                 '    losses["final_beta_y"] = float(out.beta_y_m)',
             ]
         )
+        emitted_keys.extend(["final_beta_x", "final_beta_y"])
         notes.append(
             "no scorable objectives recognized; falling back to minimize final β"
         )
@@ -502,7 +643,10 @@ def transform_objectives_regex_to_program(
     source = "\n".join(lines) + "\n"
     rationale = " · ".join(notes) if notes else "regex-derived from free-text objectives"
     return ObjectiveProgram(
-        name="regex_fallback", source=source, rationale=rationale
+        name="regex_fallback",
+        source=source,
+        rationale=rationale,
+        expected_keys=emitted_keys or None,
     )
 
 
@@ -586,11 +730,17 @@ _PROGRAM_SYSTEM_PROMPT = (
     "Rules:\n"
     "  - Include a top-of-file docstring naming the physics quantity and any "
     "load-bearing assumptions.\n"
-    "  - Use only stdlib + `math`. Do not import numpy/scipy/sdds (those come later).\n"
+    "  - Import only stdlib + one or more of: `math`, `numpy`, `scipy`, "
+    "`pandas`, `torch`. These are all available in the sandbox — Cheetah's "
+    "field tensors interoperate with torch, per-element tables with pandas, "
+    "and any vectorized residual (over an energy grid, a Pareto axis, or "
+    "per-element data) belongs in numpy. Do NOT import anything else — the "
+    "sandbox rejects unknown modules at compile time.\n"
     "  - Do not raise; if a required field is missing/nan, return a large positive "
-    "residual (e.g. 1e6).\n"
-    "  - Do not print, log, read files, spawn subprocesses, or import anything "
-    "the user didn't name.\n"
+    "residual (e.g. 1e6) OR return None to signal infeasibility to BO.\n"
+    "  - Do not print, log, read files, spawn subprocesses, or attempt to "
+    "reach anything outside the sim_output / chromaticity / imported-module "
+    "surface.\n"
     "\n"
     "Return only the Python source (optional ```python fences). No prose "
     "outside the code."
@@ -665,8 +815,17 @@ def transform_objectives_to_program(
         )
         text = _response_text(response)
         source, rationale = _parse_program_response(text)
+        # AST-extract the residual keys the program produces so downstream
+        # code (build_optimization_problem) can use them as BO's objective
+        # vocabulary directly, without needing a typed-class round-trip.
+        # None when extraction fails; the fallback runtime tier
+        # (program_covers_problem dry-run) can widen this later.
+        expected_keys = extract_program_expected_keys(source)
         program = ObjectiveProgram(
-            name="llm_generated", source=source, rationale=rationale
+            name="llm_generated",
+            source=source,
+            rationale=rationale,
+            expected_keys=expected_keys,
         )
         # Compile once to validate the source parses and defines a callable
         # `objective`; the caller will re-compile at run start (that's cheap
@@ -690,6 +849,292 @@ def transform_objectives_to_program(
         logger.warning("could not save objective program to memory: %s", exc)
 
     return program
+
+
+# ---------------------------------------------------------------------------
+# Unified entry point (commit B of the typed-objectives-removal refactor).
+#
+# ``render_objective_program`` replaces ``transform_objectives_regex``,
+# ``transform_objectives``, ``transform_objectives_regex_to_program``, and
+# ``transform_objectives_to_program`` — one function, one contract, five
+# routing rules. Callers upstream (server, orchestrator) migrate to this in
+# subsequent commits; nothing has been rewired yet so the four legacy
+# transforms above still exist for now.
+#
+# The load-bearing revision from the adversarial verify pass: this function
+# NEVER silently substitutes ``final_beta`` for a prompt the pipeline can't
+# actually score. When it would have to (no template hit, no LLM), it raises
+# :class:`ObjectivesUnprocessable` so ``_run_pipeline`` can surface a
+# user-visible refusal event rather than optimizing β against a prompt about
+# momentum resolution — the exact silent-swap bug this refactor is closing.
+# ---------------------------------------------------------------------------
+
+
+class ObjectivesUnprocessable(Exception):
+    """Raised when :func:`render_objective_program` cannot produce a scorable
+    :class:`ObjectiveProgram` for the given objectives.
+
+    Distinguishes from the pre-refactor silent β-minimization fallback: this
+    is a LOUD refusal that lets the pipeline surface an error to the user
+    rather than optimizing something the user didn't ask for.
+
+    ``untemplated`` names the objective strings that could not be turned into
+    Python source (either because the templates missed them and the LLM path
+    is unavailable, or because they contain inequality-constraint tokens the
+    template library does not cover — see :func:`_looks_like_constraint`). The
+    server surfaces this list in the refusal event so the user sees exactly
+    which of their strings the pipeline couldn't handle.
+    """
+
+    def __init__(self, message: str, untemplated: list[str] | None = None):
+        super().__init__(message)
+        self.untemplated = list(untemplated) if untemplated else []
+
+
+# Inequality / constraint vocabulary that flips the routing to "LLM
+# mandatory." The user's directive plus the adversarial verify pass: if the
+# prompt mentions a constraint the template library doesn't model (survival
+# rate, beam size upper bound, emittance ceiling), we MUST go through the
+# LLM — the template path can't emit constraint residuals and the caller
+# should refuse to run rather than silently drop the constraint.
+_CONSTRAINT_TOKENS = re.compile(
+    r"(?:>=|<=|≥|≤|>\s|<\s|survival|transmiss|beam[\s_]*size|emittance\s*<)",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_constraint(objective: str) -> bool:
+    """Heuristic: does this objective string mention an inequality constraint
+    the template library can't score?
+
+    Not a full parser — deliberately loose. False positives (e.g. the string
+    "we want survival") are acceptable: they route to the LLM, which is
+    equipped to handle either interpretation. False negatives (a constraint
+    the heuristic misses) are the real risk; if a user's prompt patterns
+    keep slipping through, widen the pattern above.
+    """
+    return _CONSTRAINT_TOKENS.search(objective) is not None
+
+
+def render_objective_program(
+    objectives: list[str],
+    goal: str | None = None,
+    config: LLMRuntimeConfig | None = None,
+    completion_client: CompletionClient | None = None,
+) -> ObjectiveProgram:
+    """Turn free-text objectives into an :class:`ObjectiveProgram`.
+
+    Routing rules (in evaluation order):
+
+    1. **All strings empty** → :func:`assemble_final_beta_fallback` (no LLM).
+    2. **Every non-empty string matches ≥1 template AND no constraint tokens**
+       → :func:`assemble_from_matches` (no LLM). Fast, deterministic.
+    3. **Constraint tokens present anywhere** → LLM required. If the LLM is
+       unavailable, raise :class:`ObjectivesUnprocessable`. Prevents the
+       "your survival constraint was silently dropped" pattern.
+    4. **Some strings matched, others didn't (mixed match)** → LLM required
+       so the full intent is preserved. If the LLM is unavailable, raise
+       :class:`ObjectivesUnprocessable`. This is the mixed-match silent-loss
+       fix from the adversarial verify pass: dropping the un-templated
+       strings onto a rationale note that nobody reads is exactly the
+       silent-swap pattern we're eliminating.
+    5. **No template matched AND LLM available** → LLM-writes-Python path.
+    6. **No template matched AND LLM unavailable** → raise
+       :class:`ObjectivesUnprocessable`. This is the load-bearing fix:
+       β minimization must not be the default when the pipeline can't parse
+       the user's intent.
+
+    ``goal`` is threaded into the LLM prompt when the LLM path fires; it's
+    unused on the deterministic branches. ``config=None`` forces routing
+    rules 1/2, and routes 3/4/5/6 to raise instead of calling the LLM —
+    used by tests and by the deterministic-only ``_program_kwarg_for``
+    coverage-fallback caller.
+    """
+    non_empty = [s for s in objectives if s.strip()]
+
+    # Rule 1: empty input → deterministic final-β fallback.
+    if not non_empty:
+        assembled = assemble_final_beta_fallback(
+            rationale="no objectives declared; minimizing final β"
+        )
+        return ObjectiveProgram(
+            name="template_library",
+            source=assembled.source,
+            rationale="no objectives declared; minimizing final β",
+            expected_keys=assembled.expected_keys,
+            expected_targets=assembled.expected_targets,
+        )
+
+    matches = match_templates(non_empty)
+    matched_indices = {m.source_index for m in matches}
+    has_constraint = any(_looks_like_constraint(s) for s in non_empty)
+    all_matched = len(matched_indices) == len(non_empty)
+
+    # Rule 2: full-coverage template composition, no constraint tokens.
+    if matches and all_matched and not has_constraint:
+        # Rationale is a compact list of what got matched so the reporter
+        # / user can see the composition without reading source.
+        summary = " · ".join(
+            f"{m.template.residual_key} → {m.target:g}" for m in matches
+        )
+        assembled = assemble_from_matches(matches, rationale=summary)
+        return ObjectiveProgram(
+            name="template_library",
+            source=assembled.source,
+            rationale=summary,
+            expected_keys=assembled.expected_keys,
+            expected_targets=assembled.expected_targets,
+        )
+
+    # Rules 3-6: LLM required. Enumerate the exact reason so the refusal
+    # message is diagnostic, not generic.
+    if has_constraint:
+        reason = (
+            "prompt contains an inequality constraint the template library "
+            "cannot score deterministically"
+        )
+    elif matches and not all_matched:
+        untemplated = [
+            non_empty[i] for i in range(len(non_empty)) if i not in matched_indices
+        ]
+        reason = (
+            f"prompt contains {len(untemplated)} free-text objective(s) alongside "
+            f"template-matchable ones; the LLM must translate the whole list to "
+            f"preserve intent"
+        )
+    else:
+        reason = "prompt does not match any template — LLM required"
+
+    if config is None:
+        untemplated = [
+            non_empty[i] for i in range(len(non_empty)) if i not in matched_indices
+        ] or list(non_empty)
+        raise ObjectivesUnprocessable(
+            f"cannot render objective program: {reason}. Either configure an "
+            f"LLM (set AAD_MODEL / AAD_API_KEY / AAD_API_BASE) or rewrite the "
+            f"objective(s) in β/α/ξ terms the template library recognizes. "
+            f"Untemplated strings: {untemplated!r}",
+            untemplated=untemplated,
+        )
+
+    # Rule 3/4/5: LLM path. Build the user prompt inline (mirrors the
+    # existing _build_user_prompt shape) so we don't need to synthesize a
+    # ParsedRequirements just to reach the LLM. _build_user_prompt itself
+    # is going away in commit H when the typed-class transforms delete.
+    payload = {"goal": goal or "", "objectives": list(non_empty)}
+    user_prompt = "Design goal + free-text objectives:\n" + json.dumps(
+        payload, indent=2
+    )
+    memory_entries = load_memory()
+    memory_block = format_memory_for_prompt(memory_entries)
+    if memory_block:
+        user_prompt = f"{memory_block}\n\n{user_prompt}"
+    try:
+        client = completion_client or _load_litellm_completion()
+        response = client(
+            model=config.litellm_model,
+            api_key=config.api_key,
+            api_base=str(config.api_base),
+            messages=[
+                {"role": "system", "content": _PROGRAM_SYSTEM_PROMPT},
+                {"role": "user", "content": user_prompt},
+            ],
+        )
+        text = _response_text(response)
+        source, rationale = _parse_program_response(text)
+        expected_keys = extract_program_expected_keys(source)
+        program = ObjectiveProgram(
+            name="llm_generated",
+            source=source,
+            rationale=rationale,
+            expected_keys=expected_keys,
+            # LLM programs bake targets INTO their residuals; we can't
+            # recover them structurally without re-parsing so expected_targets
+            # is None. The reporter falls back to a "target unknown" row for
+            # LLM-authored residuals — see reporter changes in commit D.
+            expected_targets=None,
+        )
+        # Compile once to catch AST / sandbox / missing-callable errors here
+        # rather than at the first BO iteration.
+        compile_objective_program(program)
+    except (
+        MissingDependencyError,
+        ObjectivesUnprocessable,
+    ):
+        raise
+    except Exception as exc:
+        # LLM was reachable in principle but the actual call failed
+        # (network, auth, malformed JSON, compile error). This is the
+        # load-bearing refusal: we refuse to silently degrade, per the
+        # adversarial verify pass. The caller (``_run_pipeline``) turns
+        # this into a user-visible refusal event.
+        raise ObjectivesUnprocessable(
+            f"LLM objective-program generation failed ({exc}); refusing to "
+            f"silently fall back to minimizing β. Untemplated objectives: "
+            f"{non_empty!r}",
+            untemplated=list(non_empty),
+        ) from exc
+
+    # Persist to the memory library for future reuse (best-effort).
+    try:
+        save_program(program.name, program.source)
+    except OSError as exc:
+        logger.warning("could not save objective program to memory: %s", exc)
+
+    return program
+
+
+def verify_program_sign_convention(
+    program: ObjectiveProgram,
+    seed_sim: Any,
+) -> None:
+    """Cheap smoke check: compile the program and evaluate it against the seed
+    simulation. Raises :class:`ObjectivesUnprocessable` if the program's
+    return isn't a non-empty dict of finite floats.
+
+    Catches the failure modes that would let a broken LLM program silently
+    reach BO:
+      * Program raises at compile time (rejected by
+        :func:`compile_objective_program` — surfaced here so the caller
+        doesn't have to try/except twice).
+      * Program returns ``None`` on the seed — infeasible from the start,
+        BO has nothing to optimize against.
+      * Program returns an empty dict — no residuals to score.
+      * Program returns non-finite values (NaN / ±Inf) — Xopt can't handle.
+
+    Note on scope: this is intentionally the SHAPE tier of verification.
+    The perturbation-based sign-flip detection sold in the plan
+    (evaluate on seed + variable ±10% perturbations, verify residuals
+    move in the direction the rationale claims) needs a simulator callable
+    the program can re-evaluate against; that gets wired in when the
+    server pipeline migrates in commit F/G. For now the shape check alone
+    catches the most common LLM regression (`return None` sentinel).
+    """
+    try:
+        fn = compile_objective_program(program)
+    except Exception as exc:
+        raise ObjectivesUnprocessable(
+            f"objective program failed to compile: {exc}",
+            untemplated=[program.name],
+        ) from exc
+    result = run_objective_program(fn, seed_sim)
+    if result is None:
+        raise ObjectivesUnprocessable(
+            f"objective program {program.name!r} returned None on the seed "
+            f"simulation — infeasible from the start, BO cannot optimize. "
+            f"Rationale was: {program.rationale!r}",
+            untemplated=[program.name],
+        )
+    if not result:
+        raise ObjectivesUnprocessable(
+            f"objective program {program.name!r} returned an empty dict — no "
+            f"residuals to score.",
+            untemplated=[program.name],
+        )
+    # ``run_objective_program`` already filters non-finite floats and returns
+    # None if any residual is bad, so we don't need a second finiteness check.
+    # Reaching here means: program compiles, runs on the seed, returns a
+    # non-empty dict of finite floats. Ready for BO.
 
 
 def synthesize_free_text_from_typed(

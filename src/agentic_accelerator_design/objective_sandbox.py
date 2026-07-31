@@ -54,14 +54,34 @@ logger = logging.getLogger(__name__)
 
 # --- Allowlists --------------------------------------------------------------
 
-# Modules the objective function is allowed to import. The system prompt
-# constrains the LLM to "Use only stdlib + `math`. Do not import numpy /
-# scipy / sdds." Widening this set is a policy call — every added module
-# is new attack surface. Additions should:
-#   * be pure-stdlib (no C extensions that could expose ctypes / cffi)
-#   * have no filesystem, subprocess, or network side effects
-#   * have a real physics-computation use case
-_ALLOWED_IMPORTS: frozenset[str] = frozenset({"math"})
+# Modules the objective function is allowed to import. Widening beyond
+# `math` was requested to unblock physicist-friendly programs: Cheetah's
+# fields are torch tensors so the LLM currently has to `.item()` every
+# value one-at-a-time; a per-element residual over a Pareto axis wants
+# numpy vector ops; a chromaticity residual across an energy grid wants
+# scipy interpolation. All four added modules are already Xopt transitive
+# deps, so import cost is zero on any environment that runs BO. Adding a
+# module here IS a real attack-surface widening — each import runs the
+# target module's __init__ inside our process — but the alternative
+# (LLM writes Python that can't touch the numeric libraries the pipeline
+# is already built on) makes the M2 consumer-swap intent hollow.
+#
+# Additions should:
+#   * already be installed as a transitive dep of the pipeline (no new
+#     supply-chain surface)
+#   * expose no obvious filesystem / subprocess / network sinks in their
+#     top-level API
+#   * have a physics-computation use case a physicist would actually
+#     reach for in an objective function
+#
+# Future work (per user request): let the run's LLM system prompt or
+# RunConfig declare a per-run conda/venv name; the executor resolves that
+# env and dispatches the objective program subprocess against it. That's
+# a bigger change (touches ExecutionBackend + cost tracking) — for now,
+# ship a curated allowlist covering the packages Xopt already brings in.
+_ALLOWED_IMPORTS: frozenset[str] = frozenset(
+    {"math", "numpy", "scipy", "pandas", "torch"}
+)
 
 # Builtin names the objective function's namespace exposes. Everything
 # NOT in this set is invisible to the sandboxed code, including all

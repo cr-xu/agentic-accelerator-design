@@ -1,9 +1,20 @@
 """End-to-end fast-path test: both lattice_file_path and beam_file_path set.
 
+Post-D unified-parser contract: the parser step ALWAYS runs. When the LLM
+config is unresolvable (as in these tests where ``resolve_report_llm_config``
+is monkey-patched to raise), the parser falls back to a deterministic
+ParsedRequirements built from the uploaded beam file — preserving the
+"CI/tests never need network" story as a specific corner rather than as
+the default. The planner step is still skipped because ``lattice_file_path``
+supplies the lattice authoritatively; that's a different branch
+(``_design_from_lattice_file``) untouched by the D refactor.
+
 Proves that with a user-supplied .lte plus a user-supplied beam file, the
-full pipeline runs from `_run_pipeline` through optimization without
-touching the LLM parser or the LLM planner — those get monkeypatched to
-raise so any accidental call fails the test.
+full pipeline runs from ``_run_pipeline`` through optimization with:
+  * ``step-parser`` fired (mode=deterministic when LLM config unavailable)
+  * ``step-planner`` skipped (lattice supplied by file)
+  * no live network / LLM call reached
+  * a real BO run and deterministic report emitted
 """
 
 import asyncio
@@ -121,8 +132,10 @@ def test_full_fast_path_never_calls_llm_and_produces_tuned_lattice(
     assert payload["stage_reports"][0]["status"] == "done"
     assert run.report_name and "Optimized" in run.report_name
 
-    # Wire protocol tells the truth: the parser and planner steps were
-    # skipped, not run to `done`. The frontend keys its grey-out on this.
+    # Wire protocol tells the truth. Post-D unified parser:
+    #   * parser runs (running → done) in deterministic-fallback mode
+    #     because resolve_report_llm_config was monkey-patched to raise.
+    #   * planner is skipped because lattice_file_path supplies the lattice.
     step_events = [
         e["data"]
         for e in run._history
@@ -131,12 +144,14 @@ def test_full_fast_path_never_calls_llm_and_produces_tuned_lattice(
     ]
     parser_statuses = [d["status"] for d in step_events if d["step"] == "step-parser"]
     planner_statuses = [d["status"] for d in step_events if d["step"] == "step-planner"]
-    assert parser_statuses == ["skipped"]
+    assert parser_statuses == ["running", "done"]
     assert planner_statuses == ["skipped"]
-    parser_evt = next(d for d in step_events if d["step"] == "step-parser")
+    parser_done_evt = next(
+        d for d in step_events if d["step"] == "step-parser" and d["status"] == "done"
+    )
+    assert parser_done_evt["mode"] == "deterministic"
+    assert "LLM config unavailable" in parser_done_evt["fallback_reason"]
     planner_evt = next(d for d in step_events if d["step"] == "step-planner")
-    assert parser_evt["reason"] == "beam supplied by file"
-    assert parser_evt["path"] == str(beam)
     assert planner_evt["reason"] == "lattice supplied by file"
     assert planner_evt["path"] == str(lte)
 

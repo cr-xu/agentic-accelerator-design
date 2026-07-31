@@ -21,16 +21,10 @@ from .models import (
     resolved_beam,
 )
 from .objectives_transform import (
-    ChromaticityMatch,
-    FreeTextObjective,
-    MinimizeFinalBeta,
     ObjectiveProgram,
-    TwissMatch,
-    TypedObjective,
     compile_objective_program,
+    render_objective_program,
     run_objective_program,
-    transform_objectives_regex,
-    transform_objectives_regex_to_program,
 )
 from .simulation import (
     DEFAULT_NUM_PARTICLES,
@@ -39,11 +33,6 @@ from .simulation import (
     simulate_design_full,
 )
 from .simulation_backends.output import SimulationOutput
-
-# Public alias kept until commit 3 of the objectives-transform sequence renames
-# call sites (server.py, tests, exploratory). New code should call
-# ``transform_objectives_regex`` directly.
-derive_bo_objectives = transform_objectives_regex
 
 
 class TunableField(NamedTuple):
@@ -193,11 +182,27 @@ def build_optimization_problem(
     lattice: LatticeDesign,
     requirements: ParsedRequirements,
     user_variables: dict[str, VocsVariable] | None = None,
-    typed_objectives: list[TypedObjective] | None = None,
     include_variables: list[str] | None = None,
     exclude_variables: list[str] | None = None,
+    objective_program: ObjectiveProgram | None = None,
 ) -> OptimizationProblem:
-    """Planner-emitted bounds win; otherwise fall back to a physics-derived range from beam rigidity. When ``user_variables`` is set and non-empty, it REPLACES the auto-derived variables dict — every planner/physics bound is bypassed and only the declared names are tuned. Passing pre-computed ``typed_objectives`` skips the loose→typed transform — the server pre-computes it once per run so the LLM transform doesn't fire on every sparse-eval iteration. ``include_variables`` (intersection) and ``exclude_variables`` (set-subtract) narrow the derived variables dict — the multi-stage orchestrator uses these to tune only a stage's subset; both empty (default) means "tune everything derived"."""
+    """Assemble the BO problem: VOCS variables + objective residual key set.
+
+    ``objective_program.expected_keys`` IS the BO objective vocabulary — the
+    LLM's Python or the template-composed source is authoritative. When
+    ``objective_program`` is None (rare — only fires when a legacy caller
+    forgets to plumb one), we synthesize a template-fallback program from
+    ``requirements.objectives`` via :func:`render_objective_program` in
+    deterministic-only mode. If the objectives can't be rendered
+    deterministically (prose without an LLM), that raises
+    :class:`ObjectivesUnprocessable` — the load-bearing refusal that stops
+    the run from silently minimizing β against a prompt about something else.
+
+    ``user_variables`` REPLACES the auto-derived variables dict when non-empty.
+    ``include_variables`` / ``exclude_variables`` narrow the derived variables
+    dict — the multi-stage orchestrator uses these to tune only a stage's
+    subset; both empty (default) means "tune everything derived".
+    """
     beam = resolved_beam(requirements)
     if user_variables:
         variables = _variables_from_user_declaration(lattice, user_variables)
@@ -223,9 +228,20 @@ def build_optimization_problem(
             "default. Add Quadrupole/Sextupole/Solenoid/Corrector elements, or "
             "emit *_min/_max on a Dipole or Cavity."
         )
-    if typed_objectives is None:
-        typed_objectives = transform_objectives_regex(requirements)
-    objectives, description = _select_objectives(typed_objectives)
+    if objective_program is None or not objective_program.expected_keys:
+        # Legacy caller path — synthesize a deterministic program from the
+        # requirements' free-text objectives. Raises ObjectivesUnprocessable
+        # if the input needs an LLM and none is available.
+        objective_program = render_objective_program(
+            list(requirements.objectives),
+            goal=requirements.goal,
+            config=None,
+        )
+    objectives = {name: "MINIMIZE" for name in objective_program.expected_keys}
+    description = (
+        objective_program.rationale
+        or f"ObjectiveProgram: minimize {', '.join(objective_program.expected_keys)}."
+    )
     # Conservative default: a residual of 1.0 already means "100% off-target on
     # β" or "unit absolute error on α/ξ". _build_mobo_xopt sharpens this from
     # the actual seed residuals before constructing the MOBO generator.
@@ -235,6 +251,7 @@ def build_optimization_problem(
         objectives=objectives,
         reference_point=reference_point,
         objective_description=description,
+        expected_targets=(objective_program.expected_targets or None),
         # Multi-objective problems take the MOBO branch in run_optimization; a
         # one-objective problem still uses the legacy single-objective EI path
         # so the simple case stays bit-for-bit comparable to pre-MOBO behavior.
@@ -242,71 +259,11 @@ def build_optimization_problem(
     )
 
 
-# Per-target-field objective names. Stable across runs because they end up in
-# persisted artifacts, the LLM report prompt, and the verdict reason text.
-_BETA_X_OBJ = "beta_x_match"
-_BETA_Y_OBJ = "beta_y_match"
-_ALPHA_X_OBJ = "alpha_x_match"
-_ALPHA_Y_OBJ = "alpha_y_match"
+# Canonical residual keys the chromaticity-detection block reads to decide
+# whether to attach three-energy tracking to sim_output. Kept as constants
+# (not just literals) so a template rename here surfaces at every consumer.
 _CHROM_X_OBJ = "chrom_x_match"
 _CHROM_Y_OBJ = "chrom_y_match"
-_FINAL_BETA_X_OBJ = "final_beta_x"
-_FINAL_BETA_Y_OBJ = "final_beta_y"
-
-
-def _select_objectives(
-    objectives: list[TypedObjective],
-) -> tuple[dict[str, str], str]:
-    """Walk the typed BO objectives (produced by ``derive_bo_objectives``); emit one MINIMIZE BO name per matched Twiss/chromaticity field. Empty input falls back to a two-plane final-β minimization so a run always has something to optimize."""
-    if not objectives:
-        objectives = [MinimizeFinalBeta()]
-
-    bo_objectives: dict[str, str] = {}
-    description_parts: list[str] = []
-
-    for obj in objectives:
-        if isinstance(obj, MinimizeFinalBeta):
-            planes = obj.planes or ["x", "y"]
-            if "x" in planes:
-                bo_objectives[_FINAL_BETA_X_OBJ] = "MINIMIZE"
-            if "y" in planes:
-                bo_objectives[_FINAL_BETA_Y_OBJ] = "MINIMIZE"
-            names = ", ".join(f"β_{p}" for p in planes)
-            description_parts.append(f"Minimize {names} at the lattice exit.")
-        elif isinstance(obj, TwissMatch):
-            if obj.beta_x_m is not None:
-                bo_objectives[_BETA_X_OBJ] = "MINIMIZE"
-            if obj.beta_y_m is not None:
-                bo_objectives[_BETA_Y_OBJ] = "MINIMIZE"
-            if obj.alpha_x is not None:
-                bo_objectives[_ALPHA_X_OBJ] = "MINIMIZE"
-            if obj.alpha_y is not None:
-                bo_objectives[_ALPHA_Y_OBJ] = "MINIMIZE"
-            desc = _describe_twiss_match(obj)
-            if desc:
-                description_parts.append(desc)
-        elif isinstance(obj, ChromaticityMatch):
-            if obj.chromaticity_x is not None:
-                bo_objectives[_CHROM_X_OBJ] = "MINIMIZE"
-            if obj.chromaticity_y is not None:
-                bo_objectives[_CHROM_Y_OBJ] = "MINIMIZE"
-            desc = _describe_chromaticity_match(obj)
-            if desc:
-                description_parts.append(desc)
-        elif isinstance(obj, FreeTextObjective):
-            # No BO objective — the executor cannot yet score free text.
-            # Recorded in the description so the LLM judge/reporter sees it.
-            description_parts.append(f"Note: {obj.description}")
-
-    if not bo_objectives:
-        # Every objective was a no-op (empty match or free text only).
-        # Guarantee something to optimize so a run always has a scalar surface.
-        bo_objectives[_FINAL_BETA_X_OBJ] = "MINIMIZE"
-        bo_objectives[_FINAL_BETA_Y_OBJ] = "MINIMIZE"
-        description_parts.append("Fall back to minimizing β_x and β_y at exit.")
-
-    description = " ".join(description_parts) or "Minimize final β."
-    return bo_objectives, description
 
 
 def prune_nondispersive_sextupoles(
@@ -385,10 +342,10 @@ def evaluate_objectives(
     An :class:`ObjectiveProgram`'s ``objective(sim_output)`` callable is the
     only way residuals are produced — the legacy typed-class dispatch is gone.
     When neither ``objective_program`` nor ``_compiled_program_fn`` is passed,
-    :func:`transform_objectives_regex_to_program` builds the deterministic
-    fallback from ``requirements``; production callers (``run_optimization``)
-    pass a program built once at run start and reuse its compiled callable
-    for every iteration.
+    :func:`render_objective_program` in deterministic-only mode (config=None)
+    builds a template-fallback program from ``requirements``; production
+    callers (``run_optimization``) pass a program built once at run start and
+    reuse its compiled callable for every iteration.
 
     Chromaticity objectives need ``lattice`` to recompute ξ via three-energy
     tracking; the result is stuffed onto ``sim_output.chromaticity`` before the
@@ -409,7 +366,11 @@ def evaluate_objectives(
     fn = _compiled_program_fn
     if fn is None:
         if objective_program is None:
-            objective_program = transform_objectives_regex_to_program(requirements)
+            objective_program = render_objective_program(
+                list(requirements.objectives),
+                goal=requirements.goal,
+                config=None,
+            )
         fn = compile_objective_program(objective_program)
     # Prefer the real backend output when available (Cheetah/Elegant
     # subclass with per_element_full / matrix_R_cumulative / twiss_scalars)
@@ -420,8 +381,21 @@ def evaluate_objectives(
     # problem asks for a ξ objective — the program's source has no way
     # to run a three-energy re-track itself, so we do it once per iteration
     # outside the sandbox and hand the result in via sim_output.chromaticity.
+    #
+    # Post-0.5 heuristic: recognize the canonical `chrom_x_match`/
+    # `chrom_y_match` keys AND any LLM-named residual whose key contains
+    # `chrom` or `xi` (case-insensitive). This unblocks LLM programs that
+    # name their chromaticity residual something like `chromaticity_penalty`
+    # or `xi_x_residual` — pre-0.5 those would silently miss the ξ
+    # attachment and every iteration would return None from the sandboxed
+    # program's `if chrom is None: return None` guard.
     needs_chrom = (
-        _CHROM_X_OBJ in problem.objectives or _CHROM_Y_OBJ in problem.objectives
+        _CHROM_X_OBJ in problem.objectives
+        or _CHROM_Y_OBJ in problem.objectives
+        or any(
+            "chrom" in name.lower() or "xi" in name.lower()
+            for name in problem.objectives
+        )
     )
     if needs_chrom and lattice is not None:
         from .chromaticity import compute_chromaticity
@@ -516,32 +490,6 @@ def split_budget(total: int) -> tuple[int, int]:
     random = max(2, remaining // 5)
     bayes = max(1, remaining - random)
     return random, bayes
-
-
-def _describe_twiss_match(obj: TwissMatch) -> str:
-    parts = []
-    if obj.beta_x_m is not None:
-        parts.append(f"β_x → {obj.beta_x_m:g} m")
-    if obj.beta_y_m is not None:
-        parts.append(f"β_y → {obj.beta_y_m:g} m")
-    if obj.alpha_x is not None:
-        parts.append(f"α_x → {obj.alpha_x:g}")
-    if obj.alpha_y is not None:
-        parts.append(f"α_y → {obj.alpha_y:g}")
-    if not parts:
-        return ""
-    return "Match target Twiss: " + ", ".join(parts) + "."
-
-
-def _describe_chromaticity_match(obj: ChromaticityMatch) -> str:
-    parts = []
-    if obj.chromaticity_x is not None:
-        parts.append(f"ξ_x → {obj.chromaticity_x:g}")
-    if obj.chromaticity_y is not None:
-        parts.append(f"ξ_y → {obj.chromaticity_y:g}")
-    if not parts:
-        return ""
-    return "Correct chromaticity: " + ", ".join(parts) + "."
 
 
 def run_optimization(
@@ -817,7 +765,18 @@ def _build_mobo_xopt(
     ref_point = dict(problem.reference_point)
     if initial_losses is not None:
         for name in objective_names:
-            ref_point[name] = max(ref_point[name], 2.0 * initial_losses.get(name, 0.0))
+            seed_scale = 2.0 * initial_losses.get(name, 0.0)
+            # Post-0.5: for program-driven residuals whose seed magnitude
+            # is well below 1.0 (e.g. LLM's `momentum_resolution` ~ 1e-3),
+            # the pre-0.5 `max(default_1.0, 2*seed)` left ref_point clamped
+            # at 1.0 and MOBO's hypervolume was blind to sub-1.0 gains.
+            # Prefer the seed-derived scale when it's non-zero — matches
+            # the "the seed sits inside the hypervolume box" docstring
+            # intent regardless of residual magnitude. Falls back to the
+            # default when seed is exactly zero (e.g. on-target initial
+            # design; any BO drift is still HV-detectable via the default
+            # 1.0 axis).
+            ref_point[name] = seed_scale if seed_scale > 0.0 else ref_point[name]
 
     def evaluator_fn(inputs: Mapping[str, Any]) -> dict[str, float]:
         if stop_event is not None and stop_event.is_set():

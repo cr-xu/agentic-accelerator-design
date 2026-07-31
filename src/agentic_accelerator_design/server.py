@@ -36,6 +36,7 @@ from .ingest import (
 from .models import (
     BeamDescription,
     BeamFileReference,
+    BeamInput,
     LatticeDesign,
     NotesBundle,
     OptimizationProblem,
@@ -54,15 +55,16 @@ from .models import (
     is_periodic_run,
 )
 from .objectives_transform import (
-    ChromaticityMatch,
     ObjectiveProgram,
-    TwissMatch,
-    TypedObjective,
+    ObjectivesUnprocessable,
     program_covers_problem,
-    transform_objectives,
-    transform_objectives_regex,
-    transform_objectives_regex_to_program,
-    transform_objectives_to_program,
+    render_objective_program,
+)
+from .objectives_templates import (
+    CHROMATICITY_KEYS,
+    LABEL_BY_KEY,
+    SCORABLE_MATCH_KEYS,
+    UNIT_BY_KEY,
 )
 from .simulation_backends.output import SimulationOutput
 from .optimization import (
@@ -74,7 +76,11 @@ from .optimization import (
     suggest_budget,
 )
 from .orchestrator import derive_stage_plan, run_stage_plan
-from .parser import parse_requirements
+from .parser import (
+    build_beam_summary,
+    build_lattice_summary,
+    parse_requirements,
+)
 from .planner import design_lattice_with_constraint_retry
 from .reporter import (
     build_deterministic_report,
@@ -174,18 +180,15 @@ class Run:
         self.optimization_result: OptimizationResult | None = None
         self.sparse_eval_result: OptimizationResult | None = None
         self.sparse_verdict: SparseVerdict | None = None
-        # Populated once per run by _populate_typed_objectives (right after
-        # the parser + beam guard, before _design_loop) so the LLM-driven
-        # loose→typed transform doesn't re-fire on every Xopt evaluation.
-        self.typed_objectives: list[TypedObjective] | None = None
-        # Populated alongside typed_objectives — the M2 LLM-writes-Python
-        # objective the eventual evaluator swap will consume. Held on Run
-        # so downstream consumers can opt into the program path once the
-        # migration lands; today's evaluator still reads typed_objectives.
+        # Populated once per run by _populate_objective_program. The
+        # ObjectiveProgram's expected_keys drive BO's residual vocabulary
+        # directly; expected_targets carries the per-key numeric target the
+        # user asked for (template path) or None (LLM path — targets baked
+        # into the source formula). No typed-class intermediate.
         self.objective_program: ObjectiveProgram | None = None
         # Populated by _stages_step: the derived multi-stage plan (None
-        # when derive_stage_plan can't produce one — e.g. only
-        # FreeTextObjective entries — in which case the legacy single-stage
+        # when derive_stage_plan can't produce one — e.g. empty objectives
+        # — in which case the legacy single-stage
         # _optimization_step runs as a fallback). stage_results carries
         # per-stage outcomes; stage_ids is the flat id list persisted on
         # result.json so /api/run's read-shim can enumerate stage bundles.
@@ -671,7 +674,7 @@ def _run_post_confirm(run: Run) -> None:
     """
     if not _guard_incoming_beam(run):
         return
-    _populate_typed_objectives(run)
+    _populate_objective_program(run)
     if _design_loop(run):
         _apply_user_objectives(run)
         if _budget_step(run):
@@ -880,7 +883,7 @@ def _consume_pending_redesign(run: Run) -> bool:
          tuned_simulation``, ``objective_program``, ``chromaticity``.
          ``confirmed_requirements`` and ``typed_objectives`` stay
          (topology changed, but the goal and its typed decomposition
-         didn't) so ``_populate_typed_objectives`` doesn't need to
+         didn't) so ``_populate_objective_program`` doesn't need to
          re-fire.
       4. Re-simulate + re-derive the whole-run problem on the new
          lattice so the next ``_stages_step`` has a fresh coverage
@@ -1021,18 +1024,50 @@ def _run_pipeline(run: Run, prefilled: ParsedRequirements | None) -> None:
     try:
         _emit_run_meta(run)
         _save_artifact(run, "prompt.txt", run.prompt)
-        # Beam-file fast path: build ParsedRequirements from the file
-        # instead of the LLM parser. When the caller also passed
-        # `requirements`, that wins (explicit prefill overrides implicit).
-        if prefilled is None and run.beam_file_path is not None:
-            prefilled = _requirements_from_beam_file(run)
         if prefilled is None:
-            _parse_step(run)
-            # In hpc/prod mode there is no human at the terminal to click
-            # Confirm — auto-adopt the LLM's parse and keep running so
-            # the pipeline can complete unattended. In dev/test mode we
-            # stop here and wait for a second /api/start call carrying
-            # the user's confirmed (possibly edited) requirements.
+            # Post-D unified parser: always run _parse_step, with beam
+            # and lattice file contexts loaded up front so the LLM
+            # sees the physics of whatever the user uploaded alongside
+            # any typed prompt. When the LLM path is unavailable (env
+            # unset / monkey-patched / API error), _parse_step falls
+            # back to a deterministic ParsedRequirements built from the
+            # beam file — preserving CI/tests as a specific corner
+            # rather than as the default.
+            beam: BeamInput | None = None
+            beam_summary: str | None = None
+            if run.beam_file_path is not None:
+                beam_context = _load_beam_file_context(run)
+                if beam_context is None:
+                    # Beam-file loading failed and the error was already
+                    # pushed by the loader. Bail cleanly — the finally
+                    # block will finalize the run.
+                    return
+                beam, beam_summary = beam_context
+            lattice: LatticeDesign | None = None
+            lattice_summary: str | None = None
+            if run.lattice_file_path is not None:
+                lattice_context = _load_lattice_file_context(run)
+                if lattice_context is not None:
+                    lattice, lattice_summary = lattice_context
+                # A lattice_file parse failure here is silent — the
+                # authoritative parse happens later in
+                # _design_from_lattice_file where the error is
+                # load-bearing. This just skips the LLM context slot.
+            _parse_step(
+                run,
+                beam=beam,
+                beam_summary=beam_summary,
+                lattice=lattice,
+                lattice_summary=lattice_summary,
+            )
+            # Auto-adopt the parse ONLY in autonomous (hpc) mode where
+            # there's no human at the terminal to click Confirm. dev / test
+            # / any interactive mode stops here and waits for a second
+            # /api/start call carrying the user's confirmed (possibly
+            # edited) requirements — even when the user uploaded files.
+            # File uploads are inputs, not a signal to bypass review; the
+            # user still gets to see the parsed goal + objectives + typed
+            # objectives before BO burns through the evaluation budget.
             if (
                 _mode_is_autonomous(run.config)
                 and run.parsed_requirements is not None
@@ -1043,22 +1078,19 @@ def _run_pipeline(run: Run, prefilled: ParsedRequirements | None) -> None:
             run.parsed_requirements = prefilled
             run.confirmed_requirements = prefilled
             _save_artifact(run, "requirements.json", prefilled.model_dump(mode="json"))
-            # A beam file supplied its own ParsedRequirements — the LLM
-            # parser didn't run. Emit `skipped` so downstream consumers
-            # (and the UI, once it lands) can distinguish "we ran and
-            # succeeded" from "we deliberately bypassed the LLM."
-            if run.beam_file_path is not None:
-                run.push(
-                    "step",
-                    {
-                        "step": "step-parser",
-                        "status": "skipped",
-                        "reason": "beam supplied by file",
-                        "path": run.beam_file_path,
-                    },
-                )
-            else:
-                run.push("step", {"step": "step-parser", "status": "done"})
+            # Explicit prefill (test fixtures, periodic-solution E2E) —
+            # the LLM parser didn't run because the caller handed us a
+            # fully-formed ParsedRequirements. Emit `skipped` so the
+            # frontend can distinguish "we ran and succeeded" from "we
+            # deliberately bypassed the LLM."
+            run.push(
+                "step",
+                {
+                    "step": "step-parser",
+                    "status": "skipped",
+                    "reason": "requirements pre-supplied",
+                },
+            )
             run.push("section", {"id": "sec-requirements"})
             run.push("requirements", prefilled.model_dump(mode="json"))
             _run_post_confirm(run)
@@ -1092,7 +1124,7 @@ def _apply_user_objectives(run: Run) -> None:
         run.confirmed_requirements.model_dump(mode="json"),
     )
     run.push("requirements", run.confirmed_requirements.model_dump(mode="json"))
-    _populate_typed_objectives(run)
+    _populate_objective_program(run)
 
 
 _CHROM_KEYS = {"chrom_x_match", "chrom_y_match"}
@@ -1147,60 +1179,20 @@ def _build_coverage_sample(
     return sample
 
 
-def _synthesized_regex_fallback_program(run: Run) -> ObjectiveProgram:
-    """Build a regex-fallback program guaranteed to cover the run's
-    canonical objective key set.
-
-    Preferred path: ``transform_objectives_regex_to_program(confirmed_requirements)``
-    (walks the user's free-text with the regex parser). But when the
-    user's free-text doesn't regex-parse to the SAME typed objectives
-    that ``_populate_typed_objectives`` produced (e.g., LLM parser
-    inferred a ``ChromaticityMatch`` from prose that doesn't contain
-    'chromaticity'/'ξ' tokens), the regex-from-text fallback misses
-    keys the problem's VOCS was built to expect, and BO gets starved.
-
-    Backup path: synthesize free-text from ``run.typed_objectives`` via
-    :func:`synthesize_free_text_from_typed` and feed THAT through the
-    regex transform. ``_select_objectives`` and the regex transform both
-    walk the same typed-objective list, so their key sets match by
-    construction.
-    """
-    assert run.confirmed_requirements is not None
-    from .objectives_transform import synthesize_free_text_from_typed
-
-    from_text = transform_objectives_regex_to_program(run.confirmed_requirements)
-    if run.typed_objectives is None:
-        return from_text
-    synthesized_text = synthesize_free_text_from_typed(run.typed_objectives)
-    synthesized_reqs = run.confirmed_requirements.model_copy(
-        update={"objectives": synthesized_text}
-    )
-    return transform_objectives_regex_to_program(synthesized_reqs)
-
-
 def _program_kwarg_for(run: Run, problem: OptimizationProblem) -> ObjectiveProgram:
-    """Return a program guaranteed to cover ``problem.objectives`` — normally
-    ``run.objective_program`` (the LLM- or regex-generated program computed
-    once per run), but the deterministic regex fallback when the LLM program
-    doesn't cover this problem's key set.
+    """Return a program guaranteed to cover ``problem.objectives``.
 
-    Three failure modes covered:
-      1. ``run.objective_program`` never populated (test / partial fixture).
-         Build the regex fallback from ``confirmed_requirements`` and
-         coverage-check it (see #3 for why).
-      2. LLM program produced but doesn't cover the problem's key set
-         (canonical-key drift — e.g. LLM emits 'beta_x_target' instead of
-         the canonical 'beta_x_match'). Swap in the regex fallback.
-      3. Regex-fallback-from-text ALSO misses keys because the user's
-         free-text doesn't regex-parse to the typed objectives the
-         problem's VOCS was built from. Swap in the synthesized-from-typed
-         regex program — its key set matches ``_select_objectives`` by
-         construction.
+    Preferred: ``run.objective_program`` (populated once per run by
+    :func:`_populate_objective_program`). When it fails the coverage
+    dry-run (LLM emitted a key the problem doesn't have, or vice versa),
+    fall back to the deterministic template composition built directly
+    from ``confirmed_requirements`` — its keys match by construction for
+    every template-recognized objective the user typed.
 
     Uses :func:`_build_coverage_sample` to build a rich dry-run sample
     (stub ``chromaticity`` attached when the problem has ξ objectives)
     so a program that reads ``sim_output.chromaticity`` isn't silently
-    discarded on the coverage check.
+    discarded.
     """
     assert run.confirmed_requirements is not None
     program = run.objective_program
@@ -1208,61 +1200,85 @@ def _program_kwarg_for(run: Run, problem: OptimizationProblem) -> ObjectiveProgr
     expected_keys = set(problem.objectives.keys())
 
     def _covers(p: ObjectiveProgram) -> bool:
-        # No sim yet → skip coverage check; the caller commits to the
-        # program and the evaluator's per-iteration None-return handles
-        # any real misses.
         return sample is None or program_covers_problem(p, expected_keys, sample)
 
     if program is not None and _covers(program):
         return program
 
-    from_text = transform_objectives_regex_to_program(run.confirmed_requirements)
-    if _covers(from_text):
-        return from_text
+    # Deterministic-only fallback: templates from the free-text objectives.
+    # Never raises for objectives the current program handled — the current
+    # program's existence implies the input was renderable at least once.
+    try:
+        fallback = render_objective_program(
+            list(run.confirmed_requirements.objectives),
+            goal=run.confirmed_requirements.goal,
+            config=None,
+        )
+    except ObjectivesUnprocessable:
+        # Prose input; templates can't render. Return the (imperfect)
+        # program we have — its residual mismatch surfaces per-iteration.
+        assert program is not None, (
+            "no objective program and templates can't render — "
+            "_populate_objective_program should have refused the run earlier"
+        )
+        return program
+    return fallback
 
-    # Neither the LLM program nor the free-text regex fallback covers
-    # every expected key. Synthesize from typed_objectives (guaranteed
-    # to match _select_objectives' key set) as the final fallback.
-    return _synthesized_regex_fallback_program(run)
 
+def _populate_objective_program(run: Run) -> None:
+    """Turn the user's confirmed free-text objectives into an
+    :class:`ObjectiveProgram` for downstream Xopt evaluators.
 
-def _populate_typed_objectives(run: Run) -> None:
-    """Compute the loose→typed objectives transform once per run and cache
-    the result on Run so downstream Xopt evaluators (which run 25×N times
-    inside sparse-eval and again during the real optimization) don't re-fire
-    the LLM transform on every iteration.
+    Calls :func:`render_objective_program`, which handles the full routing
+    matrix: empty → final-β fallback, all-templated → deterministic template
+    composition, mixed / prose / constraint → LLM. When the LLM path is
+    required but unavailable, ``render_objective_program`` raises
+    :class:`ObjectivesUnprocessable` — this function catches it once to
+    push a rich, user-visible ``step-error`` event with the specific
+    untemplated strings surfaced, then re-raises so the outer
+    ``_run_pipeline`` try/except finalizes the run without launching BO.
+    Refusing to run is the load-bearing fix from the adversarial verify
+    pass: silent β-minimization when the pipeline can't parse the user's
+    intent has burned the user twice and must not repeat.
 
-    Also computes the M2 :class:`ObjectiveProgram` alongside — same config
-    resolution, same fail-open regex fallback pattern — so downstream code
-    can opt into the LLM-writes-Python path without a second transform pass.
+    Downstream consumers (orchestrator, reporter, quality gate) all read
+    the ``ObjectiveProgram`` directly — the pre-refactor typed_objectives
+    round-trip is gone, so this function's only outputs are
+    ``run.objective_program`` and the step event.
     """
     assert run.confirmed_requirements is not None
-    deterministic = True
     try:
         config = resolve_report_llm_config()
     except Exception:
-        # No LLM config resolvable (env vars unset, or the resolver is
-        # monkey-patched to fail as in the fast-path tests): degrade to the
-        # deterministic regex transform. transform_objectives itself falls
-        # back on LLM errors, but config-resolution errors happen first and
-        # must degrade the same way.
-        run.typed_objectives = transform_objectives_regex(run.confirmed_requirements)
-        run.objective_program = transform_objectives_regex_to_program(
-            run.confirmed_requirements
+        # No LLM config resolvable (env vars unset or the resolver was
+        # monkey-patched to fail in tests). Pass None so
+        # render_objective_program takes only the deterministic branches;
+        # if the input needs the LLM (constraint, prose, mixed) it will
+        # raise ObjectivesUnprocessable and we surface a user-visible refusal.
+        config = None
+    try:
+        run.objective_program = render_objective_program(
+            list(run.confirmed_requirements.objectives),
+            goal=run.confirmed_requirements.goal,
+            config=config,
         )
-    else:
-        run.typed_objectives = transform_objectives(run.confirmed_requirements, config)
-        run.objective_program = transform_objectives_to_program(
-            run.confirmed_requirements, config
+    except ObjectivesUnprocessable as exc:
+        run.push(
+            "step",
+            {
+                "step": "step-objectives",
+                "status": "error",
+                "message": str(exc),
+                "untemplated": exc.untemplated,
+                # UI hint: this is the load-bearing signal the frontend
+                # can use to render a red banner ("we cannot score this
+                # prompt without an LLM; either configure one or rewrite
+                # your objective in β/α/ξ terms") — much better than a
+                # silent β-minimization run.
+                "refused": True,
+            },
         )
-        # transform_objectives is opaque about whether the LLM path or the
-        # internal fallback produced the result; if the user's objectives are
-        # non-empty the LLM path was attempted, so flag the event accordingly.
-        # (An LLM outage still yields typed_objectives via the fallback — the
-        # deterministic flag isn't a hard "LLM succeeded" guarantee, just a
-        # best-effort signal for the frontend.)
-        if any(text.strip() for text in run.confirmed_requirements.objectives):
-            deterministic = False
+        raise
     _save_artifact(
         run,
         "objective_program.json",
@@ -1270,21 +1286,26 @@ def _populate_typed_objectives(run: Run) -> None:
             "name": run.objective_program.name,
             "source": run.objective_program.source,
             "rationale": run.objective_program.rationale,
+            "expected_keys": run.objective_program.expected_keys,
+            "expected_targets": run.objective_program.expected_targets,
         },
     )
+    # deterministic=True means "no LLM was involved in generating this
+    # program" — a template-composed or fallback program. LLM programs get
+    # the flag false so the frontend can badge them accordingly.
+    deterministic = run.objective_program.name != "llm_generated"
     run.push(
         "step",
         {
             "step": "step-objectives",
             "status": "done",
             "deterministic": deterministic,
-            # Program metadata so the frontend can surface the LLM's
-            # translation without a second fetch — physicists want to see
-            # how their free-text objective became executable code.
             "program_name": run.objective_program.name,
             "program_rationale": run.objective_program.rationale,
         },
     )
+
+
 
 
 def _guard_incoming_beam(run: Run) -> bool:
@@ -1337,12 +1358,13 @@ def _backend_kwargs_for_run(run: Run) -> dict[str, object]:
     return {"backend": "cheetah", "matched": False, "executor": executor}
 
 
-def _requirements_from_beam_file(run: Run) -> ParsedRequirements | None:
-    """Build ParsedRequirements from run.beam_file_path.
+def _load_beam_file_context(run: Run) -> tuple[BeamInput, str] | None:
+    """Load beam from run.beam_file_path and build a summary for the parser.
 
-    On success, populates run.parsed_requirements/confirmed_requirements
-    indirectly (the caller assigns them). On failure, pushes an error
-    event and returns None so _run_pipeline can bail cleanly.
+    Returns ``(beam, summary)`` on success, or ``None`` on failure (after
+    pushing an error event so ``_run_pipeline`` can bail cleanly). The
+    beam-file path is authoritative for the ``incoming`` field regardless
+    of what the LLM parser emits — file wins on beam data.
     """
     assert run.beam_file_path is not None
     try:
@@ -1355,15 +1377,69 @@ def _requirements_from_beam_file(run: Run) -> ParsedRequirements | None:
             {"message": f"failed to ingest beam file {run.beam_file_path!r}: {exc}"},
         )
         return None
-    beam_name = Path(run.beam_file_path).name
-    return ParsedRequirements(
-        goal=(
-            f"Optimize the user-supplied lattice against the ingested beam "
-            f"distribution `{beam_name}`."
-        ),
-        incoming=BeamDescription(beam=beam),
-        objectives=[run.prompt] if run.prompt else [],
-        notes=NotesBundle(beam=f"Beam file: {run.beam_file_path}"),
+    return beam, build_beam_summary(beam)
+
+
+def _load_lattice_file_context(run: Run) -> tuple[LatticeDesign, str] | None:
+    """Parse run.lattice_file_path and build a summary for the parser.
+
+    Returns ``(lattice, summary)`` on success, or ``None`` on parse failure
+    (silent — the lattice will be re-parsed and error-reported by
+    ``_design_from_lattice_file`` downstream where the failure is
+    load-bearing). The summary is context for the parser LLM only; a
+    missing lattice_summary just means the LLM synthesizes a goal without
+    topology context.
+    """
+    assert run.lattice_file_path is not None
+    try:
+        text = Path(run.lattice_file_path).read_text()
+        parsed = parse_lte(text)
+    except (OSError, LteParseError):
+        return None
+    return parsed.lattice, build_lattice_summary(parsed.lattice)
+
+
+def _deterministic_requirements_from_context(
+    run: Run,
+    beam: BeamInput | None,
+    lattice: LatticeDesign | None,
+) -> ParsedRequirements:
+    """Build ParsedRequirements without calling the LLM parser.
+
+    Used only when the LLM path is unavailable (config resolution error,
+    LLM call error, JSON parse error, ParsedRequirements validation
+    error) — preserves the pre-unified-parser fast-path behavior as an
+    LLM-outage backstop. When a beam was loaded from file, its data
+    populates ``incoming``; when a lattice was loaded from file, its name
+    is mentioned in the goal string; the user's typed prompt (if any)
+    lands in ``objectives`` verbatim as it did on the pre-D fast path.
+    """
+    if beam is not None:
+        assert run.beam_file_path is not None
+        beam_name = Path(run.beam_file_path).name
+        goal_parts = [
+            f"Optimize the user-supplied lattice against the ingested "
+            f"beam distribution `{beam_name}`."
+        ]
+        if lattice is not None:
+            goal_parts.append(
+                f"Lattice `{lattice.name}` has {len(lattice.elements)} "
+                "elements."
+            )
+        return ParsedRequirements(
+            goal=" ".join(goal_parts),
+            incoming=BeamDescription(beam=beam),
+            objectives=[run.prompt] if run.prompt else [],
+            notes=NotesBundle(beam=f"Beam file: {run.beam_file_path}"),
+        )
+    # No beam file → deterministic fallback can't synthesize a plausible
+    # `incoming`. Bubble up so the caller can decide (today: this path
+    # only fires when we tried the LLM and it failed AND there's no beam
+    # file, which is a genuine error state — surface it clearly rather
+    # than fabricate a beam).
+    raise RuntimeError(
+        "deterministic fallback requires a beam file to construct incoming "
+        "beam context; no beam file supplied and LLM parser unavailable."
     )
 
 
@@ -1456,66 +1532,42 @@ def _evaluate_run_quality(run: "Run", error: str | None) -> tuple[str, str]:
 
     tuned_out = run.tuned_simulation.outgoing if run.tuned_simulation else None
     misses: list[str] = []
-    if run.confirmed_requirements is not None and tuned_out is not None:
-        bo_objectives = run.typed_objectives or transform_objectives_regex(
-            run.confirmed_requirements
-        )
-        for obj in bo_objectives:
-            if isinstance(obj, TwissMatch):
-                if (
-                    obj.beta_x_m is not None
-                    and abs(tuned_out.beta_x_m - obj.beta_x_m)
-                    / max(obj.beta_x_m, 1.0e-9)
-                    > _BETA_REL_TOLERANCE
-                ):
-                    misses.append(
-                        f"β_x={tuned_out.beta_x_m:.3g} vs target {obj.beta_x_m:.3g}"
-                    )
-                if (
-                    obj.beta_y_m is not None
-                    and abs(tuned_out.beta_y_m - obj.beta_y_m)
-                    / max(obj.beta_y_m, 1.0e-9)
-                    > _BETA_REL_TOLERANCE
-                ):
-                    misses.append(
-                        f"β_y={tuned_out.beta_y_m:.3g} vs target {obj.beta_y_m:.3g}"
-                    )
-                if (
-                    obj.alpha_x is not None
-                    and abs(tuned_out.alpha_x - obj.alpha_x) > _ALPHA_ABS_TOLERANCE
-                ):
-                    misses.append(
-                        f"α_x={tuned_out.alpha_x:+.3g} vs target {obj.alpha_x:+.3g}"
-                    )
-                if (
-                    obj.alpha_y is not None
-                    and abs(tuned_out.alpha_y - obj.alpha_y) > _ALPHA_ABS_TOLERANCE
-                ):
-                    misses.append(
-                        f"α_y={tuned_out.alpha_y:+.3g} vs target {obj.alpha_y:+.3g}"
-                    )
+    program = run.objective_program
+    targets = program.expected_targets if program is not None else None
+    if targets and tuned_out is not None:
+        # Template-composed programs expose the per-key target; check
+        # β/α/ξ residuals against tolerance without needing typed classes.
         chrom = run.tuned_chromaticity
-        if chrom is not None and chrom.well_defined:
-            for obj in bo_objectives:
-                if not isinstance(obj, ChromaticityMatch):
-                    continue
-                if (
-                    obj.chromaticity_x is not None
-                    and chrom.xi_x is not None
-                    and abs(chrom.xi_x - obj.chromaticity_x)
-                    > _CHROMATICITY_ABS_TOLERANCE
-                ):
+        for key, target in targets.items():
+            if key == "beta_x_match" and abs(tuned_out.beta_x_m - target) / max(
+                abs(target), 1e-9
+            ) > _BETA_REL_TOLERANCE:
+                misses.append(
+                    f"β_x={tuned_out.beta_x_m:.3g} vs target {target:.3g}"
+                )
+            elif key == "beta_y_match" and abs(tuned_out.beta_y_m - target) / max(
+                abs(target), 1e-9
+            ) > _BETA_REL_TOLERANCE:
+                misses.append(
+                    f"β_y={tuned_out.beta_y_m:.3g} vs target {target:.3g}"
+                )
+            elif key == "alpha_x_match" and abs(tuned_out.alpha_x - target) > _ALPHA_ABS_TOLERANCE:
+                misses.append(
+                    f"α_x={tuned_out.alpha_x:+.3g} vs target {target:+.3g}"
+                )
+            elif key == "alpha_y_match" and abs(tuned_out.alpha_y - target) > _ALPHA_ABS_TOLERANCE:
+                misses.append(
+                    f"α_y={tuned_out.alpha_y:+.3g} vs target {target:+.3g}"
+                )
+            elif key == "chrom_x_match" and chrom is not None and chrom.well_defined and chrom.xi_x is not None:
+                if abs(chrom.xi_x - target) > _CHROMATICITY_ABS_TOLERANCE:
                     misses.append(
-                        f"ξ_x={chrom.xi_x:+.3g} vs target {obj.chromaticity_x:+.3g}"
+                        f"ξ_x={chrom.xi_x:+.3g} vs target {target:+.3g}"
                     )
-                if (
-                    obj.chromaticity_y is not None
-                    and chrom.xi_y is not None
-                    and abs(chrom.xi_y - obj.chromaticity_y)
-                    > _CHROMATICITY_ABS_TOLERANCE
-                ):
+            elif key == "chrom_y_match" and chrom is not None and chrom.well_defined and chrom.xi_y is not None:
+                if abs(chrom.xi_y - target) > _CHROMATICITY_ABS_TOLERANCE:
                     misses.append(
-                        f"ξ_y={chrom.xi_y:+.3g} vs target {obj.chromaticity_y:+.3g}"
+                        f"ξ_y={chrom.xi_y:+.3g} vs target {target:+.3g}"
                     )
 
     if improvement < _MIN_IMPROVEMENT_FRACTION:
@@ -1532,15 +1584,13 @@ def _evaluate_run_quality(run: "Run", error: str | None) -> tuple[str, str]:
         )
     if misses:
         return "partial", "targets missed: " + "; ".join(misses)
-    # `bo_objectives` is populated only when we had a tuned simulation to
-    # check against; treat the "no scoreable target" case as an
-    # unqualified OK — the BO improvement is the only signal we have.
-    has_scoreable = run.confirmed_requirements is not None and any(
-        isinstance(o, (TwissMatch, ChromaticityMatch))
-        for o in (
-            run.typed_objectives
-            or transform_objectives_regex(run.confirmed_requirements)
-        )
+    # `targets` is populated only for template-composed programs; LLM
+    # programs bake targets into source and we can't compare structurally.
+    # Treat the "no target dict" case as an unqualified OK — the BO
+    # improvement is the only signal we have.
+    has_scoreable = bool(
+        run.optimization_result is not None
+        and SCORABLE_MATCH_KEYS & set(run.optimization_result.objective_names or [])
     )
     if not has_scoreable:
         return (
@@ -1615,17 +1665,96 @@ def _finalize_run(run: Run, error: str | None) -> None:
     _save_artifact(run, "result.json", summary)
 
 
-def _parse_step(run: Run) -> None:
+def _parse_step(
+    run: Run,
+    beam: BeamInput | None = None,
+    beam_summary: str | None = None,
+    lattice: LatticeDesign | None = None,
+    lattice_summary: str | None = None,
+) -> None:
+    """Run the parser: LLM path with beam/lattice context when available,
+    deterministic fallback when the LLM path is unavailable or errors.
+
+    Post-D unified-parser contract: this step ALWAYS runs (no more
+    fast-path skip). When ``beam`` is loaded from an uploaded file, the
+    file's beam data is authoritative and overlays whatever the LLM
+    emitted for ``incoming`` — the file wins on beam physics so the LLM
+    can't accidentally invent placeholder Twiss values that disagree
+    with what BO actually simulates against.
+
+    The LLM path fails-open to :func:`_deterministic_requirements_from_context`
+    on any of: config resolution error (LLM env vars unset or resolver
+    monkeypatched to raise as in fast-path E2E tests), LLM API error,
+    JSON parse error, ParsedRequirements validation error. The fallback
+    requires a beam file — a run with no beam file AND no working LLM
+    parser cannot proceed and surfaces a clear error rather than
+    fabricating a beam.
+    """
     run.push("step", {"step": "step-parser", "status": "running"})
     run.push("thinking", {"active": True, "step": "step-parser"})
+    mode = "llm"
+    fallback_reason: str | None = None
+    requirements: ParsedRequirements | None = None
     try:
-        config = resolve_report_llm_config()
-        requirements = parse_requirements(run.prompt, config)
+        try:
+            config = resolve_report_llm_config()
+        except Exception as exc:
+            mode = "deterministic"
+            fallback_reason = f"LLM config unavailable: {exc}"
+        else:
+            try:
+                requirements = parse_requirements(
+                    run.prompt,
+                    config,
+                    beam_summary=beam_summary,
+                    lattice_summary=lattice_summary,
+                )
+            except Exception as exc:
+                mode = "deterministic"
+                fallback_reason = f"LLM parser failed: {exc}"
+        if requirements is None:
+            # Deterministic-fallback path — raises RuntimeError when no
+            # beam file is present, letting `_run_pipeline`'s outer
+            # try/except surface it as a normal pipeline error.
+            requirements = _deterministic_requirements_from_context(
+                run, beam, lattice
+            )
     finally:
         run.push("thinking", {"active": False, "step": "step-parser"})
+    if beam is not None:
+        # Beam file is authoritative for `incoming`. Overlay unconditionally
+        # so an LLM-emitted stub or hallucinated Twiss values can't disagree
+        # with what BO actually simulates against.
+        requirements = requirements.model_copy(
+            update={"incoming": BeamDescription(beam=beam)}
+        )
+        # Also thread the beam-file provenance into notes if the parser
+        # didn't already include it — the frontend surfaces this.
+        existing_beam_note = requirements.notes.beam or ""
+        provenance = f"Beam file: {run.beam_file_path}"
+        if provenance not in existing_beam_note:
+            merged_note = (
+                f"{existing_beam_note}\n{provenance}".strip()
+                if existing_beam_note
+                else provenance
+            )
+            requirements = requirements.model_copy(
+                update={
+                    "notes": requirements.notes.model_copy(
+                        update={"beam": merged_note}
+                    )
+                }
+            )
     run.parsed_requirements = requirements
     _save_artifact(run, "requirements.json", requirements.model_dump(mode="json"))
-    run.push("step", {"step": "step-parser", "status": "done"})
+    done_payload: dict[str, object] = {
+        "step": "step-parser",
+        "status": "done",
+        "mode": mode,
+    }
+    if fallback_reason is not None:
+        done_payload["fallback_reason"] = fallback_reason
+    run.push("step", done_payload)
     run.push("section", {"id": "sec-requirements"})
     run.push("requirements", requirements.model_dump(mode="json"))
 
@@ -1978,6 +2107,7 @@ def _finalize_winner(run: Run) -> bool:
                 run.confirmed_requirements,
                 user_variables=run.user_variables,
                 typed_objectives=run.typed_objectives,
+                objective_program=run.objective_program,
             )
             # A user-declared VOCS is authoritative — don't prune knobs the
             # user explicitly asked to tune, even if the seed simulation
@@ -2050,6 +2180,7 @@ def _run_sparse_pass(run: Run) -> bool:
             run.confirmed_requirements,
             user_variables=run.user_variables,
             typed_objectives=run.typed_objectives,
+            objective_program=run.objective_program,
         )
     except ValueError as exc:
         run.push("step", {"step": "step-preeval", "status": "skipped"})
@@ -2232,6 +2363,7 @@ def _budget_step(run: Run) -> bool:
                 run.confirmed_requirements,
                 user_variables=run.user_variables,
                 typed_objectives=run.typed_objectives,
+                objective_program=run.objective_program,
             )
         except ValueError as exc:
             run.push("step", {"step": "step-budget", "status": "skipped"})
@@ -2596,6 +2728,7 @@ def _stages_step(run: Run) -> None:
             exclude_variables=(
                 _terminal_stage_spec(plan, terminal.stage_id).variables_exclude or None
             ),
+            objective_program=run.objective_program,
         )
         _save_artifact(
             run, "optimization_problem.json", terminal_problem.model_dump(mode="json")

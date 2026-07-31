@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from collections import Counter
 from typing import Any
 
 from .config import LLMRuntimeConfig
-from .models import ParsedRequirements
+from .models import BeamInput, LatticeDesign, ParsedRequirements
 from .simulation import MissingDependencyError
 
 CompletionClient = Callable[..., Any]
@@ -53,6 +54,29 @@ _SYSTEM_PROMPT = (
     "trials / evaluations / iterations (e.g. 'run 50 trials', '100 "
     "evaluations'), set it to that integer (minimum 4); otherwise leave null "
     "and the system will pick. "
+    "FILE CONTEXT — the user's request may also include an 'Incoming "
+    "beam (from uploaded file)' and/or 'Lattice (from uploaded file)' section "
+    "with pre-parsed physics context. When present, USE THEM: "
+    "(a) always emit `incoming` as {\"kind\": \"described\", \"beam\": "
+    "{…}} populated from the beam-file summary (particle, energy_eV, "
+    "twiss_x, twiss_y, emittance_x_normalized_m_rad, "
+    "emittance_y_normalized_m_rad, energy_spread if given). The uploaded "
+    "beam is authoritative — never invent a placeholder or ignore the "
+    "summary. (b) when the user's typed prompt is empty or trivial, "
+    "SYNTHESIZE a physics-motivated goal + objectives from the file "
+    "context: transport line with drifts+quads and no bends → 'match β at "
+    "exit given the incoming Twiss'; chicane-shaped bend sequence "
+    "(+θ,−θ,−θ,+θ) → 'compress bunch (R_56 tuning)'; achromat (≥2 dipoles "
+    "with quad triplets between) → 'zero exit dispersion'; closed-cell / "
+    "ring keyword in lattice name or sum(bend)≈2π → 'match periodic "
+    "Twiss, correct chromaticity'; spectrometer-shaped (1 dipole + drift "
+    "to screen) → 'maximize R_16 dispersion resolution'; otherwise → "
+    "'match β_x, β_y = 3.0 m at exit as a sensible default'. Emit "
+    "concrete typed objectives like 'match beta_x = 3.0 m at exit' rather "
+    "than vague prose so the downstream regex parser can score them. "
+    "(c) when the user's typed prompt IS specific, honor it: the file "
+    "context is background evidence for what's feasible, not an override "
+    "of user intent. "
     "Return ONLY a JSON object — no markdown fences, no commentary."
 )
 
@@ -61,7 +85,20 @@ def parse_requirements(
     prompt: str,
     config: LLMRuntimeConfig,
     completion_client: CompletionClient | None = None,
+    beam_summary: str | None = None,
+    lattice_summary: str | None = None,
 ) -> ParsedRequirements:
+    """Parse the user's design request into ParsedRequirements.
+
+    ``beam_summary`` and ``lattice_summary`` carry physicist-readable digests
+    of any uploaded files, built by :func:`build_beam_summary` and
+    :func:`build_lattice_summary`. Either can be ``None``. When present,
+    both slots are added to the LLM user prompt with clear framing and the
+    system prompt (FILE CONTEXT paragraph) tells the LLM how to use them —
+    synthesize a plausible goal when the typed prompt is empty, honor the
+    typed prompt when it's specific, and always populate ``incoming``
+    from the beam-file summary rather than inventing a placeholder.
+    """
     client = completion_client or _load_litellm_completion()
     response = client(
         model=config.litellm_model,
@@ -69,7 +106,14 @@ def parse_requirements(
         api_base=str(config.api_base),
         messages=[
             {"role": "system", "content": _SYSTEM_PROMPT},
-            {"role": "user", "content": _build_user_prompt(prompt)},
+            {
+                "role": "user",
+                "content": _build_user_prompt(
+                    prompt,
+                    beam_summary=beam_summary,
+                    lattice_summary=lattice_summary,
+                ),
+            },
         ],
     )
     text = _response_text(response)
@@ -77,14 +121,138 @@ def parse_requirements(
     return ParsedRequirements.model_validate(data)
 
 
-def _build_user_prompt(prompt: str) -> str:
+def _build_user_prompt(
+    prompt: str,
+    beam_summary: str | None = None,
+    lattice_summary: str | None = None,
+) -> str:
     schema = ParsedRequirements.model_json_schema()
-    return (
-        "Schema:\n"
-        f"{json.dumps(schema, indent=2)}\n\n"
-        "Design request:\n"
-        f"{prompt}"
+    parts = [
+        "Schema:",
+        json.dumps(schema, indent=2),
+        "",
+    ]
+    if beam_summary:
+        parts.append("Incoming beam (from uploaded file):")
+        parts.append(beam_summary)
+        parts.append("")
+    if lattice_summary:
+        parts.append("Lattice (from uploaded file):")
+        parts.append(lattice_summary)
+        parts.append("")
+    parts.append("Design request:")
+    parts.append(prompt if prompt.strip() else "(no typed prompt — synthesize a goal from the file context above per the system prompt's FILE CONTEXT guidance)")
+    return "\n".join(parts)
+
+
+def build_beam_summary(beam: BeamInput) -> str:
+    """One-paragraph physicist-readable digest of a BeamInput.
+
+    Used by the server to build the ``beam_summary`` kwarg for
+    :func:`parse_requirements` when the user uploaded a beam file. The
+    format is deliberately dense and unit-labeled — every field the LLM
+    needs to reason about matching / transport goals is here.
+    """
+    energy_gev = beam.energy_eV / 1.0e9
+    lines = [
+        f"Particle: {beam.particle} at {beam.energy_eV:.4g} eV "
+        f"({energy_gev:.4g} GeV).",
+        f"Twiss (entrance): β_x={beam.twiss_x.beta_m:.4g} m, "
+        f"α_x={beam.twiss_x.alpha:.4g}, "
+        f"η_x={beam.twiss_x.dispersion_m:.4g} m; "
+        f"β_y={beam.twiss_y.beta_m:.4g} m, "
+        f"α_y={beam.twiss_y.alpha:.4g}, "
+        f"η_y={beam.twiss_y.dispersion_m:.4g} m.",
+        f"Normalized emittance: ε_x={beam.emittance_x_normalized_m_rad:.4g} "
+        f"m·rad, ε_y={beam.emittance_y_normalized_m_rad:.4g} m·rad.",
+    ]
+    if beam.energy_spread:
+        lines.append(f"Energy spread: σ_E/E = {beam.energy_spread:.4g}.")
+    if beam.bunch_charge_C is not None:
+        lines.append(f"Bunch charge: {beam.bunch_charge_C:.4g} C.")
+    if beam.bunch_length_m is not None:
+        lines.append(f"Bunch length: {beam.bunch_length_m:.4g} m.")
+    return " ".join(lines)
+
+
+def build_lattice_summary(lattice: LatticeDesign) -> str:
+    """One-paragraph physicist-readable digest of a LatticeDesign.
+
+    Cites element-kind counts, total length, and topology markers the LLM
+    can use to reason about the intended goal — chicane vs achromat vs
+    ring vs spectrometer vs plain transport. Deliberately does NOT prescribe
+    the goal here (that's the LLM's job given the summary); this text only
+    surfaces the raw shape.
+    """
+    kinds = [el.kind for el in lattice.elements]
+    counts = Counter(kinds)
+    total_length = sum(
+        getattr(el, "length_m", 0.0) for el in lattice.elements
     )
+    parts = [f"Lattice `{lattice.name}`: {len(lattice.elements)} elements."]
+    if counts:
+        parts.append(
+            "Element mix: "
+            + ", ".join(
+                f"{n} {kind}{'s' if n != 1 else ''}"
+                for kind, n in sorted(counts.items())
+            )
+            + "."
+        )
+    parts.append(f"Total length: {total_length:.4g} m.")
+    dipoles = [el for el in lattice.elements if el.kind == "dipole"]
+    if dipoles:
+        bend_sum = sum(getattr(el, "bend_angle_rad", 0.0) for el in dipoles)
+        parts.append(
+            f"Dipoles: {len(dipoles)} bend(s), sum bend_angle_rad = "
+            f"{bend_sum:.4g} rad."
+        )
+        # Topology hints keyed on bend geometry — the LLM will use these
+        # to pick a physics goal (chicane / achromat / ring / etc.).
+        angles = [getattr(el, "bend_angle_rad", 0.0) for el in dipoles]
+        if len(dipoles) == 4 and _is_chicane_pattern(angles):
+            parts.append(
+                "Topology hint: 4-bend chicane pattern (+θ, −θ, −θ, +θ) — "
+                "suitable for R_56 bunch compression."
+            )
+        elif abs(bend_sum) < 1e-6 and len(dipoles) >= 2:
+            parts.append(
+                "Topology hint: net-zero bend angle — likely achromat / "
+                "dispersion-suppressor topology."
+            )
+        elif abs(bend_sum - 2 * 3.141592653589793) < 0.1:
+            parts.append(
+                "Topology hint: bend sum ≈ 2π — closed ring / periodic cell."
+            )
+        elif len(dipoles) == 1:
+            parts.append(
+                "Topology hint: single dipole — likely spectrometer or "
+                "arc segment."
+            )
+    else:
+        parts.append(
+            "Topology hint: no dipoles — linear transport line "
+            "(β-matching only; no dispersion or chromaticity physics)."
+        )
+    return " ".join(parts)
+
+
+def _is_chicane_pattern(angles: list[float]) -> bool:
+    """Loose check for the 4-bend (+θ, −θ, −θ, +θ) chicane signature.
+
+    Real chicanes have small tolerance for asymmetry; require the four
+    signs to alternate + − − + and the magnitudes to be within 20% of
+    each other. Called from :func:`build_lattice_summary`.
+    """
+    if len(angles) != 4:
+        return False
+    signs = [1 if a > 0 else -1 if a < 0 else 0 for a in angles]
+    if signs != [1, -1, -1, 1]:
+        return False
+    mags = [abs(a) for a in angles]
+    if not all(mags):
+        return False
+    return max(mags) / min(mags) < 1.2
 
 
 def _extract_json(text: str) -> dict:

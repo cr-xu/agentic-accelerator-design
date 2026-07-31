@@ -955,6 +955,22 @@ def _build_stage_judge_prompt(
             f"#{len(prior_attempts) + 1}):\n"
             + json.dumps(_summarize_prior_attempts(prior_attempts), indent=2)
         )
+    # Post-0.5 (M2 consumer swap): the LLM's ObjectiveProgram may have
+    # emitted residual keys that aren't in the typed-class vocabulary
+    # (e.g. `momentum_resolution`, `survival_penalty`) — surface the
+    # actual BO objective keys that ran so the judge grades against
+    # what the user asked for, not the typed-derived proxy. When
+    # result.problem is None (fast-path or pre-M2-consumer-swap fixture)
+    # this block is silently skipped.
+    if result.problem is not None:
+        actual_keys = sorted(result.problem.objectives.keys())
+        parts.append(
+            "BO objective keys actually optimized:\n"
+            + json.dumps(actual_keys)
+            + "\n"
+            "Objective description (from the LLM-authored program's rationale):\n"
+            + result.problem.objective_description
+        )
     opt = result.optimization_result
     if opt is not None:
         loss_trace = [it.loss for it in opt.iterations]

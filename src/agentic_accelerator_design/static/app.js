@@ -395,10 +395,10 @@ function renderRunHeaderStrip() {
   const meta = state.runMeta;
   if (!strip || !meta) return;
   strip.hidden = false;
-  // Autonomy pill is meaningful only in hpc mode — dev/test are always
-  // human-attended, so a stray autonomous flag there just clutters the UI.
-  const autonomyPill = document.getElementById('run-pill-autonomy');
-  if (autonomyPill) autonomyPill.hidden = meta.mode !== 'hpc';
+  // The 🤖 Autonomous pill was removed — mode is already displayed via the
+  // mode pill, and adding a redundant "autonomous" badge in hpc runs
+  // muddled the UI. hpc's auto-confirm-on-parse behavior is still gated
+  // on _mode_is_autonomous(config) server-side.
   _setPillText('run-pill-mode-value', meta.mode || '—');
   _showPill('run-pill-mode');
   const backendText = meta.primary_backend
@@ -483,7 +483,7 @@ function pulseHeartbeatPill() {
 function hideRunHeaderStrip() {
   const strip = document.getElementById('run-header-strip');
   if (strip) strip.hidden = true;
-  ['run-pill-autonomy','run-pill-mode','run-pill-backend','run-pill-elapsed','run-pill-heartbeat','run-pill-connection']
+  ['run-pill-mode','run-pill-backend','run-pill-elapsed','run-pill-heartbeat','run-pill-connection']
     .forEach(id => { const el = document.getElementById(id); if (el) el.hidden = true; });
   stopElapsedTicker();
   if (_heartbeatTimeout) { clearTimeout(_heartbeatTimeout); _heartbeatTimeout = null; }
