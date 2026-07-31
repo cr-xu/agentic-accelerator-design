@@ -100,7 +100,7 @@ New field, defaults to `"local"`. Reads from `AAD_EXECUTION_BACKEND` env var. Va
 
 ## What "F1 done" looks like
 
-- F1a ✅: Protocol + LocalExecutionBackend + config + wiring + tests. No new deps.
-- F1b ✅: `globus-compute-sdk` dep + GlobusComputeBackend + smoke test.
-- F1c ❌: warm-restart + checkpoint after N stages so a crashed / interrupted long HPC run resumes without re-running everything. Uses the artifact directory as the checkpoint store.
-- F1d ❌: cost tracking (LLM tokens per run, GPU hours per stage) surfaced as run.cost_summary — the hard cap that lets an unattended HPC run stop itself when it hits the mode's budget ceiling.
+- F1a done: Protocol + LocalExecutionBackend + config + wiring + tests. No new deps.
+- F1b done: `globus-compute-sdk` dep + GlobusComputeBackend + smoke test.
+- F1c open: warm-restart + checkpoint after N stages so a crashed / interrupted long HPC run resumes without re-running everything. Uses the artifact directory as the checkpoint store.
+- F1d open: cost tracking (LLM tokens per run, GPU hours per stage) surfaced as run.cost_summary — the hard cap that lets an unattended HPC run stop itself when it hits the mode's budget ceiling.

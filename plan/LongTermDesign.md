@@ -52,6 +52,13 @@ The backend matters more than the frontend. Pydantic validation should do real w
 
 ### Concrete request schema shape (2026-06-29)
 
+**Status: shipped.** This shape is exactly what `ParsedRequirements` is today
+(`src/agentic_accelerator_design/models.py`) — `goal`, `objectives`,
+`constraints`, `available_elements`, and a 1-of-3 `incoming` union all exist
+as described below, deliberately loose (free-text lists), with the real
+validation pushed to the transformation boundary. See `plan/Progress.md` for
+which other parts of this document are shipped vs. still open.
+
 A narrower restatement of the field list the user wants for the request, tightening the wider direction above:
 
 - **`goal`** — natural-language description of intent.

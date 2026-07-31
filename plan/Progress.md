@@ -89,15 +89,19 @@ V3 is the arc that turns the pipeline from "LLM parses + narrates" into "LLM des
 
 ### Milestones — status
 
-**M1 — Multi-stage orchestrator** ✅ done. `StagePlan` / `StageSpec` / `StageResult` schema, `run_stage_plan` sequential-stage driver with feed-forward tuned lattices, `StageMemory.frozen` variables carried across stages, per-stage retry loop honoring LLM judge verdicts.
+**M1 — Multi-stage orchestrator** done. `StagePlan` / `StageSpec` / `StageResult` schema, `run_stage_plan` sequential-stage driver with feed-forward tuned lattices, `StageMemory.frozen` variables carried across stages, per-stage retry loop honoring LLM judge verdicts.
 
-**M2 — LLM writes objective functions** ✅ done. `ObjectiveProgram` (LLM- or regex-generated Python residual function) is the sole path through `evaluate_objectives`; the legacy typed-class evaluator branch was deleted. `_program_kwarg_for` always returns a covering program (swaps in the regex fallback when the LLM program misses canonical keys). Per-stage `transform_stage_typed_to_program` gives each stage its own scoped program, surfaced via the `stage_program` SSE event and persisted as `stages/<sid>/objective_program.json`.
+**M2 — LLM writes objective functions** done. `ObjectiveProgram` (LLM- or regex-generated Python residual function) is the sole path through `evaluate_objectives`; the legacy typed-class evaluator branch was deleted. `_program_kwarg_for` always returns a covering program (swaps in the regex fallback when the LLM program misses canonical keys). Per-stage `transform_stage_typed_to_program` gives each stage its own scoped program, surfaced via the `stage_program` SSE event and persisted as `stages/<sid>/objective_program.json`.
 
 **M3 — Elegant field exposure** partial. Done: `per_element_full` with `matrix_R_cumulative`, `twiss_scalars` (ν, ξ, α_c, U₀, damping times), ring / periodic-solution mode via `matched=1` (see `plan/BackendChoice.md`). Open: `&tracked_beam`, `&dynamic_aperture`, `&momentum_aperture`, `&frequency_map`, `&floor_coordinates`, `&save_lattice`, LLM flag inference from `ObjectiveProgram.source`.
 
-**M4 — Objective memory** ✅ done. `./.aad-objectives/*.py` per-project library with source-hash filenames, transform prompt embeds top-K reuse examples, budget-bounded prompt inclusion.
+**M4 — Objective memory** done. `./.aad-objectives/*.py` per-project library with source-hash filenames, transform prompt embeds top-K reuse examples, budget-bounded prompt inclusion.
 
-**M5 — HPC / long-running** blocked. Needs approval for `globus-compute-sdk` dependency; then Globus Compute backend, endpoint config, credential handling, warm-restart from partial results, cost tracking.
+**M5 — HPC / long-running** in progress. F1a (`ExecutionBackend` Protocol + `LocalExecutionBackend`, `RunConfig.execution_backend` seam, zero new deps) and F1b (`GlobusComputeBackend` — real dispatch to a Globus Compute endpoint, `scripts/globus_smoke_test.py`) are done; see `plan/ExecutionBackend.md`. Still open: F1c, warm-restart/checkpoint so a crashed long HPC run resumes without re-running everything, and F1d, cost tracking (LLM tokens + GPU hours per run) to give unattended runs a hard budget-stop.
+
+**Outer-loop redesign (A2a–A2d)** done. `StageVerdict.next_action` includes `redesign_topology`; the orchestrator captures `stage_redesign_requested` and `_run_post_confirm` re-invokes the planner with the failing lattice + judge's reason, bounded by `max_plan_redesigns(config)`. Retry-attempt snapshots are now observables-agnostic (residuals dict + whatever the `SimulationOutput` populated) with a cross-attempt comparison block (best-so-far markers per residual/observable) so the planner reasons about trajectory, not just a single snapshot.
+
+**Objective-program sandbox (H1)** done. LLM-written `ObjectiveProgram` source is rejected at AST time for imports/builtins/dunders and executed in a runtime-restricted namespace, wired through `compile_objective_program`.
 
 ### Related design docs
 
@@ -112,4 +116,62 @@ V3 is the arc that turns the pipeline from "LLM parses + narrates" into "LLM des
 - **Cross-backend R_16 agreement test** — three-way check (analytical ≡ Cheetah `first_order_transfer_map` ≡ Elegant `matrix_R_cumulative`) locks in numerical agreement on the R matrix now that both backends expose it.
 - **E2E program-is-residual invariant** — the persisted `objective_program.source`, compiled and run on the tuned sim, reproduces BO's recorded `best_losses`; closes the loop that the code the physicist sees IS what the optimizer minimized.
 
-**Up next (2–3 month "ship the vision" plan):** B (ring pipeline plumbing) → A (LLM designs from scratch: free-form lattice + outer-loop redesign) → H1 (objective program sandbox) → F (HPC + long-running). See conversation log for the item-by-item breakdown.
+### Objectives/parser unification (in progress)
+
+A refactor to remove two remaining silent-failure modes: the parser skipping
+the LLM entirely when a beam file was uploaded, and `evaluate_objectives`
+quietly falling back to "minimize final β" whenever it couldn't otherwise
+score the user's free-text objectives. In-code comments label the remaining
+steps of this arc as commits D / F-G / H — kept here so the numbering means
+the same thing in code and in this doc.
+
+**Shipped:**
+- **Unified parser** — `parse_requirements` now always calls the LLM,
+  regardless of whether a beam and/or lattice file was uploaded (the old
+  `_requirements_from_beam_file` bypass is gone). File-derived context
+  (`build_beam_summary` / `build_lattice_summary`) is added to the prompt so
+  the LLM can synthesize a goal from file content when the typed prompt is
+  empty, and the `incoming` field is overlaid with the file-authoritative
+  `BeamInput` afterward. Only when the LLM is genuinely unavailable does
+  `_parse_step` fall back to a deterministic `ParsedRequirements` built from
+  the file contexts alone (`_deterministic_requirements_from_context`) —
+  CI/tests still never need network, but that's now an explicit fallback
+  tier instead of the default path.
+- **`objectives_templates.py`** — a deterministic keyword→Python-source
+  template library for the common β/α/ξ-target objectives, byte-for-byte
+  compatible with the old typed-class residual formulas. No LLM round-trip
+  needed for the objectives it recognizes.
+- **`render_objective_program()`** (`objectives_transform.py`) — the new
+  single routing entry point for turning free-text objectives into an
+  `ObjectiveProgram`: template match (deterministic) → LLM-writes-Python
+  (when templates miss or a constraint token is present) → **loud refusal**.
+  Replaces the old silent "nothing matched, minimize β anyway" default with
+  `ObjectivesUnprocessable`, an exception naming exactly which objective
+  strings couldn't be scored, so the pipeline can surface a real refusal to
+  the user instead of quietly optimizing the wrong thing.
+- **`extract_program_expected_keys()`** — AST walk over an `ObjectiveProgram`'s
+  source that statically recovers the residual keys its `return {...}`
+  statements produce, so `problem.objectives.keys()` no longer needs a typed
+  class to know its own vocabulary.
+
+**Still open (per in-code comments, not yet done):**
+- **Commit D** — reporter renders target-vs-actual using the new
+  `ObjectiveProgram.expected_targets` field. Today `expected_targets` is only
+  plumbed to the `stage_program`/run SSE payload (`server.py`); nothing reads
+  it in `reporter.py` or the frontend yet.
+- **Commit F/G** — finish migrating `server.py` / `orchestrator.py` /
+  `optimization.py` onto `render_objective_program`. `transform_objectives_regex`
+  (server.py, two call sites) and `transform_objectives_regex_to_program`
+  (optimization.py) are still live legacy call sites.
+- **Commit H** — delete the now-superseded legacy transforms
+  (`transform_objectives`, `transform_objectives_regex`,
+  `transform_objectives_to_program`, `transform_objectives_regex_to_program`)
+  once nothing calls them.
+
+**Up next:** finish the objectives/parser unification arc above (D → F/G → H),
+then F1c/F1d (HPC warm-restart + cost tracking), then the remaining M3 Elegant
+surface (`&tracked_beam`, `&dynamic_aperture`, `&momentum_aperture`,
+`&frequency_map`, `&floor_coordinates`, `&save_lattice`, LLM flag inference
+from `ObjectiveProgram.source`). The previous "ship the vision" backlog (B
+ring plumbing, A outer-loop redesign, H1 sandbox, F1 HPC seam) is now
+substantially done — see the milestone entries above.

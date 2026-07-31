@@ -86,6 +86,22 @@ cp .env.example .env
 
 The CLI loads `.env` automatically for `aad run`. Reporter-specific variables are optional and fall back to the global `AAD_*` values. For ARGO, set `AAD_PROVIDER=argo`, keep the model as the ARGO model ID, and use `AAD_API_KEY=$USER`.
 
+## Configuration Reference
+
+Beyond the LLM settings above, these environment variables control pipeline behavior. None are in `.env.example` today (they're newer than that file) — set them in `.env` or the shell as needed.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `AAD_RUN_MODE` | `dev` | `dev` / `test` / `hpc` (`prod` accepted as a back-compat alias for `hpc`). Gates verification defaults, budget caps, retry caps, and whether the pipeline runs autonomously (no confirm gate) or blocks on user input. See `src/agentic_accelerator_design/run_config.py`. |
+| `AAD_EXECUTION_BACKEND` | `local` | Where `simulate()` calls actually run. `local` (in-process) is the only always-available value; `globus` dispatches to a Globus Compute endpoint (see below). Unknown values fall back to `local` with a warning. |
+| `AAD_GLOBUS_ENDPOINT_ID` | — | Required when `AAD_EXECUTION_BACKEND=globus`. UUID of the Globus Compute endpoint to dispatch simulations to. |
+| `AAD_GLOBUS_TASK_TIMEOUT_SECONDS` | `600` | Per-task timeout for a Globus Compute submission before `future.result()` gives up. |
+| `AAD_OBJECTIVE_MEMORY_DIR` | `./.aad-objectives` | Where the M4 objective-memory library (previously-written `ObjectiveProgram` source, reused as few-shot examples) is stored. Per-project by default. |
+
+Post-optimization Elegant cross-verification (whether a tuned lattice gets re-run through the second backend to check agreement) is controlled by `AAD_RUN_MODE` alone — it defaults on in `dev`/`hpc` and off in `test`. There is no separate verification env var; an earlier opt-in flag was retired in favor of this mode-based gate.
+
+See `plan/ExecutionBackend.md` for the execution-backend design and `plan/BackendChoice.md` for the (separate) Cheetah-vs-Elegant simulation-backend policy — the two are orthogonal axes.
+
 ## Conceptual Workflow
 
 ### Optimization Only
@@ -173,6 +189,34 @@ flowchart LR
     X -->|yes| F
     X -->|no| Y[Recommended lattice / optimized settings]
 ```
+
+### Codebase Map
+
+The diagrams above are the conceptual shape; this is where that logic actually lives today, under `src/agentic_accelerator_design/`:
+
+| File / package | Responsibility |
+| --- | --- |
+| `server.py` | FastAPI app, SSE event stream, all `/api/*` routes, and the `Run` state machine that drives one pipeline execution through parse → confirm → plan → stages → report. The largest file in the project — start here to trace how a request flows end to end. |
+| `parser.py` | LLM-backed natural-language → `ParsedRequirements` parser. Always runs (see `plan/Progress.md`'s "Objectives/parser unification"), folding in beam/lattice file summaries when present. |
+| `planner.py` | LLM-backed lattice topology planner — proposes a `LatticeDesign` from the parsed goal, skipped when the user uploads a lattice file. |
+| `models.py` | Every Pydantic schema: `ParsedRequirements`, `LatticeDesign`, `StagePlan`/`StageSpec`/`StageResult`, `OptimizationProblem`, run-config types, etc. The most useful single file for understanding the data contracts between stages. |
+| `orchestrator.py` | Multi-stage driver — runs one Xopt optimization per `StageSpec` in sequence, feeding tuned parameters forward, honoring per-stage LLM judge verdicts (`retry_same_stage` / `redesign_topology` / `abort`). |
+| `optimization.py` | Xopt VOCS/config construction and the Bayesian-optimization run loop. |
+| `objectives_transform.py` | Free-text objectives → typed BO objectives / `ObjectiveProgram`. Home of `render_objective_program()` (the current routing entry point), `ObjectivesUnprocessable`, and the legacy `transform_objectives*` functions being phased out. |
+| `objectives_templates.py` | Deterministic keyword→Python-source templates for common β/α/ξ objectives — the no-LLM fast path `render_objective_program()` tries first. |
+| `objective_sandbox.py` | AST-time + runtime sandboxing for LLM-written `ObjectiveProgram` source (H1). |
+| `objective_memory.py` | Per-project library of previously-written objective programs, reused as few-shot examples in the objectives-transform prompt. |
+| `chromaticity.py` | Analytical chromaticity (ξ) metric via line-integral over propagated Twiss. |
+| `verification.py` | Cross-backend verification — re-runs a tuned lattice through the second simulation backend and compares Twiss agreement. |
+| `reporter.py` | LLM-backed Markdown report generation, plus the deterministic-report fallback used on the fast path and when no LLM is configured. |
+| `run_config.py` | The `RunMode` (`dev`/`test`/`hpc`) primitive and `RunConfig` — the single knob every downstream policy (verification, budgets, retries, autonomy) keys off. |
+| `config.py` | LLM environment resolution (`AAD_MODEL`/`AAD_PROVIDER`/etc., with reporter-specific overrides). |
+| `simulation.py` | Backend-dispatching `simulate_design` entry point plus shared physics helpers. |
+| `simulation_backends/` | `SimulationBackend` protocol + registry, `cheetah.py` and `elegant.py` implementations (which physics engine — see `plan/BackendChoice.md`), `output.py` for the per-backend `SimulationOutput` containers. |
+| `execution/` | `ExecutionBackend` protocol + registry, `local.py` (default, in-process) and `globus.py` (Globus Compute) — where a `simulate()` call actually runs, orthogonal to which simulator it runs (see `plan/ExecutionBackend.md`). |
+| `ingest/` | File-upload readers: `beam_readers.py` (openPMD HDF5 / Elegant SDDS / Cheetah pickle), `beam_twiss.py` (Cheetah beam → `BeamInput`), `lte_parser.py` (Elegant `.lte` → `LatticeDesign`). |
+| `static/` | Frontend: `index.html`, `style.css`, `app.js` (vanilla JS, no build step — SSE-driven state updates). |
+| `cli.py` | `aad run` / `aad serve` entry points. |
 
 ### Minimal Usage Implementation
 
