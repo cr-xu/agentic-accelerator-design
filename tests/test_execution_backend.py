@@ -132,7 +132,9 @@ def test_simulate_design_full_routes_through_supplied_executor():
         def is_available(self):
             return True, ""
 
-        def submit(self, backend_name, beam, lattice, *, seed, num_particles, matched=False):
+        def submit(
+            self, backend_name, beam, lattice, *, seed, num_particles, matched=False
+        ):
             captured.append(
                 {
                     "backend_name": backend_name,
@@ -183,12 +185,24 @@ def test_supplied_executor_can_short_circuit_without_touching_backend():
     stub_result = SimulationResult(
         status="ok",
         incoming=TwissPoint(
-            s_m=0.0, beta_x_m=1.0, alpha_x=0.0, beta_y_m=1.0, alpha_y=0.0,
-            sigma_x_m=0.0, sigma_y_m=0.0, energy_eV=1e9,
+            s_m=0.0,
+            beta_x_m=1.0,
+            alpha_x=0.0,
+            beta_y_m=1.0,
+            alpha_y=0.0,
+            sigma_x_m=0.0,
+            sigma_y_m=0.0,
+            energy_eV=1e9,
         ),
         outgoing=TwissPoint(
-            s_m=1.0, beta_x_m=2.0, alpha_x=0.0, beta_y_m=2.0, alpha_y=0.0,
-            sigma_x_m=0.0, sigma_y_m=0.0, energy_eV=1e9,
+            s_m=1.0,
+            beta_x_m=2.0,
+            alpha_x=0.0,
+            beta_y_m=2.0,
+            alpha_y=0.0,
+            sigma_x_m=0.0,
+            sigma_y_m=0.0,
+            energy_eV=1e9,
         ),
         per_element=[],
         total_length_m=1.0,
@@ -203,9 +217,7 @@ def test_supplied_executor_can_short_circuit_without_touching_backend():
         def submit(self, *_a, **_kw):
             return SimulationOutput(result=stub_result)
 
-    output = simulate_design_full(
-        _beam(), _drift_lattice(), executor=_ShortCircuit()
-    )
+    output = simulate_design_full(_beam(), _drift_lattice(), executor=_ShortCircuit())
     assert output.result is stub_result
     assert output.result.outgoing.beta_x_m == 2.0
 

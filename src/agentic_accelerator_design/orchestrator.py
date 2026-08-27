@@ -67,14 +67,13 @@ from .models import (
     beam_for_pipeline,
     resolved_beam,
 )
+from .objectives_templates import element_kind_for_objective
 from .objectives_transform import (
     ObjectiveProgram,
     ObjectivesUnprocessable,
     program_covers_problem,
     render_objective_program,
 )
-from .objectives_templates import element_kind_for_objective
-from .simulation_backends.output import SimulationOutput
 from .optimization import (
     TUNABLE_FIELDS,
     apply_parameters,
@@ -82,6 +81,7 @@ from .optimization import (
     run_optimization,
 )
 from .simulation import DEFAULT_NUM_PARTICLES, simulate_design
+from .simulation_backends.output import SimulationOutput
 
 logger = logging.getLogger(__name__)
 
@@ -97,6 +97,7 @@ StageEvent = Literal[
     "stage_redesign_requested",
 ]
 OnStageEvent = Callable[[dict[str, Any]], None]
+
 
 def derive_stage_plan(
     requirements: ParsedRequirements,
@@ -268,9 +269,7 @@ def run_stage_plan(
         # starting_lattice_from resets to base.
         if memory.frozen:
             starting_lattice = apply_parameters(starting_lattice, memory.frozen)
-        stage_objectives = _select_objectives_for_stage(
-            objectives, stage.objectives
-        )
+        stage_objectives = _select_objectives_for_stage(objectives, stage.objectives)
 
         # Exclude frozen variables from this stage's search space so the
         # optimizer doesn't re-tune them. Frozen values are already baked
@@ -653,12 +652,14 @@ def _dump_stage_result(result: StageResult) -> dict:
         {
             "attempt_index": i,
             "best_loss": (pa.get("optimization_result") or {}).get("best_loss"),
-            "verdict": {
-                "next_action": (pa.get("verdict") or {}).get("next_action"),
-                "reason": (pa.get("verdict") or {}).get("reason"),
-            }
-            if pa.get("verdict") is not None
-            else None,
+            "verdict": (
+                {
+                    "next_action": (pa.get("verdict") or {}).get("next_action"),
+                    "reason": (pa.get("verdict") or {}).get("reason"),
+                }
+                if pa.get("verdict") is not None
+                else None
+            ),
         }
         for i, pa in enumerate(prior)
     ]

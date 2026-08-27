@@ -65,7 +65,10 @@ _CORRECTOR_ANGLE_RAD_CEILING = 1.0e-3  # ±1 mrad steering
 
 
 def _magnetic_rigidity_T_m(beam: BeamInput) -> float:
-    """Bρ = p/q ≈ E/c in the ultra-relativistic limit; tolerable for V2 defaults."""
+    """Bρ = p/q ≈ E/c in the ultra-relativistic limit.
+
+    This approximation is sufficient for the conservative default bounds.
+    """
     return float(beam.energy_eV) / _SPEED_OF_LIGHT_M_PER_S
 
 
@@ -400,17 +403,13 @@ def evaluate_objectives(
     if needs_chrom and lattice is not None:
         from .chromaticity import compute_chromaticity
 
-        wrapper.chromaticity = compute_chromaticity(
-            requirements, lattice, seed=seed
-        )
+        wrapper.chromaticity = compute_chromaticity(requirements, lattice, seed=seed)
     else:
         wrapper.chromaticity = None
     program_losses = run_objective_program(fn, wrapper)
     if program_losses is None:
         return None
-    filtered = {
-        k: v for k, v in program_losses.items() if k in problem.objectives
-    }
+    filtered = {k: v for k, v in program_losses.items() if k in problem.objectives}
     return filtered if filtered else None
 
 

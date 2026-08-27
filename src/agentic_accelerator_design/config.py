@@ -18,7 +18,7 @@ REPORT_API_KEY_ENV = "AAD_REPORT_API_KEY"
 REPORT_API_BASE_ENV = "AAD_REPORT_API_BASE"
 ARGO_API_KEY_ENV = "ARGO_API_KEY"
 ARGO_API_BASE_ENV = "ARGO_BASE_URL"
-ARGO_DEFAULT_API_BASE = "https://argo-bridge.cels.anl.gov"
+ARGO_DEFAULT_API_BASE = "https://apps.inside.anl.gov/argoapi/v1"
 OPENAI_COMPATIBLE_PROVIDERS = {"argo", "cborg", "stanford", "vllm", "amsc", "als-apg"}
 LITELLM_PROVIDER_PREFIXES = {
     "anthropic": "anthropic",

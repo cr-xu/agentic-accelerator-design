@@ -22,7 +22,6 @@ from agentic_accelerator_design.objectives_transform import (
     verify_program_sign_convention,
 )
 
-
 # ---------------------------------------------------------------------------
 # Rule 1: empty input → final-β fallback (deterministic, no LLM call)
 # ---------------------------------------------------------------------------
@@ -155,9 +154,7 @@ def test_render_mixed_match_without_llm_refuses_loudly():
             config=None,
         )
     assert "free-text" in str(excinfo.value)
-    assert "maximize momentum resolution at YAGBEND" in str(
-        excinfo.value.untemplated
-    )
+    assert "maximize momentum resolution at YAGBEND" in str(excinfo.value.untemplated)
     # The un-templated string is the one flagged; the matched one is not.
     assert "match beta_x = 3 m" not in excinfo.value.untemplated
 
@@ -206,14 +203,11 @@ def test_render_prose_without_llm_refuses_loudly():
         render_objective_program(
             ["maximize momentum resolution at YAGBEND"], goal=None, config=None
         )
-    assert (
-        "does not match any template" in str(excinfo.value)
-        or "cannot render" in str(excinfo.value)
-    )
+    assert "does not match any template" in str(
+        excinfo.value
+    ) or "cannot render" in str(excinfo.value)
     assert "AAD_MODEL" in str(excinfo.value)  # user-facing hint
-    assert excinfo.value.untemplated == [
-        "maximize momentum resolution at YAGBEND"
-    ]
+    assert excinfo.value.untemplated == ["maximize momentum resolution at YAGBEND"]
 
 
 def test_render_prose_with_llm_writes_python():
@@ -385,8 +379,7 @@ def _make_program(source: str, name: str = "test") -> ObjectiveProgram:
 
 def test_verify_accepts_valid_program():
     program = _make_program(
-        "def objective(sim_output):\n"
-        "    return {'beta_x_match': 0.04}\n"
+        "def objective(sim_output):\n" "    return {'beta_x_match': 0.04}\n"
     )
     sim = _StubSimOutput(_StubOutgoing())
     # Must not raise.
@@ -394,10 +387,7 @@ def test_verify_accepts_valid_program():
 
 
 def test_verify_rejects_program_returning_none_on_seed():
-    program = _make_program(
-        "def objective(sim_output):\n"
-        "    return None\n"
-    )
+    program = _make_program("def objective(sim_output):\n" "    return None\n")
     sim = _StubSimOutput(_StubOutgoing())
     with pytest.raises(ObjectivesUnprocessable) as excinfo:
         verify_program_sign_convention(program, sim)
@@ -405,10 +395,7 @@ def test_verify_rejects_program_returning_none_on_seed():
 
 
 def test_verify_rejects_program_returning_empty_dict():
-    program = _make_program(
-        "def objective(sim_output):\n"
-        "    return {}\n"
-    )
+    program = _make_program("def objective(sim_output):\n" "    return {}\n")
     sim = _StubSimOutput(_StubOutgoing())
     with pytest.raises(ObjectivesUnprocessable) as excinfo:
         verify_program_sign_convention(program, sim)
@@ -417,8 +404,7 @@ def test_verify_rejects_program_returning_empty_dict():
 
 def test_verify_rejects_program_returning_non_finite():
     program = _make_program(
-        "def objective(sim_output):\n"
-        "    return {'loss': float('nan')}\n"
+        "def objective(sim_output):\n" "    return {'loss': float('nan')}\n"
     )
     sim = _StubSimOutput(_StubOutgoing())
     # run_objective_program returns None on non-finite values, and verify
@@ -429,8 +415,7 @@ def test_verify_rejects_program_returning_non_finite():
 
 def test_verify_rejects_program_that_crashes_at_runtime():
     program = _make_program(
-        "def objective(sim_output):\n"
-        "    return {'loss': 1 / 0}\n"
+        "def objective(sim_output):\n" "    return {'loss': 1 / 0}\n"
     )
     sim = _StubSimOutput(_StubOutgoing())
     with pytest.raises(ObjectivesUnprocessable):
@@ -439,8 +424,7 @@ def test_verify_rejects_program_that_crashes_at_runtime():
 
 def test_verify_rejects_program_with_syntax_error():
     program = _make_program(
-        "def objective(sim_output):\n"
-        "    this is not valid python\n",
+        "def objective(sim_output):\n" "    this is not valid python\n",
         name="broken",
     )
     sim = _StubSimOutput(_StubOutgoing())

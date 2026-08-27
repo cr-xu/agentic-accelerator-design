@@ -102,7 +102,7 @@ def test_read_beam_file_sdds_sniffer_accepts_any_version_digit(tmp_path, version
     as an unrecognized format, which killed any real elegant beam file
     dropped into the UI. The sniffer now accepts SDDS + any single digit."""
     path = tmp_path / f"beam_v{version.decode()}.sdds"
-    path.write_bytes(b"SDDS" + version + b"\n&description text=\"placeholder\"\n")
+    path.write_bytes(b"SDDS" + version + b'\n&description text="placeholder"\n')
     # Sniffer routes to the SDDS reader; the reader then errors on the
     # garbage body — the important assertion is it did NOT raise
     # "unrecognized beam file".

@@ -190,8 +190,7 @@ def test_guard_incoming_beam_rejects_unresolved_beam_file_reference():
 
     assert _guard_incoming_beam(run) is False
     assert any(
-        e["event"] == "error_msg"
-        and "unresolved.pkl" in e["payload"]["message"]
+        e["event"] == "error_msg" and "unresolved.pkl" in e["payload"]["message"]
         for e in errors
     )
 
@@ -318,13 +317,11 @@ def test_hpc_mode_auto_confirms_llm_parsed_requirements(tmp_path, monkeypatch):
     confirmed_requirements and run the downstream chain unattended."""
     monkeypatch.setattr(server_module, "_runs_dir", tmp_path)
 
-    from agentic_accelerator_design.models import (
-        BeamDescription as _BD,
-        BeamInput as _BI,
-        NotesBundle as _NB,
-        ParsedRequirements as _PR,
-        TwissPlane as _TP,
-    )
+    from agentic_accelerator_design.models import BeamDescription as _BD
+    from agentic_accelerator_design.models import BeamInput as _BI
+    from agentic_accelerator_design.models import NotesBundle as _NB
+    from agentic_accelerator_design.models import ParsedRequirements as _PR
+    from agentic_accelerator_design.models import TwissPlane as _TP
 
     parsed = _PR(
         goal="test",
@@ -372,13 +369,11 @@ def test_dev_mode_stops_after_parse_for_user_confirmation(tmp_path, monkeypatch)
     _design_loop must NOT be called on the first pass."""
     monkeypatch.setattr(server_module, "_runs_dir", tmp_path)
 
-    from agentic_accelerator_design.models import (
-        BeamDescription as _BD,
-        BeamInput as _BI,
-        NotesBundle as _NB,
-        ParsedRequirements as _PR,
-        TwissPlane as _TP,
-    )
+    from agentic_accelerator_design.models import BeamDescription as _BD
+    from agentic_accelerator_design.models import BeamInput as _BI
+    from agentic_accelerator_design.models import NotesBundle as _NB
+    from agentic_accelerator_design.models import ParsedRequirements as _PR
+    from agentic_accelerator_design.models import TwissPlane as _TP
 
     parsed = _PR(
         goal="test",
@@ -415,6 +410,7 @@ def test_dev_mode_stops_after_parse_for_user_confirmation(tmp_path, monkeypatch)
 
 def test_api_get_mode_returns_current_effective_mode():
     from agentic_accelerator_design.run_config import clear_current_mode
+
     clear_current_mode()
     client = TestClient(server_module.app)
     resp = client.get("/api/mode")
@@ -425,7 +421,11 @@ def test_api_get_mode_returns_current_effective_mode():
 
 
 def test_api_post_mode_switches_the_process_mode():
-    from agentic_accelerator_design.run_config import clear_current_mode, get_current_mode
+    from agentic_accelerator_design.run_config import (
+        clear_current_mode,
+        get_current_mode,
+    )
+
     clear_current_mode()
     client = TestClient(server_module.app)
     try:
@@ -439,6 +439,7 @@ def test_api_post_mode_switches_the_process_mode():
 
 def test_api_post_mode_accepts_legacy_prod_alias_as_hpc():
     from agentic_accelerator_design.run_config import clear_current_mode
+
     clear_current_mode()
     client = TestClient(server_module.app)
     try:
@@ -451,6 +452,7 @@ def test_api_post_mode_accepts_legacy_prod_alias_as_hpc():
 
 def test_api_post_mode_rejects_unknown_mode():
     from agentic_accelerator_design.run_config import clear_current_mode
+
     clear_current_mode()
     client = TestClient(server_module.app)
     try:
@@ -466,6 +468,7 @@ def test_api_post_mode_rejects_switch_while_run_is_active():
     key off the mode captured in run_meta at run start), so /api/mode
     returns 409 if any run's stop_event hasn't fired yet."""
     from agentic_accelerator_design.run_config import clear_current_mode
+
     clear_current_mode()
     loop = asyncio.new_event_loop()
     threading.Thread(target=loop.run_forever, daemon=True).start()
@@ -508,8 +511,10 @@ def test_budget_pending_payload_carries_autonomous_flag():
 
 
 def test_evaluate_run_quality_returns_partial_when_bo_did_not_improve():
-    """The exact V2 ship-blocker: BO converges but improvement is 0% so the
-    seed wins. Old logic said 'ok'; honest logic says 'partial'."""
+    """Regression: BO converges but improvement is 0%, so the seed wins.
+
+    The old logic said ``ok``; the current quality check must say ``partial``.
+    """
     run = _make_run()
     run.optimization_result = OptimizationResult(
         status="ok",
@@ -860,7 +865,16 @@ def _install_design_loop_stubs(
 
     sim_call_index = {"i": 0}
 
-    def fake_sim(beam, lattice, *, seed=0, num_particles=2000, backend="cheetah", matched=False, executor=None):
+    def fake_sim(
+        beam,
+        lattice,
+        *,
+        seed=0,
+        num_particles=2000,
+        backend="cheetah",
+        matched=False,
+        executor=None,
+    ):
         i = sim_call_index["i"]
         sim_call_index["i"] += 1
         status = sim_statuses[min(i, len(sim_statuses) - 1)]
@@ -1212,7 +1226,16 @@ def test_design_loop_skips_judge_for_clearly_worse_attempts(tmp_path, monkeypatc
 
     sim_call_idx = {"i": 0}
 
-    def fake_sim(beam, lattice, *, seed=0, num_particles=2000, backend="cheetah", matched=False, executor=None):
+    def fake_sim(
+        beam,
+        lattice,
+        *,
+        seed=0,
+        num_particles=2000,
+        backend="cheetah",
+        matched=False,
+        executor=None,
+    ):
         sim_call_idx["i"] += 1
         return SimulationResult(
             status="ok",
@@ -1268,7 +1291,16 @@ def test_design_loop_exits_on_no_improvement_streak_even_when_llm_says_retry(
         lambda *args, **kwargs: (_make_quad_lattice("L", 1.0), []),
     )
 
-    def fake_sim(beam, lattice, *, seed=0, num_particles=2000, backend="cheetah", matched=False, executor=None):
+    def fake_sim(
+        beam,
+        lattice,
+        *,
+        seed=0,
+        num_particles=2000,
+        backend="cheetah",
+        matched=False,
+        executor=None,
+    ):
         return SimulationResult(
             status="ok",
             incoming=_twiss(),
@@ -1516,7 +1548,16 @@ def test_design_loop_continues_when_judge_llm_errors_midway(tmp_path, monkeypatc
         lambda *args, **kwargs: (_make_quad_lattice("L", 1.0), []),
     )
 
-    def fake_sim(beam, lattice, *, seed=0, num_particles=2000, backend="cheetah", matched=False, executor=None):
+    def fake_sim(
+        beam,
+        lattice,
+        *,
+        seed=0,
+        num_particles=2000,
+        backend="cheetah",
+        matched=False,
+        executor=None,
+    ):
         return SimulationResult(
             status="ok",
             incoming=_twiss(),
@@ -1639,9 +1680,7 @@ def test_consume_pending_redesign_reinvokes_planner_and_resets_state(monkeypatch
             total_length_m=0.3,
         )
 
-    monkeypatch.setattr(
-        server_module, "_replan_after_redesign_request", _fake_replan
-    )
+    monkeypatch.setattr(server_module, "_replan_after_redesign_request", _fake_replan)
     monkeypatch.setattr(server_module, "_simulation_step", _no_op_sim)
 
     # Populate accumulated state that must be reset.
@@ -1753,8 +1792,11 @@ def test_snapshot_failing_stage_extracts_physics_from_stage_result():
     run = _make_run()
     iters = [
         OptimizationIteration(
-            i=i, params={"QF.k1_1_per_m2": 1.0 + 0.01 * i},
-            loss=2.573 - 0.001 * i, losses=None, is_best_so_far=(i == 3),
+            i=i,
+            params={"QF.k1_1_per_m2": 1.0 + 0.01 * i},
+            loss=2.573 - 0.001 * i,
+            losses=None,
+            is_best_so_far=(i == 3),
         )
         for i in range(10)
     ]
@@ -1834,7 +1876,8 @@ def test_snapshot_failing_stage_includes_ring_chromaticity_when_populated():
             status="ok",
             optimization_result=OptimizationResult(
                 status="ok",
-                initial_loss=1.0, best_loss=0.5,
+                initial_loss=1.0,
+                best_loss=0.5,
                 objective_names=["chrom_x_match"],
                 initial_losses={"chrom_x_match": 1.0},
                 best_losses={"chrom_x_match": 0.5},
@@ -1854,9 +1897,7 @@ def test_snapshot_failing_stage_includes_ring_chromaticity_when_populated():
             ),
         )
     ]
-    run.tuned_chromaticity = Chromaticity(
-        xi_x=-1.7, xi_y=-0.9, well_defined=True
-    )
+    run.tuned_chromaticity = Chromaticity(xi_x=-1.7, xi_y=-0.9, well_defined=True)
     snapshot = server_module._snapshot_failing_stage(run, "stage-1")
     obs = snapshot["observables"]
     assert obs["chromaticity_x"] == pytest.approx(-1.7)

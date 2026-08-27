@@ -509,10 +509,20 @@ def test_run_stage_plan_judge_sees_prior_attempts_on_retry(monkeypatch):
     _install_stubs(monkeypatch)
     captured: list[list] = []
     vote_sequence = [
-        StageVerdict(feasible=True, confidence=0.5, reason="under-converged",
-                     should_reoptimize=True, next_action="retry_same_stage"),
-        StageVerdict(feasible=True, confidence=0.9, reason="prior retry no gain",
-                     should_reoptimize=False, next_action="accept"),
+        StageVerdict(
+            feasible=True,
+            confidence=0.5,
+            reason="under-converged",
+            should_reoptimize=True,
+            next_action="retry_same_stage",
+        ),
+        StageVerdict(
+            feasible=True,
+            confidence=0.9,
+            reason="prior retry no gain",
+            should_reoptimize=False,
+            next_action="accept",
+        ),
     ]
 
     def _judge(*, prior_attempts, **_kwargs):
@@ -552,9 +562,7 @@ def test_run_stage_plan_judge_sees_prior_attempts_on_retry(monkeypatch):
     # Final result is the accept vote — one prior attempt attached.
     assert results[0].verdict.next_action == "accept"
     assert len(results[0].prior_attempts) == 1
-    assert (
-        results[0].prior_attempts[0].verdict.next_action == "retry_same_stage"
-    )
+    assert results[0].prior_attempts[0].verdict.next_action == "retry_same_stage"
 
 
 def test_run_stage_plan_emits_stage_redesign_requested_and_still_accepts(monkeypatch):

@@ -14,20 +14,18 @@ from agentic_accelerator_design.config import LLMRuntimeConfig
 from agentic_accelerator_design.models import (
     BeamDescription,
     BeamInput,
+    DesignVariable,
     NotesBundle,
+    OptimizationProblem,
     ParsedRequirements,
+    SimulationResult,
     TwissPlane,
+    TwissPoint,
 )
 from agentic_accelerator_design.objectives_transform import (
     MinimizeFinalBeta,
     ObjectiveProgram,
     TwissMatch,
-)
-from agentic_accelerator_design.models import (
-    DesignVariable,
-    OptimizationProblem,
-    SimulationResult,
-    TwissPoint,
 )
 from agentic_accelerator_design.server import (
     Run,
@@ -337,9 +335,7 @@ def test_program_kwarg_for_returns_program_unchecked_when_sim_result_absent():
         source="def objective(sim_output):\n    return {'beta_x_match': 0.0}\n",
     )
     assert run.simulation_result is None
-    assert (
-        _program_kwarg_for(run, _problem("beta_x_match")) is run.objective_program
-    )
+    assert _program_kwarg_for(run, _problem("beta_x_match")) is run.objective_program
 
 
 def test_program_kwarg_for_returns_program_when_coverage_matches():
@@ -381,10 +377,7 @@ def test_program_kwarg_for_swaps_in_regex_fallback_when_coverage_incomplete():
     )
     run.objective_program = ObjectiveProgram(
         name="test",
-        source=(
-            "def objective(sim_output):\n"
-            "    return {'beta_x_match': 0.0}\n"
-        ),
+        source=("def objective(sim_output):\n" "    return {'beta_x_match': 0.0}\n"),
     )
     got = _program_kwarg_for(run, _problem("beta_x_match", "chrom_x_match"))
     assert got is not None
@@ -462,10 +455,7 @@ def test_program_kwarg_for_synthesizes_fallback_when_regex_from_text_misses():
     # LLM program covers only β (doesn't cover chrom_x_match).
     run.objective_program = ObjectiveProgram(
         name="llm_generated",
-        source=(
-            "def objective(sim_output):\n"
-            "    return {'beta_x_match': 0.0}\n"
-        ),
+        source=("def objective(sim_output):\n" "    return {'beta_x_match': 0.0}\n"),
     )
     got = _program_kwarg_for(run, _problem("beta_x_match", "chrom_x_match"))
     # The gate must have synthesized a fallback from typed_objectives —

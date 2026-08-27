@@ -161,7 +161,9 @@ def main() -> int:
 
         print(f"remote outgoing beta_x: {remote_out.result.outgoing.beta_x_m:.6g}")
         print(f"local  outgoing beta_x: {local_out.result.outgoing.beta_x_m:.6g}")
-        print(f"remote elapsed: {remote_elapsed:.2f} s   local elapsed: {local_elapsed:.2f} s")
+        print(
+            f"remote elapsed: {remote_elapsed:.2f} s   local elapsed: {local_elapsed:.2f} s"
+        )
         # Cheetah's sampling noise floor with 500 particles is ~1%.
         rel_diff = abs(
             remote_out.result.outgoing.beta_x_m - local_out.result.outgoing.beta_x_m

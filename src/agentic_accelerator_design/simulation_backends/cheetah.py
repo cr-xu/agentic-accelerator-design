@@ -178,7 +178,7 @@ def _num_particles(beam: Any) -> int:
         return 0
     try:
         return int(_as_float(value))
-    except (ValueError, TypeError):
+    except ValueError, TypeError:
         return 0
 
 

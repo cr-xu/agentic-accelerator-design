@@ -613,7 +613,9 @@ def test_run_stage_plan_calls_per_stage_transform_with_stage_subset(monkeypatch)
         program_calls.append(objective_program)
         return _stub_opt_result({"QF.k1_1_per_m2": 1.0, "QD.k1_1_per_m2": -1.0})
 
-    monkeypatch.setattr(orch_module, "transform_stage_typed_to_program", _fake_transform)
+    monkeypatch.setattr(
+        orch_module, "transform_stage_typed_to_program", _fake_transform
+    )
     monkeypatch.setattr(orch_module, "run_optimization", _fake_run_opt)
     monkeypatch.setattr(orch_module, "simulate_design", _stub_simulate)
 
@@ -688,7 +690,9 @@ def test_run_stage_plan_reuses_whole_run_program_when_runtime_none(monkeypatch):
         program_calls.append(objective_program)
         return _stub_opt_result({"QF.k1_1_per_m2": 1.0, "QD.k1_1_per_m2": -1.0})
 
-    monkeypatch.setattr(orch_module, "transform_stage_typed_to_program", _fake_transform)
+    monkeypatch.setattr(
+        orch_module, "transform_stage_typed_to_program", _fake_transform
+    )
     monkeypatch.setattr(orch_module, "run_optimization", _fake_run_opt)
     monkeypatch.setattr(orch_module, "simulate_design", _stub_simulate)
 
@@ -771,7 +775,9 @@ def test_run_stage_plan_stage_program_event_carries_source_and_rationale(monkeyp
     def _fake_run_opt(**kwargs):
         return _stub_opt_result({"QF.k1_1_per_m2": 1.0, "QD.k1_1_per_m2": -1.0})
 
-    monkeypatch.setattr(orch_module, "transform_stage_typed_to_program", _fake_transform)
+    monkeypatch.setattr(
+        orch_module, "transform_stage_typed_to_program", _fake_transform
+    )
     monkeypatch.setattr(orch_module, "run_optimization", _fake_run_opt)
     monkeypatch.setattr(orch_module, "simulate_design", _stub_simulate)
 
@@ -835,7 +841,9 @@ def test_run_stage_plan_stage_program_swaps_regex_fallback_on_canonical_key_drif
         return _stub_opt_result({"QF.k1_1_per_m2": 1.0, "QD.k1_1_per_m2": -1.0})
 
     _fake_run_opt.received = None
-    monkeypatch.setattr(orch_module, "transform_stage_typed_to_program", _drifted_transform)
+    monkeypatch.setattr(
+        orch_module, "transform_stage_typed_to_program", _drifted_transform
+    )
     monkeypatch.setattr(orch_module, "run_optimization", _fake_run_opt)
     monkeypatch.setattr(orch_module, "simulate_design", _stub_simulate)
 
@@ -909,7 +917,9 @@ def test_run_stage_plan_stage_program_skips_coverage_check_when_no_sample(monkey
         return _stub_opt_result({"QF.k1_1_per_m2": 1.0, "QD.k1_1_per_m2": -1.0})
 
     _fake_run_opt.received = None
-    monkeypatch.setattr(orch_module, "transform_stage_typed_to_program", _fake_transform)
+    monkeypatch.setattr(
+        orch_module, "transform_stage_typed_to_program", _fake_transform
+    )
     monkeypatch.setattr(orch_module, "run_optimization", _fake_run_opt)
     monkeypatch.setattr(orch_module, "simulate_design", _stub_simulate)
 
@@ -926,6 +936,6 @@ def test_run_stage_plan_stage_program_skips_coverage_check_when_no_sample(monkey
     )  # NO coverage_sample kwarg
 
     assert _fake_run_opt.received is not None
-    assert _fake_run_opt.received.name == "llm_generated", (
-        "coverage-sample-less callers must NOT trigger the fallback swap"
-    )
+    assert (
+        _fake_run_opt.received.name == "llm_generated"
+    ), "coverage-sample-less callers must NOT trigger the fallback swap"

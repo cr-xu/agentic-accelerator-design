@@ -34,7 +34,6 @@ from agentic_accelerator_design.objectives_templates import (
     match_templates,
 )
 
-
 # ---------------------------------------------------------------------------
 # match_templates — regex coverage of the vocabulary
 # ---------------------------------------------------------------------------
@@ -186,9 +185,9 @@ def test_assemble_chromaticity_guard_emitted_once_when_both_planes_match():
     once, not once per plane."""
     matches = match_templates(["correct chromaticity"])
     program = assemble_from_matches(matches, rationale="test")
-    assert program.source.count(
-        'chrom = getattr(sim_output, "chromaticity", None)'
-    ) == 1
+    assert (
+        program.source.count('chrom = getattr(sim_output, "chromaticity", None)') == 1
+    )
     assert program.source.count("if chrom is None or not chrom.well_defined:") == 1
     # Both plane residual lines present
     assert 'losses["chrom_x_match"]' in program.source
@@ -213,8 +212,12 @@ def test_assemble_composite_beta_x_and_beta_y_no_key_collision():
     program = assemble_from_matches(matches, rationale="test")
     assert program.expected_keys == ["beta_x_match", "beta_y_match"]
     assert program.expected_targets == {"beta_x_match": 3.0, "beta_y_match": 4.0}
-    assert 'losses["beta_x_match"] = ((out.beta_x_m - 3.0) / 3.0) ** 2' in program.source
-    assert 'losses["beta_y_match"] = ((out.beta_y_m - 4.0) / 4.0) ** 2' in program.source
+    assert (
+        'losses["beta_x_match"] = ((out.beta_x_m - 3.0) / 3.0) ** 2' in program.source
+    )
+    assert (
+        'losses["beta_y_match"] = ((out.beta_y_m - 4.0) / 4.0) ** 2' in program.source
+    )
 
 
 def test_assemble_scientific_notation_target_renders_as_python_float():
@@ -295,9 +298,7 @@ def test_scorable_and_chromaticity_keysets_agree_with_templates():
     assert CHROMATICITY_KEYS == frozenset(
         {CHROM_X_MATCH.residual_key, CHROM_Y_MATCH.residual_key}
     )
-    assert SCORABLE_MATCH_KEYS == frozenset(
-        t.residual_key for t in TARGETED_TEMPLATES
-    )
+    assert SCORABLE_MATCH_KEYS == frozenset(t.residual_key for t in TARGETED_TEMPLATES)
 
 
 # ---------------------------------------------------------------------------
@@ -364,9 +365,7 @@ def test_runtime_alpha_x_match_absolute_squared():
 def test_runtime_chromaticity_match_with_floor():
     matches = match_templates(["chromaticity_x = 0.5"])
     fn = _compile_source(assemble_from_matches(matches, rationale="t").source)
-    sim = _StubSimOutput(
-        _StubOutgoing(), chromaticity=_StubChromaticity(xi_x=1.0)
-    )
+    sim = _StubSimOutput(_StubOutgoing(), chromaticity=_StubChromaticity(xi_x=1.0))
     # ((1.0 - 0.5) / max(abs(0.5), 0.1))**2 == (0.5/0.5)**2 == 1.0
     assert fn(sim)["chrom_x_match"] == pytest.approx(1.0)
 

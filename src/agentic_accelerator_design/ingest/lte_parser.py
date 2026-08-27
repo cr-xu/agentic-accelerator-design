@@ -74,17 +74,19 @@ def parse_lte(text: str) -> ParsedLte:
             re.IGNORECASE,
         )
         if line_match:
-            original_name = line_match.group(1) or line_match.group(2) or line_match.group(3)
+            original_name = (
+                line_match.group(1) or line_match.group(2) or line_match.group(3)
+            )
             name_upper = original_name.upper()
             beamline_defs[name_upper] = _parse_line_body(line_match.group(4))
             beamline_order.append(name_upper)
             continue
 
-        elem_match = re.match(
-            rf"^{_DEF_NAME}\s*:\s*(\w+)\s*(?:,(.*))?$", line
-        )
+        elem_match = re.match(rf"^{_DEF_NAME}\s*:\s*(\w+)\s*(?:,(.*))?$", line)
         if elem_match:
-            original_name = elem_match.group(1) or elem_match.group(2) or elem_match.group(3)
+            original_name = (
+                elem_match.group(1) or elem_match.group(2) or elem_match.group(3)
+            )
             elegant_type = elem_match.group(4).upper()
             params_text = elem_match.group(5) or ""
             params = _parse_kv_pairs(params_text)

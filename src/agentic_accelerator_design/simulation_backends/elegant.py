@@ -128,9 +128,7 @@ class ElegantBackend:
         )
 
 
-def _empty_failed(
-    beam: BeamInput, *, warnings: list[str], error: str
-) -> ElegantOutput:
+def _empty_failed(beam: BeamInput, *, warnings: list[str], error: str) -> ElegantOutput:
     """Build a status='failed' ElegantOutput with a zero-length placeholder."""
     from ..models import TwissPoint
     from ..simulation import total_energy_eV

@@ -129,7 +129,9 @@ class GlobusComputeBackend:
         if task_timeout_seconds is None:
             raw = os.environ.get(_TIMEOUT_ENV_VAR, "")
             try:
-                task_timeout_seconds = float(raw) if raw.strip() else _DEFAULT_TIMEOUT_SECONDS
+                task_timeout_seconds = (
+                    float(raw) if raw.strip() else _DEFAULT_TIMEOUT_SECONDS
+                )
             except ValueError:
                 logger.warning(
                     "%s=%r is not a float; using default %.1f s",
@@ -223,6 +225,4 @@ class GlobusComputeBackend:
 try:
     register_backend(GlobusComputeBackend())
 except Exception as exc:  # pragma: no cover - defensive
-    logger.warning(
-        "GlobusComputeBackend registration failed on module import: %s", exc
-    )
+    logger.warning("GlobusComputeBackend registration failed on module import: %s", exc)

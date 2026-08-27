@@ -230,17 +230,17 @@ def test_elegant_r16_after_dipole_matches_analytical_and_dispersion():
 
     # (1) R_16 matches analytical — tight tolerance because Elegant tracks
     # linear optics analytically for CSBEND at zeroth order.
-    assert r16 == pytest.approx(expected_r16, rel=1e-4), (
-        f"R_16={r16!r} vs analytical {expected_r16!r}"
-    )
+    assert r16 == pytest.approx(
+        expected_r16, rel=1e-4
+    ), f"R_16={r16!r} vs analytical {expected_r16!r}"
     # (2) R_16 matches Elegant's own dispersion (self-consistency of the
     # two SDDS export paths). Loose tolerance because η_x's numerical
     # source integrates a slightly different quantity through Elegant's
     # twiss propagator; agreement at 1% confirms both parsers agree on
     # the same physics without demanding bit-for-bit identity.
-    assert eta_x == pytest.approx(r16, rel=1e-2, abs=1e-6), (
-        f"η_x={eta_x!r} vs R_16={r16!r}"
-    )
+    assert eta_x == pytest.approx(
+        r16, rel=1e-2, abs=1e-6
+    ), f"η_x={eta_x!r} vs R_16={r16!r}"
 
 
 def test_elegant_matched_ring_populates_alpha_c_and_returns_periodic_twiss():
@@ -279,9 +279,9 @@ def test_elegant_matched_ring_populates_alpha_c_and_returns_periodic_twiss():
 
     out = simulate_design_full(beam, cell, backend="elegant", matched=True)
     assert isinstance(out, ElegantOutput)
-    assert out.result.status == "ok", (
-        f"matched=1 run failed: {out.result.error} (warnings: {out.result.warnings})"
-    )
+    assert (
+        out.result.status == "ok"
+    ), f"matched=1 run failed: {out.result.error} (warnings: {out.result.warnings})"
 
     # The matched β Elegant returns must be its own solution, NOT the β=1
     # placeholder we handed in. Anything larger than the placeholder proves

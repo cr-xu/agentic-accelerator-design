@@ -1,7 +1,7 @@
 """Exploratory tests for how the reporter describes chromaticity targets/results.
 
 The "report" the user sees is produced by an LLM. What this module owns
-deterministically is the prompt fed to that LLM via ``_build_v2_prompt`` (and,
+deterministically is the prompt fed to that LLM via ``_build_report_prompt`` (and,
 through ``generate_report``, the user-message in the chat payload). The tests
 below probe that prompt: when chromaticity is in play, the description must
 appear; when it isn't, it must stay out; mode label must be preserved; and a
@@ -24,7 +24,7 @@ from agentic_accelerator_design.models import (
     TwissPlane,
     TwissPoint,
 )
-from agentic_accelerator_design.reporter import _build_v2_prompt, generate_report
+from agentic_accelerator_design.reporter import _build_report_prompt, generate_report
 
 
 def _twiss_point(beta: float = 10.0) -> TwissPoint:
@@ -120,9 +120,9 @@ def test_chromaticity_present_mentions_xi_or_chromaticity_in_prompt():
     # which contains the word "chromaticity" from the objectives text either
     # way).
     reqs = _requirements(chrom_target=True)
-    s1 = _build_v2_prompt(reqs, _lattice(), _sim(), _opt(), _sim(), None, None)
+    s1 = _build_report_prompt(reqs, _lattice(), _sim(), _opt(), _sim(), None, None)
     chrom = Chromaticity(xi_x=-0.7, xi_y=-0.4, well_defined=True)
-    s2 = _build_v2_prompt(reqs, _lattice(), _sim(), _opt(), _sim(), None, chrom)
+    s2 = _build_report_prompt(reqs, _lattice(), _sim(), _opt(), _sim(), None, chrom)
     assert (
         "ξ" in s2
     ), f"rendered prompt with chromaticity present should mention ξ; got: {s2!r}"
@@ -140,7 +140,7 @@ def test_no_chromaticity_argument_keeps_chromaticity_out_of_prompt_body():
     # Requirements have no chromaticity objective and no Chromaticity object is
     # passed in: the reporter body should not invent the word.
     reqs = _requirements(chrom_target=False)
-    prompt = _build_v2_prompt(reqs, _lattice(), _sim(), _opt(), _sim(), None, None)
+    prompt = _build_report_prompt(reqs, _lattice(), _sim(), _opt(), _sim(), None, None)
     # The reporter's own narrative body — appended after the structured dumps
     # — is what we check here. Split on the structured dump boundary.
     after_dumps = prompt.split("Initial simulation status", 1)[1]
@@ -155,7 +155,7 @@ def test_no_chromaticity_argument_keeps_chromaticity_out_of_prompt_body():
 def test_well_defined_false_renders_graceful_note_not_nan():
     reqs = _requirements(chrom_target=True)
     bad = Chromaticity(xi_x=None, xi_y=None, well_defined=False)
-    prompt = _build_v2_prompt(reqs, _lattice(), _sim(), _opt(), _sim(), None, bad)
+    prompt = _build_report_prompt(reqs, _lattice(), _sim(), _opt(), _sim(), None, bad)
     lower = prompt.lower()
     # Must mark unwell explicitly so the LLM doesn't fabricate a number.
     assert (
@@ -173,7 +173,7 @@ def test_well_defined_false_renders_graceful_note_not_nan():
 def test_xi_x_and_xi_y_both_render_numerically_when_present():
     reqs = _requirements(chrom_target=True)
     chrom = Chromaticity(xi_x=-1.234, xi_y=0.567, well_defined=True)
-    prompt = _build_v2_prompt(reqs, _lattice(), _sim(), _opt(), _sim(), None, chrom)
+    prompt = _build_report_prompt(reqs, _lattice(), _sim(), _opt(), _sim(), None, chrom)
     # The reporter uses %+.3g formatting, so check the leading digits of each.
     assert "-1.23" in prompt, f"missing xi_x value in prompt: {prompt!r}"
     assert (
@@ -185,7 +185,7 @@ def test_xi_x_and_xi_y_both_render_numerically_when_present():
 
 def test_generate_report_forwards_chromaticity_to_llm_user_message():
     # End-to-end: an LLM client capturing its messages should see the same
-    # ξ description that _build_v2_prompt produces.
+    # ξ description that _build_report_prompt produces.
     reqs = _requirements(chrom_target=True)
     fake, captured = _capturing_fake()
     chrom = Chromaticity(xi_x=-0.42, xi_y=-0.31, well_defined=True)

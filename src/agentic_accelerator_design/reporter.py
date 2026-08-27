@@ -35,7 +35,7 @@ from .simulation import MissingDependencyError
 
 CompletionClient = Callable[..., Any]
 
-_V2_SYSTEM_PROMPT = (
+_REPORT_SYSTEM_PROMPT = (
     "You write concise summary reports for accelerator-lattice design runs. "
     "The request comes in as a loose schema: read 'goal' for the user's "
     "one-sentence framing, 'objectives' for the free-text goals the "
@@ -87,10 +87,10 @@ def generate_report(
         api_key=config.api_key,
         api_base=str(config.api_base),
         messages=[
-            {"role": "system", "content": _V2_SYSTEM_PROMPT},
+            {"role": "system", "content": _REPORT_SYSTEM_PROMPT},
             {
                 "role": "user",
-                "content": _build_v2_prompt(
+                "content": _build_report_prompt(
                     requirements,
                     lattice,
                     simulation,
@@ -162,7 +162,7 @@ def _resolve_stage_reports(
     return [llm_by_id.get(det.stage_id, det) for det in deterministic]
 
 
-def _build_v2_prompt(
+def _build_report_prompt(
     requirements: ParsedRequirements,
     lattice: LatticeDesign,
     simulation: SimulationResult,
@@ -699,14 +699,10 @@ def _deterministic_report_body(
                     f"{_fmt_change(init_v, best_v)} |"
                 )
             elif sr.status == "skipped":
-                lines.append(
-                    f"| **{sr.stage_id}** | skipped | — | — | — | — |"
-                )
+                lines.append(f"| **{sr.stage_id}** | skipped | — | — | — | — |")
             else:
                 err = (sr.error or "unknown error").replace("|", r"\|")[:80]
-                lines.append(
-                    f"| **{sr.stage_id}** | error | — | — | — | {err} |"
-                )
+                lines.append(f"| **{sr.stage_id}** | error | — | — | — | {err} |")
 
     return "\n".join(lines).strip() + "\n"
 
@@ -965,9 +961,7 @@ def _build_stage_judge_prompt(
     if result.problem is not None:
         actual_keys = sorted(result.problem.objectives.keys())
         parts.append(
-            "BO objective keys actually optimized:\n"
-            + json.dumps(actual_keys)
-            + "\n"
+            "BO objective keys actually optimized:\n" + json.dumps(actual_keys) + "\n"
             "Objective description (from the LLM-authored program's rationale):\n"
             + result.problem.objective_description
         )

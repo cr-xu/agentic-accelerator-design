@@ -262,7 +262,10 @@ def test_parser_line_body_accepts_quoted_element_references():
     """
     parsed = parse_lte(text)
     assert [e.kind for e in parsed.lattice.elements] == [
-        "quadrupole", "drift", "quadrupole", "drift",
+        "quadrupole",
+        "drift",
+        "quadrupole",
+        "drift",
     ]
 
 

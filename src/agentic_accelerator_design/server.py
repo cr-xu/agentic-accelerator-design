@@ -54,19 +54,18 @@ from .models import (
     beam_for_pipeline,
     is_periodic_run,
 )
-from .objectives_transform import (
-    ObjectiveProgram,
-    ObjectivesUnprocessable,
-    program_covers_problem,
-    render_objective_program,
-)
 from .objectives_templates import (
     CHROMATICITY_KEYS,
     LABEL_BY_KEY,
     SCORABLE_MATCH_KEYS,
     UNIT_BY_KEY,
 )
-from .simulation_backends.output import SimulationOutput
+from .objectives_transform import (
+    ObjectiveProgram,
+    ObjectivesUnprocessable,
+    program_covers_problem,
+    render_objective_program,
+)
 from .optimization import (
     apply_parameters,
     build_optimization_problem,
@@ -89,9 +88,9 @@ from .reporter import (
     judge_stage_result,
 )
 from .run_config import (
+    _VALID_MODES,
     DEFAULT_RUN_MODE,
     RunConfig,
-    _VALID_MODES,
     get_current_mode,
     load_run_config_from_env,
     max_budget,
@@ -101,6 +100,7 @@ from .run_config import (
 )
 from .simulation import augment_lattice_units, simulate_design
 from .simulation_backends import get_backend
+from .simulation_backends.output import SimulationOutput
 from .verification import compute_verification, plan_verification
 
 logger = logging.getLogger(__name__)
@@ -719,9 +719,7 @@ def _snapshot_failing_stage(run: Run, stage_id: str | None) -> dict[str, object]
     snapshot: dict[str, object] = {}
     if stage_id is None:
         return snapshot
-    stage_result = next(
-        (r for r in run.stage_results if r.stage_id == stage_id), None
-    )
+    stage_result = next((r for r in run.stage_results if r.stage_id == stage_id), None)
     if stage_result is None:
         return snapshot
     opt = stage_result.optimization_result
@@ -741,9 +739,7 @@ def _snapshot_failing_stage(run: Run, stage_id: str | None) -> dict[str, object]
         if observables:
             snapshot["observables"] = observables
     if run.objective_program is not None and run.objective_program.rationale:
-        snapshot["objective_program_rationale"] = (
-            run.objective_program.rationale[:400]
-        )
+        snapshot["objective_program_rationale"] = run.objective_program.rationale[:400]
     return snapshot
 
 
@@ -757,16 +753,14 @@ def _sanitize_residuals(losses: dict[str, float]) -> dict[str, float]:
     for k, v in losses.items():
         try:
             fv = float(v)
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             continue
         if math.isfinite(fv):
             clean[k] = fv
     return clean
 
 
-def _collect_lattice_observables(
-    sim: SimulationResult, run: Run
-) -> dict[str, float]:
+def _collect_lattice_observables(sim: SimulationResult, run: Run) -> dict[str, float]:
     """Adaptive walk of everything the tuned lattice's simulation
     populated that's worth showing the planner LLM. Never fails —
     missing fields simply don't appear in the returned dict.
@@ -799,7 +793,7 @@ def _collect_lattice_observables(
             continue
         try:
             fv = float(val)
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             continue
         if not math.isfinite(fv):
             continue
@@ -1014,9 +1008,7 @@ def _replan_after_redesign_request(run: Run) -> LatticeDesign:
         config,
         prior_attempts=list(run.retry_history),
     )
-    return augment_lattice_units(
-        beam_for_pipeline(run.confirmed_requirements), design
-    )
+    return augment_lattice_units(beam_for_pipeline(run.confirmed_requirements), design)
 
 
 def _run_pipeline(run: Run, prefilled: ParsedRequirements | None) -> None:
@@ -1068,10 +1060,7 @@ def _run_pipeline(run: Run, prefilled: ParsedRequirements | None) -> None:
             # File uploads are inputs, not a signal to bypass review; the
             # user still gets to see the parsed goal + objectives + typed
             # objectives before BO burns through the evaluation budget.
-            if (
-                _mode_is_autonomous(run.config)
-                and run.parsed_requirements is not None
-            ):
+            if _mode_is_autonomous(run.config) and run.parsed_requirements is not None:
                 run.confirmed_requirements = run.parsed_requirements
                 _run_post_confirm(run)
         else:
@@ -1167,9 +1156,7 @@ def _build_coverage_sample(
     if _CHROM_KEYS & set(problem.objectives.keys()):
         from .chromaticity import Chromaticity
 
-        sample.chromaticity = Chromaticity(
-            xi_x=0.0, xi_y=0.0, well_defined=True
-        )
+        sample.chromaticity = Chromaticity(xi_x=0.0, xi_y=0.0, well_defined=True)
     else:
         # Explicit None so the attribute EXISTS on the wrapper — a program
         # that does `chrom = getattr(sim_output, 'chromaticity', None)`
@@ -1306,8 +1293,6 @@ def _populate_objective_program(run: Run) -> None:
     )
 
 
-
-
 def _guard_incoming_beam(run: Run) -> bool:
     """Reject the run early when it needs a beam the executor can't resolve.
 
@@ -1394,7 +1379,7 @@ def _load_lattice_file_context(run: Run) -> tuple[LatticeDesign, str] | None:
     try:
         text = Path(run.lattice_file_path).read_text()
         parsed = parse_lte(text)
-    except (OSError, LteParseError):
+    except OSError, LteParseError:
         return None
     return parsed.lattice, build_lattice_summary(parsed.lattice)
 
@@ -1423,8 +1408,7 @@ def _deterministic_requirements_from_context(
         ]
         if lattice is not None:
             goal_parts.append(
-                f"Lattice `{lattice.name}` has {len(lattice.elements)} "
-                "elements."
+                f"Lattice `{lattice.name}` has {len(lattice.elements)} " "elements."
             )
         return ParsedRequirements(
             goal=" ".join(goal_parts),
@@ -1539,36 +1523,44 @@ def _evaluate_run_quality(run: "Run", error: str | None) -> tuple[str, str]:
         # β/α/ξ residuals against tolerance without needing typed classes.
         chrom = run.tuned_chromaticity
         for key, target in targets.items():
-            if key == "beta_x_match" and abs(tuned_out.beta_x_m - target) / max(
-                abs(target), 1e-9
-            ) > _BETA_REL_TOLERANCE:
-                misses.append(
-                    f"β_x={tuned_out.beta_x_m:.3g} vs target {target:.3g}"
-                )
-            elif key == "beta_y_match" and abs(tuned_out.beta_y_m - target) / max(
-                abs(target), 1e-9
-            ) > _BETA_REL_TOLERANCE:
-                misses.append(
-                    f"β_y={tuned_out.beta_y_m:.3g} vs target {target:.3g}"
-                )
-            elif key == "alpha_x_match" and abs(tuned_out.alpha_x - target) > _ALPHA_ABS_TOLERANCE:
-                misses.append(
-                    f"α_x={tuned_out.alpha_x:+.3g} vs target {target:+.3g}"
-                )
-            elif key == "alpha_y_match" and abs(tuned_out.alpha_y - target) > _ALPHA_ABS_TOLERANCE:
-                misses.append(
-                    f"α_y={tuned_out.alpha_y:+.3g} vs target {target:+.3g}"
-                )
-            elif key == "chrom_x_match" and chrom is not None and chrom.well_defined and chrom.xi_x is not None:
+            if (
+                key == "beta_x_match"
+                and abs(tuned_out.beta_x_m - target) / max(abs(target), 1e-9)
+                > _BETA_REL_TOLERANCE
+            ):
+                misses.append(f"β_x={tuned_out.beta_x_m:.3g} vs target {target:.3g}")
+            elif (
+                key == "beta_y_match"
+                and abs(tuned_out.beta_y_m - target) / max(abs(target), 1e-9)
+                > _BETA_REL_TOLERANCE
+            ):
+                misses.append(f"β_y={tuned_out.beta_y_m:.3g} vs target {target:.3g}")
+            elif (
+                key == "alpha_x_match"
+                and abs(tuned_out.alpha_x - target) > _ALPHA_ABS_TOLERANCE
+            ):
+                misses.append(f"α_x={tuned_out.alpha_x:+.3g} vs target {target:+.3g}")
+            elif (
+                key == "alpha_y_match"
+                and abs(tuned_out.alpha_y - target) > _ALPHA_ABS_TOLERANCE
+            ):
+                misses.append(f"α_y={tuned_out.alpha_y:+.3g} vs target {target:+.3g}")
+            elif (
+                key == "chrom_x_match"
+                and chrom is not None
+                and chrom.well_defined
+                and chrom.xi_x is not None
+            ):
                 if abs(chrom.xi_x - target) > _CHROMATICITY_ABS_TOLERANCE:
-                    misses.append(
-                        f"ξ_x={chrom.xi_x:+.3g} vs target {target:+.3g}"
-                    )
-            elif key == "chrom_y_match" and chrom is not None and chrom.well_defined and chrom.xi_y is not None:
+                    misses.append(f"ξ_x={chrom.xi_x:+.3g} vs target {target:+.3g}")
+            elif (
+                key == "chrom_y_match"
+                and chrom is not None
+                and chrom.well_defined
+                and chrom.xi_y is not None
+            ):
                 if abs(chrom.xi_y - target) > _CHROMATICITY_ABS_TOLERANCE:
-                    misses.append(
-                        f"ξ_y={chrom.xi_y:+.3g} vs target {target:+.3g}"
-                    )
+                    misses.append(f"ξ_y={chrom.xi_y:+.3g} vs target {target:+.3g}")
 
     if improvement < _MIN_IMPROVEMENT_FRACTION:
         return (
@@ -1644,9 +1636,8 @@ def _finalize_run(run: Run, error: str | None) -> None:
         "name": run.report_name or run.run_id,
         "status": status,
         "quality_reason": quality_reason,
-        # Persistent V3 hook: a "partial" run is exactly the case where the
-        # autonomous outer loop should try again with new planner context.
-        # V2 surfaces this; V3 consumes it.
+        # Persistent autonomous-loop hook: a "partial" run is exactly the case
+        # where a subsequent planning pass should try again with new context.
         "replan_recommended": status == "partial",
         "best_loss": best_loss,
         "objective_names": objective_names,
@@ -1716,9 +1707,7 @@ def _parse_step(
             # Deterministic-fallback path — raises RuntimeError when no
             # beam file is present, letting `_run_pipeline`'s outer
             # try/except surface it as a normal pipeline error.
-            requirements = _deterministic_requirements_from_context(
-                run, beam, lattice
-            )
+            requirements = _deterministic_requirements_from_context(run, beam, lattice)
     finally:
         run.push("thinking", {"active": False, "step": "step-parser"})
     if beam is not None:
@@ -1740,9 +1729,7 @@ def _parse_step(
             )
             requirements = requirements.model_copy(
                 update={
-                    "notes": requirements.notes.model_copy(
-                        update={"beam": merged_note}
-                    )
+                    "notes": requirements.notes.model_copy(update={"beam": merged_note})
                 }
             )
     run.parsed_requirements = requirements
@@ -2638,8 +2625,8 @@ def _stages_step(run: Run) -> None:
                 )
                 failing = payload.get("failing_lattice")
                 if failing is not None:
-                    run.pending_redesign_failing_lattice = (
-                        LatticeDesign.model_validate(failing)
+                    run.pending_redesign_failing_lattice = LatticeDesign.model_validate(
+                        failing
                     )
                 run.pending_redesign_stage_id = stage_id
             run.push("stage_redesign_requested", event)
@@ -2933,8 +2920,7 @@ def _report_step(run: Run) -> None:
     # was no external beam to describe, and Elegant's matched=1 output is
     # what the report renders; skip the LLM narrator for those too.
     deterministic = run.lattice_file_path is not None and (
-        run.beam_file_path is not None
-        or is_periodic_run(run.confirmed_requirements)
+        run.beam_file_path is not None or is_periodic_run(run.confirmed_requirements)
     )
     if deterministic:
         try:

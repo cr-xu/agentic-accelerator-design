@@ -21,11 +21,13 @@ import pytest
 
 from agentic_accelerator_design.execution import (
     get_execution_backend,
-    registered_execution_backend_names,
-    unregister_backend,
-    register_backend,
 )
 from agentic_accelerator_design.execution import globus as gc_module
+from agentic_accelerator_design.execution import (
+    register_backend,
+    registered_execution_backend_names,
+    unregister_backend,
+)
 from agentic_accelerator_design.execution.globus import (
     GlobusComputeBackend,
     _remote_simulate,
@@ -126,7 +128,8 @@ def test_globus_submit_forwards_args_to_executor_and_returns_future_result(
             from agentic_accelerator_design.simulation_backends import get_backend
 
             result = get_backend(args[0]).simulate(
-                args[1], args[2],
+                args[1],
+                args[2],
                 seed=kwargs["seed"],
                 num_particles=kwargs["num_particles"],
                 matched=kwargs.get("matched", False),
@@ -202,7 +205,8 @@ def test_globus_submit_reuses_executor_across_calls(monkeypatch):
 
             future.set_result(
                 get_backend(args[0]).simulate(
-                    args[1], args[2],
+                    args[1],
+                    args[2],
                     seed=kwargs["seed"],
                     num_particles=kwargs["num_particles"],
                 )
@@ -218,9 +222,7 @@ def test_globus_submit_reuses_executor_across_calls(monkeypatch):
 
     backend = GlobusComputeBackend(endpoint_id="stub-endpoint")
     for _ in range(3):
-        backend.submit(
-            "cheetah", _beam(), _drift_lattice(), seed=0, num_particles=100
-        )
+        backend.submit("cheetah", _beam(), _drift_lattice(), seed=0, num_particles=100)
     assert construct_count == 1
 
 
@@ -248,9 +250,7 @@ def test_globus_submit_honors_task_timeout(monkeypatch):
         endpoint_id="stub-endpoint", task_timeout_seconds=0.1
     )
     with pytest.raises(concurrent.futures.TimeoutError):
-        backend.submit(
-            "cheetah", _beam(), _drift_lattice(), seed=0, num_particles=100
-        )
+        backend.submit("cheetah", _beam(), _drift_lattice(), seed=0, num_particles=100)
 
 
 # ---------------------------------------------------------------------------

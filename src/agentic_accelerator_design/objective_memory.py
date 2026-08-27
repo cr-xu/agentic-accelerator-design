@@ -103,9 +103,7 @@ def load_memory(source_dir: Path | None = None) -> list[MemoryEntry]:
             continue
         if "def objective(" not in source:
             continue
-        entries.append(
-            MemoryEntry(path=path, name=path.stem, source=source)
-        )
+        entries.append(MemoryEntry(path=path, name=path.stem, source=source))
     return entries
 
 

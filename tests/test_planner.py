@@ -180,9 +180,7 @@ def test_design_lattice_retry_prompt_carries_physics_snapshot_when_populated():
             elements=[Quadrupole(name="QF", length_m=0.3, k1_1_per_m2=2.0)],
         ),
         sim_status="ok",
-        verdict_reason=(
-            "chromaticity target missed and η_x=0 everywhere — no dipole"
-        ),
+        verdict_reason=("chromaticity target missed and η_x=0 everywhere — no dipole"),
         verdict_confidence="high",
         best_loss=2.569,
         initial_loss=2.573,
@@ -306,17 +304,20 @@ def test_retry_prompt_renders_cross_attempt_comparison_with_multiple_snapshots()
 
     attempts = [
         _attempt_with_snapshot(
-            1, best_loss=2.5,
+            1,
+            best_loss=2.5,
             residuals={"chrom_x_match": 6.25, "beta_x_match": 0.1},
             observables={"beta_x [m]": 3.0, "chromaticity_x": -1.7},
         ),
         _attempt_with_snapshot(
-            2, best_loss=1.8,
+            2,
+            best_loss=1.8,
             residuals={"chrom_x_match": 3.24, "beta_x_match": 0.2},
             observables={"beta_x [m]": 4.2, "chromaticity_x": -1.4},
         ),
         _attempt_with_snapshot(
-            3, best_loss=0.9,
+            3,
+            best_loss=0.9,
             residuals={"chrom_x_match": 0.81, "beta_x_match": 0.3},
             observables={"beta_x [m]": 5.1, "chromaticity_x": -1.1},
         ),
@@ -335,18 +336,18 @@ def test_retry_prompt_renders_cross_attempt_comparison_with_multiple_snapshots()
     # Observables show the trajectory but NO ✓best marker — "best" for
     # an observable is goal-dependent.
     assert "observable[beta_x [m]]: [3, 4.2, 5.1]" in user_msg
-    assert "✓best" not in _extract_observable_lines(user_msg), (
-        "observable rows shouldn't carry the ✓best marker"
-    )
+    assert "✓best" not in _extract_observable_lines(
+        user_msg
+    ), "observable rows shouldn't carry the ✓best marker"
     # The instruction sentence tells the LLM to READ the diff.
-    assert "CROSS-ATTEMPT COMPARISON block is\nprompt" not in user_msg  # sanity: block name preserved
+    assert (
+        "CROSS-ATTEMPT COMPARISON block is\nprompt" not in user_msg
+    )  # sanity: block name preserved
     assert "if a residual improved across attempts" in user_msg
 
 
 def _extract_observable_lines(prompt: str) -> str:
-    return "\n".join(
-        line for line in prompt.splitlines() if "observable[" in line
-    )
+    return "\n".join(line for line in prompt.splitlines() if "observable[" in line)
 
 
 def test_retry_prompt_omits_cross_attempt_diff_when_only_one_snapshot():
@@ -360,9 +361,7 @@ def test_retry_prompt_omits_cross_attempt_diff_when_only_one_snapshot():
         return {"choices": [{"message": {"content": json.dumps(_valid_design())}}]}
 
     attempts = [
-        _attempt_with_snapshot(
-            1, best_loss=2.5, residuals={"chrom_x_match": 6.25}
-        ),
+        _attempt_with_snapshot(1, best_loss=2.5, residuals={"chrom_x_match": 6.25}),
     ]
     design_lattice(_requirements(), CONFIG, fake_completion, prior_attempts=attempts)
     user_msg = captured["messages"][1]["content"]
@@ -408,11 +407,13 @@ def test_retry_prompt_cross_attempt_diff_skips_keys_only_present_in_one_attempt(
 
     attempts = [
         _attempt_with_snapshot(
-            1, best_loss=2.5,
+            1,
+            best_loss=2.5,
             residuals={"shared_key": 1.0, "only_in_attempt_1": 42.0},
         ),
         _attempt_with_snapshot(
-            2, best_loss=1.8,
+            2,
+            best_loss=1.8,
             residuals={"shared_key": 0.5, "only_in_attempt_2": 99.0},
         ),
     ]
@@ -440,9 +441,13 @@ def test_retry_prompt_cross_attempt_diff_renders_na_for_missing_values():
         return {"choices": [{"message": {"content": json.dumps(_valid_design())}}]}
 
     attempts = [
-        _attempt_with_snapshot(1, best_loss=2.5, residuals={"key_a": 1.0, "key_b": 5.0}),
+        _attempt_with_snapshot(
+            1, best_loss=2.5, residuals={"key_a": 1.0, "key_b": 5.0}
+        ),
         _attempt_with_snapshot(2, best_loss=1.8, residuals={"key_a": 0.5}),
-        _attempt_with_snapshot(3, best_loss=0.9, residuals={"key_a": 0.1, "key_b": 3.0}),
+        _attempt_with_snapshot(
+            3, best_loss=0.9, residuals={"key_a": 0.1, "key_b": 3.0}
+        ),
     ]
     design_lattice(_requirements(), CONFIG, fake_completion, prior_attempts=attempts)
     user_msg = captured["messages"][1]["content"]
@@ -567,9 +572,7 @@ def _lattice_from_kinds(*kinds_and_angles: tuple[str, float] | str) -> LatticeDe
         if kind == "drift":
             elements.append(Drift(name=name, length_m=1.0))
         elif kind == "quadrupole":
-            elements.append(
-                Quadrupole(name=name, length_m=0.3, k1_1_per_m2=1.0)
-            )
+            elements.append(Quadrupole(name=name, length_m=0.3, k1_1_per_m2=1.0))
         elif kind == "dipole":
             elements.append(
                 Dipole(
@@ -651,10 +654,7 @@ def test_physics_check_flags_chicane_goal_with_too_few_dipoles():
     )  # only 2 dipoles
     reqs = _reqs_with_goal("compress the bunch with a chicane, target R_56 = 0.01 m")
     violations = check_lattice_against_physics(lattice, reqs)
-    assert any(
-        "chicane" in v.lower() and "4 dipoles" in v.lower()
-        for v in violations
-    )
+    assert any("chicane" in v.lower() and "4 dipoles" in v.lower() for v in violations)
 
 
 def test_physics_check_flags_achromat_goal_with_no_dipoles():
@@ -670,9 +670,7 @@ def test_physics_check_flags_ring_goal_periodic_but_zero_dipoles():
     """A periodic request whose goal explicitly names a ring geometry MUST
     have dipoles or the geometry can't close. Zero dipoles → hard fail."""
     lattice = _lattice_from_kinds("quadrupole", "drift", "quadrupole")
-    reqs = _reqs_with_goal(
-        "design a 12-cell storage ring cell at 3 GeV", periodic=True
-    )
+    reqs = _reqs_with_goal("design a 12-cell storage ring cell at 3 GeV", periodic=True)
     violations = check_lattice_against_physics(lattice, reqs)
     assert any("ring" in v.lower() and "no dipoles" in v.lower() for v in violations)
 
@@ -681,12 +679,8 @@ def test_physics_check_flags_ring_goal_periodic_but_bend_sum_negligible():
     """A periodic ring lattice whose dipoles sum to essentially zero total
     bend (e.g. LLM emitted 1 dipole with angle 0.0001 rad) cannot close as
     a ring. Elegant's matched=1 would fail; catch it here."""
-    lattice = _lattice_from_kinds(
-        "quadrupole", ("dipole", 0.0001), "quadrupole"
-    )
-    reqs = _reqs_with_goal(
-        "design a storage ring at 3 GeV", periodic=True
-    )
+    lattice = _lattice_from_kinds("quadrupole", ("dipole", 0.0001), "quadrupole")
+    reqs = _reqs_with_goal("design a storage ring at 3 GeV", periodic=True)
     violations = check_lattice_against_physics(lattice, reqs)
     assert any("2π/N" in v or "close" in v.lower() for v in violations)
 
@@ -698,9 +692,7 @@ def test_physics_check_lets_valid_ring_pass():
     lattice = _lattice_from_kinds(
         ("dipole", 0.5), ("dipole", 0.5), ("dipole", 0.5), ("dipole", 0.5)
     )
-    reqs = _reqs_with_goal(
-        "design a 4-BA cell of a 3-cell storage ring", periodic=True
-    )
+    reqs = _reqs_with_goal("design a 4-BA cell of a 3-cell storage ring", periodic=True)
     violations = check_lattice_against_physics(lattice, reqs)
     assert violations == []
 

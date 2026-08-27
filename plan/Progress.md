@@ -39,47 +39,38 @@ V1 was a working end-to-end demo of the agentic accelerator design pipeline, foc
 
 ---
 
-## Version 2 — Redesign in Progress
+## Version 2 — Dashboard and optimization redesign (completed, historical)
 
-### Why We're Restarting
+Version 2 replaced the initial monolithic demo with the application foundation
+that the current pipeline still uses. It was completed and merged into `main`
+on 2026-07-01.
 
-V1's frontend was a proof of concept, one large file with no streaming, no real interaction, and a server that wasn't built for async work. V2 is a proper rebuild with a cleaner architecture and a UI that actually reflects what's happening in the pipeline.
+### What shipped
 
-### What We're Improving
+**Server and frontend**
+- FastAPI + uvicorn replaced the stdlib `ThreadingHTTPServer`.
+- API routes, static assets, and the vanilla JavaScript dashboard were split
+  into maintainable modules.
+- Server-Sent Events stream pipeline and optimization progress to the browser.
+- Run artifacts, reports, and past-run replay were added.
 
-**Server**
-- Replaced stdlib `ThreadingHTTPServer` with FastAPI + uvicorn
-- API routes and static file serving cleanly separated
-- Server-Sent Events (SSE) for real-time iteration updates streamed to the browser
+**User workflow**
+- Editable parsed requirements with an explicit confirmation gate.
+- Stop/reject controls, LLM activity indicators, optimization plots, and
+  recommended-solution views.
+- Run names, grouped history, deletion, and complete UI hydration from saved
+  artifacts.
 
-**Frontend (split files)**
-- `index.html` — semantic structure, no inline styles or scripts
-- `style.css` — CSS custom properties, consistent design tokens, full component library
-- `app.js` — state management, section/step utilities, SSE event handling
+**Optimization and physics**
+- LLM-backed requirements parsing and lattice planning.
+- Cheetah simulation, Xopt Bayesian optimization, sparse feasibility checks,
+  and bounded lattice replanning.
+- Analytical chromaticity, multi-objective optimization, Pareto-front
+  persistence, and multi-objective dashboard rendering.
 
-**UX Improvements**
-- Stop button to cancel a running pipeline mid-run
-- Editable requirements card so the user can correct parsed fields before confirming
-- Always-on confirm gate for dev/test/prod runs, suppressed only under `hpc` mode (which auto-adopts the parsed requirements so unattended runs can complete). The originally-planned "auto-approve checkbox" UX was dropped mid-V2 (cb96aba/f80e78f) in favor of this always-on / mode-gated pattern.
-- LLM thinking indicators so the user knows when an LLM call is in flight
-- Past runs panel — scrollable table (not a dropdown) showing all previous run artifacts
-- LLM-generated run names (3–5 word slugs) plus timestamps instead of bare UUIDs
-
-**Pipeline Logic**
-- Fail-fast: sparse optimization pass first — skip expensive full optimization if the design is infeasible
-- Optimization step count hidden from the user (just show convergence, not iteration numbers)
-- VOCS YAML validation step before running Xopt
-
-### Current Status (as of 2026-06-10)
-
-- `aad serve` CLI command wired up
-- FastAPI server with StaticFiles mount in place
-- Split frontend scaffolded: `index.html`, `style.css`, `app.js`
-- Pipeline bar, past runs panel, all five content sections, and error banner in HTML
-- CSS design tokens, card/button/badge components, spinner animation complete
-- JavaScript state object, section/step utilities, runs table, thinking indicator wired
-
-**Up next:** `PipelineState` class and `/api/events` SSE endpoint, then the `/api/start`, `/api/stop`, and `/api/confirm` routes.
+The current run-mode policy evolved after this release: `dev` and `test` retain
+the confirmation gate, while `hpc` runs autonomously. `prod` remains only as a
+backward-compatible alias for `hpc`.
 
 ---
 

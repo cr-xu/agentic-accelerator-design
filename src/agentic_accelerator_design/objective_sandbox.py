@@ -168,20 +168,22 @@ _SAFE_BUILTINS: dict[str, Any] = {
 # ``exit`` ("the exit point of the lattice") doesn't get rejected;
 # that pattern shows up in the canonical R_16 example inside the LLM
 # system prompt.
-_FORBIDDEN_NAMES: frozenset[str] = frozenset({
-    "exec",
-    "eval",
-    "compile",
-    "__import__",
-    "__builtins__",
-    "globals",
-    "locals",
-    "vars",
-    "dir",
-    "delattr",
-    "setattr",
-    "breakpoint",
-})
+_FORBIDDEN_NAMES: frozenset[str] = frozenset(
+    {
+        "exec",
+        "eval",
+        "compile",
+        "__import__",
+        "__builtins__",
+        "globals",
+        "locals",
+        "vars",
+        "dir",
+        "delattr",
+        "setattr",
+        "breakpoint",
+    }
+)
 
 
 class SandboxViolationError(Exception):

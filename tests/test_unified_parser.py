@@ -110,7 +110,12 @@ def test_build_beam_summary_captures_particle_energy_twiss_emittance():
     summary = build_beam_summary(beam)
 
     assert "electron" in summary
-    assert "1e+09" in summary or "1.0e+09" in summary or "1 GeV" in summary or "1 " in summary
+    assert (
+        "1e+09" in summary
+        or "1.0e+09" in summary
+        or "1 GeV" in summary
+        or "1 " in summary
+    )
     assert "7.5" in summary  # beta_x
     assert "4.2" in summary  # beta_y
     assert "1e-06" in summary or "1e-6" in summary  # emittance
@@ -165,7 +170,10 @@ def test_build_lattice_summary_flags_ring_topology():
     per_cell = 2 * 3.141592653589793
     lattice = LatticeDesign(
         name="RING",
-        elements=[Dipole(name=f"b{i}", length_m=1.0, bend_angle_rad=per_cell / 4) for i in range(4)],
+        elements=[
+            Dipole(name=f"b{i}", length_m=1.0, bend_angle_rad=per_cell / 4)
+            for i in range(4)
+        ],
     )
     summary = build_lattice_summary(lattice)
     assert "ring" in summary.lower() or "closed" in summary.lower() or "2π" in summary
@@ -247,7 +255,13 @@ def test_parse_requirements_signals_empty_prompt_when_only_files_given():
 
         return {
             "choices": [
-                {"message": {"content": _json.dumps({"goal": "g", "incoming": {"kind": "periodic"}})}}
+                {
+                    "message": {
+                        "content": _json.dumps(
+                            {"goal": "g", "incoming": {"kind": "periodic"}}
+                        )
+                    }
+                }
             ]
         }
 
@@ -478,7 +492,9 @@ def test_regex_transform_warns_before_injecting_default_minimize_beta(caplog):
         notes=NotesBundle(),
     )
 
-    with caplog.at_level(_logging.WARNING, logger="agentic_accelerator_design.objectives_transform"):
+    with caplog.at_level(
+        _logging.WARNING, logger="agentic_accelerator_design.objectives_transform"
+    ):
         typed = transform_objectives_regex(reqs)
 
     # Default MinimizeFinalBeta was injected.

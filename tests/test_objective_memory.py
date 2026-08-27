@@ -48,8 +48,12 @@ def test_save_program_is_idempotent(tmp_path):
 
 
 def test_save_program_disambiguates_different_source_same_name(tmp_path):
-    save_program("dup", "def objective(sim_output):\n    return {'a': 1}\n", target_dir=tmp_path)
-    save_program("dup", "def objective(sim_output):\n    return {'b': 2}\n", target_dir=tmp_path)
+    save_program(
+        "dup", "def objective(sim_output):\n    return {'a': 1}\n", target_dir=tmp_path
+    )
+    save_program(
+        "dup", "def objective(sim_output):\n    return {'b': 2}\n", target_dir=tmp_path
+    )
     assert len(list(tmp_path.glob("dup-*.py"))) == 2
 
 
@@ -159,13 +163,17 @@ def test_llm_transform_reads_and_writes_memory(monkeypatch, tmp_path):
         return {"choices": [{"message": {"content": llm_source}}]}
 
     # First call: memory empty → user prompt has no reuse block.
-    p1 = transform_objectives_to_program(_reqs(), config, completion_client=_fake_client)
+    p1 = transform_objectives_to_program(
+        _reqs(), config, completion_client=_fake_client
+    )
     assert p1.name == "llm_generated"
     assert list(tmp_path.glob("*.py"))  # program was saved
     assert "Reusable objective functions" not in prompts_seen[0]
 
     # Second call: memory populated → user prompt embeds the saved program.
-    p2 = transform_objectives_to_program(_reqs(), config, completion_client=_fake_client)
+    p2 = transform_objectives_to_program(
+        _reqs(), config, completion_client=_fake_client
+    )
     assert p2.name == "llm_generated"
     assert "Reusable objective functions" in prompts_seen[1]
     assert "beta_x_match" in prompts_seen[1]

@@ -250,12 +250,12 @@ def test_synthesize_round_trip_preserves_scientific_notation_values():
     )
 
     cases = [
-        ("beta_x_m", 1.0e7),      # sci-notation, large
-        ("beta_x_m", 1.0e-5),     # sci-notation, small
-        ("beta_x_m", -2.5e-3),    # sci-notation, small + signed
-        ("beta_x_m", 3.14),       # plain decimal (unchanged)
+        ("beta_x_m", 1.0e7),  # sci-notation, large
+        ("beta_x_m", 1.0e-5),  # sci-notation, small
+        ("beta_x_m", -2.5e-3),  # sci-notation, small + signed
+        ("beta_x_m", 3.14),  # plain decimal (unchanged)
         ("beta_x_m", 1_000_000.0),  # boundary — :g emits '1e+06'
-        ("alpha_x", -1e-6),       # alpha field, sci-notation, signed
+        ("alpha_x", -1e-6),  # alpha field, sci-notation, signed
     ]
     for field, value in cases:
         typed_in = TwissMatch(**{field: value})
@@ -327,7 +327,10 @@ def test_transform_stage_typed_to_program_scopes_llm_prompt_to_stage_subset():
         }
 
     base = _reqs(
-        objectives=["match beta_x = 3.0 m and beta_y = 5.0 m", "correct chromaticity_x = 0.0"]
+        objectives=[
+            "match beta_x = 3.0 m and beta_y = 5.0 m",
+            "correct chromaticity_x = 0.0",
+        ]
     )
     program = transform_stage_typed_to_program(
         [TwissMatch(beta_x_m=3.0)],  # ONLY the β_x sub-goal, not chromaticity

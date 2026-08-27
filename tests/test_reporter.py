@@ -24,7 +24,7 @@ from agentic_accelerator_design.reporter import (
 )
 
 
-def _v2_inputs():
+def _report_inputs():
     requirements = ParsedRequirements(
         goal="match β=3m",
         incoming=BeamDescription(
@@ -73,7 +73,7 @@ def _v2_inputs():
 
 
 def test_generate_report_parses_structured_json_output():
-    requirements, lattice, sim, opt = _v2_inputs()
+    requirements, lattice, sim, opt = _report_inputs()
     config = LLMRuntimeConfig(
         model="p/m",
         provider=None,
@@ -104,7 +104,7 @@ def test_generate_report_parses_structured_json_output():
 
 
 def test_generate_report_strips_markdown_fences():
-    requirements, lattice, sim, opt = _v2_inputs()
+    requirements, lattice, sim, opt = _report_inputs()
     config = LLMRuntimeConfig(
         model="p/m",
         provider=None,
@@ -122,7 +122,7 @@ def test_generate_report_strips_markdown_fences():
 
 
 def test_generate_report_rejects_oversized_name():
-    requirements, lattice, sim, opt = _v2_inputs()
+    requirements, lattice, sim, opt = _report_inputs()
     config = LLMRuntimeConfig(
         model="p/m",
         provider=None,
@@ -151,7 +151,7 @@ def test_generate_report_rejects_oversized_name():
 
 
 def test_judge_sparse_eval_parses_feasible_verdict():
-    requirements, lattice, sim, opt = _v2_inputs()
+    requirements, lattice, sim, opt = _report_inputs()
     config = LLMRuntimeConfig(
         model="p/m", provider=None, api_key="k", api_base="https://x/v1"
     )
@@ -181,7 +181,7 @@ def test_judge_sparse_eval_parses_feasible_verdict():
 
 
 def test_judge_sparse_eval_strips_json_fences_and_marks_infeasible():
-    requirements, lattice, sim, opt = _v2_inputs()
+    requirements, lattice, sim, opt = _report_inputs()
     config = LLMRuntimeConfig(
         model="p/m", provider=None, api_key="k", api_base="https://x/v1"
     )
@@ -206,7 +206,7 @@ def test_generate_report_includes_per_objective_residuals_when_populated():
     """When MOBO has populated per-objective vectors on the result, the report
     LLM must see the initial → recommended residuals per objective, not just
     the scalar headline."""
-    requirements, lattice, sim, _ = _v2_inputs()
+    requirements, lattice, sim, _ = _report_inputs()
     opt = OptimizationResult(
         status="ok",
         initial_loss=10.0,
@@ -248,7 +248,7 @@ def test_generate_report_includes_per_objective_residuals_when_populated():
 
 
 def test_generate_report_includes_chromaticity_in_prompt_when_present():
-    requirements, lattice, sim, opt = _v2_inputs()
+    requirements, lattice, sim, opt = _report_inputs()
     config = LLMRuntimeConfig(
         model="p/m", provider=None, api_key="k", api_base="https://x/v1"
     )
@@ -273,12 +273,12 @@ def test_generate_report_includes_chromaticity_in_prompt_when_present():
 
 
 def test_generate_report_includes_objective_program_in_prompt_when_present():
-    """M2 seam: when an ObjectiveProgram is passed, the v2 prompt gains a
+    """M2 seam: when an ObjectiveProgram is passed, the report prompt gains a
     block naming the program and quoting its rationale + source so the
     report narrator can explain the LLM's physics translation."""
     from agentic_accelerator_design.objectives_transform import ObjectiveProgram
 
-    requirements, lattice, sim, opt = _v2_inputs()
+    requirements, lattice, sim, opt = _report_inputs()
     config = LLMRuntimeConfig(
         model="p/m", provider=None, api_key="k", api_base="https://x/v1"
     )
@@ -320,7 +320,7 @@ def test_generate_report_includes_objective_program_in_prompt_when_present():
 
 
 def test_judge_sparse_eval_receives_chromaticity_in_prompt():
-    requirements, lattice, sim, opt = _v2_inputs()
+    requirements, lattice, sim, opt = _report_inputs()
     config = LLMRuntimeConfig(
         model="p/m", provider=None, api_key="k", api_base="https://x/v1"
     )
@@ -353,7 +353,7 @@ def test_judge_sparse_eval_receives_chromaticity_in_prompt():
 
 
 def test_judge_sparse_eval_marks_unstable_cell_in_prompt():
-    requirements, lattice, sim, opt = _v2_inputs()
+    requirements, lattice, sim, opt = _report_inputs()
     config = LLMRuntimeConfig(
         model="p/m", provider=None, api_key="k", api_base="https://x/v1"
     )
@@ -398,7 +398,7 @@ def _tuned_twiss():
 
 
 def test_build_deterministic_report_stable_shape():
-    requirements, lattice, sim, opt = _v2_inputs()
+    requirements, lattice, sim, opt = _report_inputs()
     tuned_sim = SimulationResult(
         status="ok",
         incoming=sim.incoming,
@@ -444,7 +444,7 @@ def test_build_deterministic_report_stable_shape():
 
 
 def test_build_deterministic_report_truncates_long_paths_within_name_limit():
-    requirements, lattice, sim, opt = _v2_inputs()
+    requirements, lattice, sim, opt = _report_inputs()
     long_lat = "extremely_long_lattice_filename_that_exceeds_the_budget.lte"
     long_beam = "another_very_long_beam_distribution_filename.pkl"
 
@@ -507,7 +507,7 @@ def _opt_ok(initial=1.0, best=0.05, iters=25) -> OptimizationResult:
 def test_build_deterministic_report_default_stage_reports_empty_for_legacy_call():
     """0-stage byte-parity: legacy call with no stage_results returns an
     empty stage_reports list — same as before commit 4."""
-    requirements, lattice, sim, opt = _v2_inputs()
+    requirements, lattice, sim, opt = _report_inputs()
     out = build_deterministic_report(
         requirements=requirements,
         lattice=lattice,
@@ -526,7 +526,7 @@ def test_build_deterministic_report_emits_one_stage_report_per_stage_result():
     from agentic_accelerator_design.models import StagePlan, StageResult, StageSpec
     from agentic_accelerator_design.objectives_transform import TwissMatch
 
-    requirements, lattice, sim, opt = _v2_inputs()
+    requirements, lattice, sim, opt = _report_inputs()
     typed = [TwissMatch(beta_x_m=3.0, beta_y_m=3.0)]
     plan = StagePlan(
         stages=[
@@ -578,7 +578,7 @@ def test_build_deterministic_report_emits_one_stage_report_per_stage_result():
 def test_build_deterministic_report_maps_skipped_stage_result_to_skipped_report():
     from agentic_accelerator_design.models import StagePlan, StageResult, StageSpec
 
-    requirements, lattice, sim, opt = _v2_inputs()
+    requirements, lattice, sim, opt = _report_inputs()
     plan = StagePlan(
         stages=[StageSpec(id="stage-1", description="Match", objectives=[0])]
     )
@@ -608,7 +608,7 @@ def test_build_deterministic_report_maps_skipped_stage_result_to_skipped_report(
 def test_build_deterministic_report_maps_failed_stage_result_to_error_report():
     from agentic_accelerator_design.models import StagePlan, StageResult, StageSpec
 
-    requirements, lattice, sim, opt = _v2_inputs()
+    requirements, lattice, sim, opt = _report_inputs()
     plan = StagePlan(
         stages=[StageSpec(id="stage-1", description="Match", objectives=[0])]
     )
@@ -636,7 +636,7 @@ def test_build_deterministic_report_chromaticity_stage_emits_xi_metrics():
     from agentic_accelerator_design.models import StagePlan, StageResult, StageSpec
     from agentic_accelerator_design.objectives_transform import ChromaticityMatch
 
-    requirements, lattice, sim, opt = _v2_inputs()
+    requirements, lattice, sim, opt = _report_inputs()
     typed = [ChromaticityMatch(chromaticity_x=0.0, chromaticity_y=0.0)]
     plan = StagePlan(
         stages=[
@@ -676,7 +676,7 @@ def test_build_deterministic_report_two_stages_preserves_plan_order():
         TwissMatch,
     )
 
-    requirements, lattice, sim, opt = _v2_inputs()
+    requirements, lattice, sim, opt = _report_inputs()
     typed = [
         TwissMatch(beta_x_m=3.0, beta_y_m=3.0),
         ChromaticityMatch(chromaticity_x=0.0),
@@ -743,7 +743,7 @@ def test_generate_report_uses_llm_stage_reports_when_valid():
     from agentic_accelerator_design.models import StagePlan, StageResult, StageSpec
     from agentic_accelerator_design.objectives_transform import TwissMatch
 
-    requirements, lattice, sim, opt = _v2_inputs()
+    requirements, lattice, sim, opt = _report_inputs()
     typed = [TwissMatch(beta_x_m=3.0, beta_y_m=3.0)]
     plan = StagePlan(
         stages=[StageSpec(id="stage-1", description="Match Twiss", objectives=[0])]
@@ -811,7 +811,7 @@ def test_generate_report_falls_back_to_deterministic_stage_reports_on_validation
     from agentic_accelerator_design.models import StagePlan, StageResult, StageSpec
     from agentic_accelerator_design.objectives_transform import MinimizeFinalBeta
 
-    requirements, lattice, sim, opt = _v2_inputs()
+    requirements, lattice, sim, opt = _report_inputs()
     typed = [MinimizeFinalBeta()]
     plan = StagePlan(
         stages=[StageSpec(id="stage-1", description="Focus", objectives=[0])]
@@ -873,7 +873,7 @@ def test_generate_report_falls_back_when_llm_omits_stage_reports_on_multi_stage_
     from agentic_accelerator_design.models import StagePlan, StageResult, StageSpec
     from agentic_accelerator_design.objectives_transform import MinimizeFinalBeta
 
-    requirements, lattice, sim, opt = _v2_inputs()
+    requirements, lattice, sim, opt = _report_inputs()
     typed = [MinimizeFinalBeta()]
     plan = StagePlan(
         stages=[StageSpec(id="stage-1", description="Focus", objectives=[0])]
@@ -918,7 +918,7 @@ def test_generate_report_stage_reports_empty_for_zero_stage_call():
     """No stage_results passed (legacy caller) → stage_reports=[]. The
     LLM's [] is trusted; anything else would fall back to [] as well
     since the deterministic reporter returns [] with no stage_results."""
-    requirements, lattice, sim, opt = _v2_inputs()
+    requirements, lattice, sim, opt = _report_inputs()
 
     def _fake_client(**kwargs):
         return {
@@ -955,7 +955,7 @@ def test_generate_report_stage_reports_empty_for_zero_stage_call():
     assert output.stage_reports == []
 
 
-def test_generate_report_v2_prompt_includes_stages_block_when_stage_results_present():
+def test_generate_report_prompt_includes_stages_block_when_stage_results_present():
     """The LLM prompt should teach the model what stages ran — verify the
     'Stages' block appears in the user message."""
     from agentic_accelerator_design.models import StagePlan, StageResult, StageSpec
@@ -971,7 +971,7 @@ def test_generate_report_v2_prompt_includes_stages_block_when_stage_results_pres
             ]
         }
 
-    requirements, lattice, sim, opt = _v2_inputs()
+    requirements, lattice, sim, opt = _report_inputs()
     typed = [TwissMatch(beta_x_m=3.0)]
     plan = StagePlan(
         stages=[StageSpec(id="stage-1", description="Match Twiss", objectives=[0])]
@@ -1012,7 +1012,7 @@ def test_generate_report_v2_prompt_includes_stages_block_when_stage_results_pres
 # ---------------------------------------------------------------------------
 
 
-def test_generate_report_v2_prompt_includes_stage_verdict_reason():
+def test_generate_report_prompt_includes_stage_verdict_reason():
     """A populated StageVerdict (confidence > 0) should surface in the
     'Stages' block so the reporter LLM narrates the judge's take."""
     from agentic_accelerator_design.models import (
@@ -1033,7 +1033,7 @@ def test_generate_report_v2_prompt_includes_stage_verdict_reason():
             ]
         }
 
-    requirements, lattice, sim, opt = _v2_inputs()
+    requirements, lattice, sim, opt = _report_inputs()
     typed = [TwissMatch(beta_x_m=3.0)]
     plan = StagePlan(
         stages=[StageSpec(id="stage-1", description="Match Twiss", objectives=[0])]
@@ -1076,7 +1076,7 @@ def test_generate_report_v2_prompt_includes_stage_verdict_reason():
     assert "β_x match within 2%" in user_msg
 
 
-def test_generate_report_v2_prompt_omits_placeholder_verdict():
+def test_generate_report_prompt_omits_placeholder_verdict():
     """A zero-confidence placeholder verdict (fast path / judge exception)
     carries no signal — it should NOT be threaded into the prompt so the
     reporter LLM doesn't hallucinate a judge that never really ran."""
@@ -1098,7 +1098,7 @@ def test_generate_report_v2_prompt_omits_placeholder_verdict():
             ]
         }
 
-    requirements, lattice, sim, opt = _v2_inputs()
+    requirements, lattice, sim, opt = _report_inputs()
     typed = [TwissMatch(beta_x_m=3.0)]
     plan = StagePlan(
         stages=[StageSpec(id="stage-1", description="Match Twiss", objectives=[0])]

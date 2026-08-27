@@ -179,8 +179,8 @@ def test_backends_agree_on_r16_after_dipole_and_drift():
     way check pins down which."""
     import math
 
-    import torch as _torch  # local import so module-level skip still guards
     import cheetah as _cheetah
+    import torch as _torch  # local import so module-level skip still guards
 
     from agentic_accelerator_design.simulation import simulate_design_full
     from agentic_accelerator_design.simulation_backends.output import (
@@ -207,13 +207,15 @@ def test_backends_agree_on_r16_after_dipole_and_drift():
     # Cheetah side: build the same geometry directly and read R[0,5] off
     # its analytic first-order transfer map (no particle tracking noise
     # in this path).
-    seg = _cheetah.Segment([
-        _cheetah.Drift(length=_torch.tensor(0.5), name="d0"),
-        _cheetah.Dipole(
-            length=_torch.tensor(l_bend), angle=_torch.tensor(theta), name="b"
-        ),
-        _cheetah.Drift(length=_torch.tensor(l_drift), name="d1"),
-    ])
+    seg = _cheetah.Segment(
+        [
+            _cheetah.Drift(length=_torch.tensor(0.5), name="d0"),
+            _cheetah.Dipole(
+                length=_torch.tensor(l_bend), angle=_torch.tensor(theta), name="b"
+            ),
+            _cheetah.Drift(length=_torch.tensor(l_drift), name="d1"),
+        ]
+    )
     r_ch = seg.first_order_transfer_map(
         _torch.tensor(1.0e9), _cheetah.Species("electron")
     )
@@ -230,14 +232,14 @@ def test_backends_agree_on_r16_after_dipole_and_drift():
 
     # Both backends must match the closed form (tight — first-order linear
     # optics is analytic in both codes for CSBEND/Dipole).
-    assert r16_ch == pytest.approx(expected_r16, rel=1e-5), (
-        f"Cheetah R_16={r16_ch!r} vs analytical {expected_r16!r}"
-    )
-    assert r16_el == pytest.approx(expected_r16, rel=1e-4), (
-        f"Elegant R_16={r16_el!r} vs analytical {expected_r16!r}"
-    )
+    assert r16_ch == pytest.approx(
+        expected_r16, rel=1e-5
+    ), f"Cheetah R_16={r16_ch!r} vs analytical {expected_r16!r}"
+    assert r16_el == pytest.approx(
+        expected_r16, rel=1e-4
+    ), f"Elegant R_16={r16_el!r} vs analytical {expected_r16!r}"
     # And each other (loose to account for the small tolerance gap above —
     # if both hit analytical they hit each other by construction).
-    assert r16_ch == pytest.approx(r16_el, rel=1e-4), (
-        f"Cheetah R_16={r16_ch!r} vs Elegant R_16={r16_el!r}"
-    )
+    assert r16_ch == pytest.approx(
+        r16_el, rel=1e-4
+    ), f"Cheetah R_16={r16_ch!r} vs Elegant R_16={r16_el!r}"

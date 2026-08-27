@@ -21,7 +21,7 @@ V1 is intentionally narrow: one fixed FODO template, two quadrupole-strength var
 - Project default Python is 3.14, set by `.python-version` and `requires-python = ">=3.14,<3.15"`.
 - Package and environment management use `uv`.
 - Local LLM settings are documented in `.env.example`; copy it to `.env` for local runs.
-- LiteLLM routing is provider-aware. For ARGO, use `AAD_PROVIDER=argo`, an ARGO model ID such as `claudesonnet45`, `AAD_API_KEY=$USER`, and `AAD_API_BASE=https://argo-bridge.cels.anl.gov`.
+- LiteLLM routing is provider-aware. For ARGO, use `AAD_PROVIDER=argo`, an ARGO model ID such as `claudesonnet45`, `AAD_API_KEY=$USER`, and `AAD_API_BASE=https://apps.inside.anl.gov/argoapi/v1`.
 - Runtime dependencies: `academy-py`, `cheetah-accelerator`, `xopt`, `pydantic`, `pyyaml`, and `litellm`.
 - Dev dependencies: `pytest`, `black`, and `isort`.
 - CLI command: `aad run samples/fodo_twiss_beta.yaml --output runs/dev-smoke`.

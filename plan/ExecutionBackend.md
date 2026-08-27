@@ -94,7 +94,7 @@ New field, defaults to `"local"`. Reads from `AAD_EXECUTION_BACKEND` env var. Va
 ## Non-goals (deferred)
 
 - **Per-stage or per-run remote dispatch**: today the seam is per-`simulate()`. A future "run the WHOLE pipeline remotely" (long-running HPC job that owns its own state) would need a different Protocol (`RunBackend`?) — deferred until the per-simulate path is proven.
-- **Multi-endpoint fan-out**: for now the executor is a single object per run. Parallel dispatch across N Globus endpoints (useful for the multi-candidate outer loop from `v2_llm_physics_design.md`) is a follow-up once single-endpoint works.
+- **Multi-endpoint fan-out**: for now the executor is a single object per run. Parallel dispatch across N Globus endpoints, useful for evaluating multiple candidate designs concurrently, is a follow-up once single-endpoint execution is proven.
 - **Result streaming**: `submit()` blocks until the result is complete. Progress streaming from a remote worker (a `submit_streaming()` variant) would let the SSE `optimization_iter` events flow from the remote side too — deferred.
 - **Credential management**: Globus auth flows (token refresh, endpoint registration) live in `globus_compute_sdk`; the local ExecutionBackend implementation stays untouched by them.
 

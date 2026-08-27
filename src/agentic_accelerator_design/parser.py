@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
 from collections import Counter
+from collections.abc import Callable
 from typing import Any
 
 from .config import LLMRuntimeConfig
@@ -57,7 +57,7 @@ _SYSTEM_PROMPT = (
     "FILE CONTEXT — the user's request may also include an 'Incoming "
     "beam (from uploaded file)' and/or 'Lattice (from uploaded file)' section "
     "with pre-parsed physics context. When present, USE THEM: "
-    "(a) always emit `incoming` as {\"kind\": \"described\", \"beam\": "
+    '(a) always emit `incoming` as {"kind": "described", "beam": '
     "{…}} populated from the beam-file summary (particle, energy_eV, "
     "twiss_x, twiss_y, emittance_x_normalized_m_rad, "
     "emittance_y_normalized_m_rad, energy_spread if given). The uploaded "
@@ -141,7 +141,11 @@ def _build_user_prompt(
         parts.append(lattice_summary)
         parts.append("")
     parts.append("Design request:")
-    parts.append(prompt if prompt.strip() else "(no typed prompt — synthesize a goal from the file context above per the system prompt's FILE CONTEXT guidance)")
+    parts.append(
+        prompt
+        if prompt.strip()
+        else "(no typed prompt — synthesize a goal from the file context above per the system prompt's FILE CONTEXT guidance)"
+    )
     return "\n".join(parts)
 
 
@@ -186,9 +190,7 @@ def build_lattice_summary(lattice: LatticeDesign) -> str:
     """
     kinds = [el.kind for el in lattice.elements]
     counts = Counter(kinds)
-    total_length = sum(
-        getattr(el, "length_m", 0.0) for el in lattice.elements
-    )
+    total_length = sum(getattr(el, "length_m", 0.0) for el in lattice.elements)
     parts = [f"Lattice `{lattice.name}`: {len(lattice.elements)} elements."]
     if counts:
         parts.append(
@@ -221,13 +223,10 @@ def build_lattice_summary(lattice: LatticeDesign) -> str:
                 "dispersion-suppressor topology."
             )
         elif abs(bend_sum - 2 * 3.141592653589793) < 0.1:
-            parts.append(
-                "Topology hint: bend sum ≈ 2π — closed ring / periodic cell."
-            )
+            parts.append("Topology hint: bend sum ≈ 2π — closed ring / periodic cell.")
         elif len(dipoles) == 1:
             parts.append(
-                "Topology hint: single dipole — likely spectrometer or "
-                "arc segment."
+                "Topology hint: single dipole — likely spectrometer or " "arc segment."
             )
     else:
         parts.append(

@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from agentic_accelerator_design.config import LLMRuntimeConfig
 from agentic_accelerator_design.models import (
     BeamDescription,
     BeamInput,
@@ -20,8 +21,8 @@ from agentic_accelerator_design.models import (
     SimulationResult,
     TwissPlane,
     TwissPoint,
+    resolved_beam,
 )
-from agentic_accelerator_design.config import LLMRuntimeConfig
 from agentic_accelerator_design.objectives_transform import (
     ObjectiveProgram,
     compile_objective_program,
@@ -30,7 +31,6 @@ from agentic_accelerator_design.objectives_transform import (
     transform_objectives_regex_to_program,
     transform_objectives_to_program,
 )
-from agentic_accelerator_design.models import resolved_beam
 from agentic_accelerator_design.optimization import (
     build_optimization_problem,
     evaluate_objectives,
@@ -155,7 +155,7 @@ def test_regex_to_program_falls_back_to_final_beta_when_nothing_recognized():
 
 
 def test_regex_to_program_emits_chromaticity_when_target_only_named():
-    """"correct chromaticity" (no value) → both ξ_x and ξ_y default to 0.0
+    """ "correct chromaticity" (no value) → both ξ_x and ξ_y default to 0.0
     target; the emitted source references chrom.xi_x / chrom.xi_y and computes
     residuals against those defaults."""
     program = transform_objectives_regex_to_program(
@@ -311,9 +311,7 @@ def test_evaluate_objectives_program_path_returns_none_on_sim_failure():
         error="diverged",
     )
     program = transform_objectives_regex_to_program(reqs)
-    assert (
-        evaluate_objectives(failed, problem, reqs, objective_program=program) is None
-    )
+    assert evaluate_objectives(failed, problem, reqs, objective_program=program) is None
 
 
 def test_evaluate_objectives_program_path_filters_to_problem_objectives():
@@ -344,9 +342,7 @@ def test_evaluate_objectives_program_path_returns_none_when_no_expected_keys():
         name="test",
         source="def objective(sim_output):\n    return {'wrong_key': 1.0}\n",
     )
-    assert (
-        evaluate_objectives(result, problem, reqs, objective_program=program) is None
-    )
+    assert evaluate_objectives(result, problem, reqs, objective_program=program) is None
 
 
 def test_evaluate_objectives_program_path_returns_none_when_program_raises():
@@ -360,9 +356,7 @@ def test_evaluate_objectives_program_path_returns_none_when_program_raises():
             "    raise RuntimeError('objective blew up')\n"
         ),
     )
-    assert (
-        evaluate_objectives(result, problem, reqs, objective_program=program) is None
-    )
+    assert evaluate_objectives(result, problem, reqs, objective_program=program) is None
 
 
 def test_evaluate_objectives_prefers_precompiled_over_uncompiled():
@@ -557,10 +551,7 @@ def test_llm_path_returns_program_with_llm_written_source():
 
 def test_llm_path_strips_python_code_fences():
     llm_source = (
-        "```python\n"
-        "def objective(sim_output):\n"
-        "    return {'x': 1.0}\n"
-        "```"
+        "```python\n" "def objective(sim_output):\n" "    return {'x': 1.0}\n" "```"
     )
     program = transform_objectives_to_program(
         _requirements(["something"]),

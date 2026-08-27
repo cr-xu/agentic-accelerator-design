@@ -23,7 +23,6 @@ from agentic_accelerator_design.objective_sandbox import (
     validate_objective_source,
 )
 
-
 # ---------------------------------------------------------------------------
 # Import allowlist
 # ---------------------------------------------------------------------------
@@ -33,9 +32,7 @@ def test_rejects_import_of_non_allowlisted_module():
     """`import os` is the poster-child attack. The AST walker must
     catch it before exec runs."""
     violations = validate_objective_source(
-        "import os\n"
-        "def objective(sim_output):\n"
-        "    return {'loss': 0.0}\n"
+        "import os\n" "def objective(sim_output):\n" "    return {'loss': 0.0}\n"
     )
     assert any("import 'os'" in v for v in violations)
     assert any("not allowed" in v for v in violations)
@@ -76,9 +73,7 @@ def test_rejects_dotted_import_when_top_level_not_allowlisted():
     checked; a dotted import from a non-allowlisted package still
     rejects."""
     violations = validate_objective_source(
-        "import os.path\n"
-        "def objective(sim_output):\n"
-        "    return {'loss': 0.0}\n"
+        "import os.path\n" "def objective(sim_output):\n" "    return {'loss': 0.0}\n"
     )
     assert any("os.path" in v for v in violations)
 
@@ -91,8 +86,18 @@ def test_rejects_dotted_import_when_top_level_not_allowlisted():
 @pytest.mark.parametrize(
     "forbidden",
     [
-        "exec", "eval", "compile", "__import__", "__builtins__",
-        "globals", "locals", "vars", "dir", "setattr", "delattr", "breakpoint",
+        "exec",
+        "eval",
+        "compile",
+        "__import__",
+        "__builtins__",
+        "globals",
+        "locals",
+        "vars",
+        "dir",
+        "setattr",
+        "delattr",
+        "breakpoint",
     ],
 )
 def test_rejects_reference_to_forbidden_builtin(forbidden):
@@ -103,9 +108,9 @@ def test_rejects_reference_to_forbidden_builtin(forbidden):
         f"    return {{'loss': 0.0 if {forbidden} else 1.0}}\n"
     )
     violations = validate_objective_source(src)
-    assert any(forbidden in v for v in violations), (
-        f"AST walker missed forbidden name {forbidden!r}: violations={violations!r}"
-    )
+    assert any(
+        forbidden in v for v in violations
+    ), f"AST walker missed forbidden name {forbidden!r}: violations={violations!r}"
 
 
 def test_allows_exit_as_local_variable_name():

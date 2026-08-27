@@ -136,9 +136,7 @@ def load_run_config_from_env() -> RunConfig:
                 sorted(_VALID_MODES),
                 DEFAULT_RUN_MODE,
             )
-        return RunConfig(
-            mode=DEFAULT_RUN_MODE, execution_backend=execution_backend
-        )
+        return RunConfig(mode=DEFAULT_RUN_MODE, execution_backend=execution_backend)
     return RunConfig(mode=canon, execution_backend=execution_backend)
 
 

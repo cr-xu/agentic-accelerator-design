@@ -106,6 +106,7 @@ class _StubBackend:
         from agentic_accelerator_design.simulation_backends.output import (
             SimulationOutput,
         )
+
         return SimulationOutput(result=self._response)
 
 

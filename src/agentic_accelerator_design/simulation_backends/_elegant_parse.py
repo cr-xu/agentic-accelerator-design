@@ -209,7 +209,9 @@ def _parse_twiss_sdds_full(
                 psi_x=float(psix[i]) if psix is not None else 0.0,
                 psi_y=float(psiy[i]) if psiy is not None else 0.0,
                 energy_eV=total_e,
-                matrix_R_cumulative=matrices[i] if matrices and i < len(matrices) else None,
+                matrix_R_cumulative=(
+                    matrices[i] if matrices and i < len(matrices) else None
+                ),
             )
         )
     scalars = _extract_twiss_scalars(sdds_file, page)
@@ -265,11 +267,11 @@ def _extract_twiss_scalars(sdds_file, page: int) -> ElegantTwissScalars:
             continue
         try:
             scalar = raw[page]
-        except (IndexError, TypeError):
+        except IndexError, TypeError:
             continue
         try:
             kwargs[field_name] = float(scalar)
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             continue
     return ElegantTwissScalars(**kwargs)
 

@@ -295,9 +295,9 @@ def test_fast_path_objective_program_source_is_actual_bo_residual(
     )
     for key, want in best_losses.items():
         got = computed[key]
-        assert got == pytest.approx(want, rel=1e-3, abs=1e-6), (
-            f"residual {key}: saved source produced {got!r}, BO recorded {want!r}"
-        )
+        assert got == pytest.approx(
+            want, rel=1e-3, abs=1e-6
+        ), f"residual {key}: saved source produced {got!r}, BO recorded {want!r}"
 
 
 # Note on the "via TestClient" E2E path: I initially wrote a version that
@@ -406,9 +406,9 @@ def test_full_periodic_pipeline_routes_to_elegant_and_populates_ring_scalars(
 
     # Pipeline should have run through simulation at minimum.
     assert run.simulation_result is not None
-    assert run.simulation_result.status == "ok", (
-        f"periodic sim failed: {run.simulation_result.error}"
-    )
+    assert (
+        run.simulation_result.status == "ok"
+    ), f"periodic sim failed: {run.simulation_result.error}"
     # Matched Twiss: the outgoing β must be Elegant's own periodic solution,
     # NOT the placeholder β=1 from synthetic_beam_from_periodic. Anything
     # visibly bigger proves the matched=1 path actually fired.

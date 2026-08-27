@@ -502,10 +502,8 @@ def run_objective_program(
             return None
         try:
             v = float(value)
-        except (TypeError, ValueError):
-            logger.warning(
-                "Objective residual %r has non-numeric value %r", key, value
-            )
+        except TypeError, ValueError:
+            logger.warning("Objective residual %r has non-numeric value %r", key, value)
             return None
         if not math.isfinite(v):
             logger.warning("Objective residual %r is non-finite (%r)", key, v)
@@ -641,7 +639,9 @@ def transform_objectives_regex_to_program(
         lines.extend(chrom_lines)
     lines.append("    return losses")
     source = "\n".join(lines) + "\n"
-    rationale = " · ".join(notes) if notes else "regex-derived from free-text objectives"
+    rationale = (
+        " · ".join(notes) if notes else "regex-derived from free-text objectives"
+    )
     return ObjectiveProgram(
         name="regex_fallback",
         source=source,

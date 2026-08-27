@@ -231,8 +231,7 @@ def _build_cross_attempt_diff(prior_attempts: list[RetryAttempt]) -> str:
         return ""
 
     lines = [
-        "\nCROSS-ATTEMPT COMPARISON (trajectory across the physics "
-        "snapshots above):"
+        "\nCROSS-ATTEMPT COMPARISON (trajectory across the physics " "snapshots above):"
     ]
 
     # Best-loss trajectory — one line, always shown when we're rendering
@@ -245,9 +244,7 @@ def _build_cross_attempt_diff(prior_attempts: list[RetryAttempt]) -> str:
 
     # Residual trajectory — one line per residual key present in ≥2
     # snapshots. Best-so-far marked by argmin.
-    residual_trajs = _collect_key_trajectories(
-        snapshotted, lambda a: a.residuals
-    )
+    residual_trajs = _collect_key_trajectories(snapshotted, lambda a: a.residuals)
     for key, values in residual_trajs.items():
         best_i = _argmin_ignore_none(values)
         row = _fmt_trajectory_row(values, best_i, better_is_lower=True)
@@ -258,9 +255,7 @@ def _build_cross_attempt_diff(prior_attempts: list[RetryAttempt]) -> str:
     # β_x isn't better in a matching context; a higher tune ν might be
     # neither). Skip the marker and let the LLM interpret direction
     # from the goal + residuals context.
-    obs_trajs = _collect_key_trajectories(
-        snapshotted, lambda a: a.observables
-    )
+    obs_trajs = _collect_key_trajectories(snapshotted, lambda a: a.observables)
     for key, values in obs_trajs.items():
         row = _fmt_trajectory_row(values, best_i=None, better_is_lower=False)
         lines.append(f"  observable[{key}]: {row}")
@@ -309,9 +304,7 @@ def _collect_key_trajectories(
     )
     trajectories: dict[str, list[float | None]] = {}
     for key in keep:
-        trajectories[key] = [
-            (getter(a) or {}).get(key) for a in attempts
-        ]
+        trajectories[key] = [(getter(a) or {}).get(key) for a in attempts]
     return trajectories
 
 
@@ -371,8 +364,7 @@ def _format_prior_attempt(attempt: RetryAttempt) -> str:
     reformatted through a hardcoded field list.
     """
     lines = [
-        f"\nAttempt {attempt.attempt_index} "
-        f"(sim_status={attempt.sim_status}):",
+        f"\nAttempt {attempt.attempt_index} " f"(sim_status={attempt.sim_status}):",
         f"  Lattice: {attempt.lattice.model_dump_json()}",
         f"  Failure reason: {attempt.verdict_reason}",
     ]
