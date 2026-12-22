@@ -23,12 +23,12 @@ from agentic_accelerator_design.models import (
     TwissPlane,
     TwissPoint,
 )
-from agentic_accelerator_design.objectives_transform import TwissMatch
 from agentic_accelerator_design.orchestrator import (
     _dump_stage_result,
     derive_stage_plan,
     run_stage_plan,
 )
+from agentic_accelerator_design.simulation_backends.output import SimulationOutput
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -165,9 +165,13 @@ def test_retry_same_stage_then_accept_records_prior_attempt(monkeypatch):
         return StageVerdict(feasible=True, confidence=0.9, reason="ok now")
 
     monkeypatch.setattr(orch_module, "run_optimization", _fake_run_opt)
-    monkeypatch.setattr(orch_module, "simulate_design", _stub_simulate)
+    monkeypatch.setattr(
+        orch_module,
+        "simulate_design_full",
+        lambda *a, **kw: SimulationOutput(_stub_simulate(*a, **kw)),
+    )
 
-    typed = [TwissMatch(beta_x_m=3.0)]
+    typed = ["match beta_x = 3 m"]
     plan = derive_stage_plan(_reqs(), typed, lattice=_lattice())
     results = run_stage_plan(
         plan,
@@ -237,9 +241,13 @@ def test_retry_same_stage_hits_cap_then_accepts_last_attempt(monkeypatch):
         )
 
     monkeypatch.setattr(orch_module, "run_optimization", _fake_run_opt)
-    monkeypatch.setattr(orch_module, "simulate_design", _stub_simulate)
+    monkeypatch.setattr(
+        orch_module,
+        "simulate_design_full",
+        lambda *a, **kw: SimulationOutput(_stub_simulate(*a, **kw)),
+    )
 
-    typed = [TwissMatch(beta_x_m=3.0)]
+    typed = ["match beta_x = 3 m"]
     plan = derive_stage_plan(_reqs(), typed, lattice=_lattice())
     results = run_stage_plan(
         plan,
@@ -291,9 +299,13 @@ def test_retry_then_abort_populates_prior_attempts_on_aborted_stage(monkeypatch)
         )
 
     monkeypatch.setattr(orch_module, "run_optimization", _fake_run_opt)
-    monkeypatch.setattr(orch_module, "simulate_design", _stub_simulate)
+    monkeypatch.setattr(
+        orch_module,
+        "simulate_design_full",
+        lambda *a, **kw: SimulationOutput(_stub_simulate(*a, **kw)),
+    )
 
-    typed = [TwissMatch(beta_x_m=3.0)]
+    typed = ["match beta_x = 3 m"]
     plan = derive_stage_plan(_reqs(), typed, lattice=_lattice())
     results = run_stage_plan(
         plan,
@@ -325,9 +337,13 @@ def test_single_attempt_result_json_omits_prior_attempts_key(monkeypatch):
         return StageVerdict(feasible=True, confidence=0.9, reason="ok")
 
     monkeypatch.setattr(orch_module, "run_optimization", _fake_run_opt)
-    monkeypatch.setattr(orch_module, "simulate_design", _stub_simulate)
+    monkeypatch.setattr(
+        orch_module,
+        "simulate_design_full",
+        lambda *a, **kw: SimulationOutput(_stub_simulate(*a, **kw)),
+    )
 
-    typed = [TwissMatch(beta_x_m=3.0)]
+    typed = ["match beta_x = 3 m"]
     plan = derive_stage_plan(_reqs(), typed, lattice=_lattice())
     results = run_stage_plan(
         plan,
@@ -412,9 +428,13 @@ def test_max_stage_retries_zero_never_retries_even_if_judge_votes_retry(monkeypa
         )
 
     monkeypatch.setattr(orch_module, "run_optimization", _fake_run_opt)
-    monkeypatch.setattr(orch_module, "simulate_design", _stub_simulate)
+    monkeypatch.setattr(
+        orch_module,
+        "simulate_design_full",
+        lambda *a, **kw: SimulationOutput(_stub_simulate(*a, **kw)),
+    )
 
-    typed = [TwissMatch(beta_x_m=3.0)]
+    typed = ["match beta_x = 3 m"]
     plan = derive_stage_plan(_reqs(), typed, lattice=_lattice())
     results = run_stage_plan(
         plan,
@@ -445,9 +465,13 @@ def test_fast_path_runtime_none_never_retries(monkeypatch):
         return _stub_opt_result({"QF.k1_1_per_m2": 1.7})
 
     monkeypatch.setattr(orch_module, "run_optimization", _fake_run_opt)
-    monkeypatch.setattr(orch_module, "simulate_design", _stub_simulate)
+    monkeypatch.setattr(
+        orch_module,
+        "simulate_design_full",
+        lambda *a, **kw: SimulationOutput(_stub_simulate(*a, **kw)),
+    )
 
-    typed = [TwissMatch(beta_x_m=3.0)]
+    typed = ["match beta_x = 3 m"]
     plan = derive_stage_plan(_reqs(), typed, lattice=_lattice())
     results = run_stage_plan(
         plan,
@@ -551,9 +575,13 @@ def test_stage_done_result_carries_lean_prior_attempts_on_wire(monkeypatch):
         return StageVerdict(feasible=True, confidence=0.9, reason="ok")
 
     monkeypatch.setattr(orch_module, "run_optimization", _fake_run_opt)
-    monkeypatch.setattr(orch_module, "simulate_design", _stub_simulate)
+    monkeypatch.setattr(
+        orch_module,
+        "simulate_design_full",
+        lambda *a, **kw: SimulationOutput(_stub_simulate(*a, **kw)),
+    )
 
-    typed = [TwissMatch(beta_x_m=3.0)]
+    typed = ["match beta_x = 3 m"]
     plan = derive_stage_plan(_reqs(), typed, lattice=_lattice())
     run_stage_plan(
         plan,
@@ -599,9 +627,13 @@ def test_stage_retry_attempting_event_payload_shape(monkeypatch):
         return StageVerdict(feasible=True, confidence=0.9, reason="ok")
 
     monkeypatch.setattr(orch_module, "run_optimization", _fake_run_opt)
-    monkeypatch.setattr(orch_module, "simulate_design", _stub_simulate)
+    monkeypatch.setattr(
+        orch_module,
+        "simulate_design_full",
+        lambda *a, **kw: SimulationOutput(_stub_simulate(*a, **kw)),
+    )
 
-    typed = [TwissMatch(beta_x_m=3.0)]
+    typed = ["match beta_x = 3 m"]
     plan = derive_stage_plan(_reqs(), typed, lattice=_lattice())
     run_stage_plan(
         plan,

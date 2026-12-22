@@ -430,7 +430,8 @@ def test_build_deterministic_report_stable_shape():
     assert "user_beam.pkl" in output.name
     body = output.report
     # Prose must not lie about LLM involvement.
-    assert "no LLM was invoked" in body
+    assert "No LLM was invoked" in body
+    assert f"The evaluated line is `{lattice.name}`" in body
     # Objectives, lattice summary, optimization + Twiss tables all present.
     assert "## Objectives" in body
     assert "match beta_x = 3.0 m and beta_y = 3.0 m" in body

@@ -23,12 +23,12 @@ from agentic_accelerator_design.models import (
     TwissPlane,
     TwissPoint,
 )
-from agentic_accelerator_design.objectives_transform import TwissMatch
 from agentic_accelerator_design.orchestrator import (
     _placeholder_verdict,
     derive_stage_plan,
     run_stage_plan,
 )
+from agentic_accelerator_design.simulation_backends.output import SimulationOutput
 
 # ---------------------------------------------------------------------------
 # Fixtures — trimmed copies of test_orchestrator's helpers, kept local so
@@ -145,7 +145,11 @@ def _install_stubs(monkeypatch):
         "run_optimization",
         lambda **_kwargs: _stub_opt_result({"QF.k1_1_per_m2": 1.7}),
     )
-    monkeypatch.setattr(orch_module, "simulate_design", _stub_simulate)
+    monkeypatch.setattr(
+        orch_module,
+        "simulate_design_full",
+        lambda *a, **kw: SimulationOutput(_stub_simulate(*a, **kw)),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -183,7 +187,7 @@ def test_run_stage_plan_with_runtime_none_never_calls_judge(monkeypatch):
         judge_calls.append(_kwargs)
         raise AssertionError("judge must NOT be called when runtime=None")
 
-    typed = [TwissMatch(beta_x_m=3.0)]
+    typed = ["match beta_x = 3 m"]
     plan = derive_stage_plan(_reqs(), typed, lattice=_lattice())
     results = run_stage_plan(
         plan,
@@ -205,7 +209,7 @@ def test_run_stage_plan_with_judge_none_never_calls_judge(monkeypatch):
     or neither.' Prevents a partial-wiring bug from silently NOT judging."""
     _install_stubs(monkeypatch)
 
-    typed = [TwissMatch(beta_x_m=3.0)]
+    typed = ["match beta_x = 3 m"]
     plan = derive_stage_plan(_reqs(), typed, lattice=_lattice())
     results = run_stage_plan(
         plan,
@@ -238,7 +242,7 @@ def test_run_stage_plan_populates_verdict_from_judge(monkeypatch):
             next_action="accept",
         )
 
-    typed = [TwissMatch(beta_x_m=3.0)]
+    typed = ["match beta_x = 3 m"]
     plan = derive_stage_plan(_reqs(), typed, lattice=_lattice())
     results = run_stage_plan(
         plan,
@@ -293,9 +297,8 @@ def test_run_stage_plan_judge_receives_frozen_snapshot_on_stage_2(monkeypatch):
             ),
         ],
     )
-    from agentic_accelerator_design.objectives_transform import ChromaticityMatch
 
-    typed = [TwissMatch(beta_x_m=3.0), ChromaticityMatch(chromaticity_x=0.0)]
+    typed = ["match beta_x = 3 m", "match beta_y = 3 m"]
 
     call_snapshots: list[dict] = []
 
@@ -319,6 +322,7 @@ def test_run_stage_plan_judge_receives_frozen_snapshot_on_stage_2(monkeypatch):
     monkeypatch.setattr(orch_module, "run_optimization", _fake_run_opt)
 
     plan = derive_stage_plan(_reqs(), typed, lattice=lattice)
+    plan.stages[0].variables_include = ["QF.k1_1_per_m2"]
     run_stage_plan(
         plan,
         lattice,
@@ -346,7 +350,7 @@ def test_run_stage_plan_judge_exception_falls_open_with_placeholder(monkeypatch)
     def _boom_judge(**_kwargs):
         raise RuntimeError("LLM API 500")
 
-    typed = [TwissMatch(beta_x_m=3.0)]
+    typed = ["match beta_x = 3 m"]
     plan = derive_stage_plan(_reqs(), typed, lattice=_lattice())
     results = run_stage_plan(
         plan,
@@ -373,7 +377,7 @@ def test_run_stage_plan_judge_exception_reason_is_truncated(monkeypatch):
     def _giant_judge(**_kwargs):
         raise RuntimeError("x" * 5000)
 
-    typed = [TwissMatch(beta_x_m=3.0)]
+    typed = ["match beta_x = 3 m"]
     plan = derive_stage_plan(_reqs(), typed, lattice=_lattice())
     results = run_stage_plan(
         plan,
@@ -399,7 +403,7 @@ def test_run_stage_plan_emits_stage_verdict_event(monkeypatch):
     def _judge(**_kwargs):
         return StageVerdict(feasible=True, confidence=0.7, reason="ok")
 
-    typed = [TwissMatch(beta_x_m=3.0)]
+    typed = ["match beta_x = 3 m"]
     plan = derive_stage_plan(_reqs(), typed, lattice=_lattice())
     run_stage_plan(
         plan,
@@ -449,13 +453,17 @@ def test_run_stage_plan_no_verdict_event_when_stage_failed(monkeypatch):
             error="diverged",
         ),
     )
-    monkeypatch.setattr(orch_module, "simulate_design", _stub_simulate)
+    monkeypatch.setattr(
+        orch_module,
+        "simulate_design_full",
+        lambda *a, **kw: SimulationOutput(_stub_simulate(*a, **kw)),
+    )
     events: list[dict] = []
 
     def _judge(**_kwargs):
         return StageVerdict(feasible=True, confidence=0.7, reason="ok")
 
-    typed = [TwissMatch(beta_x_m=3.0)]
+    typed = ["match beta_x = 3 m"]
     plan = derive_stage_plan(_reqs(), typed, lattice=_lattice())
     results = run_stage_plan(
         plan,
@@ -492,7 +500,7 @@ def test_run_stage_plan_judge_receives_empty_prior_attempts_on_first_attempt(
         captured.append(list(prior_attempts))
         return StageVerdict(feasible=True, confidence=0.9, reason="ok")
 
-    typed = [TwissMatch(beta_x_m=3.0)]
+    typed = ["match beta_x = 3 m"]
     plan = derive_stage_plan(_reqs(), typed, lattice=_lattice())
     run_stage_plan(
         plan, _lattice(), _reqs(), typed, runtime=_stub_runtime(), judge=_judge
@@ -539,7 +547,7 @@ def test_run_stage_plan_judge_sees_prior_attempts_on_retry(monkeypatch):
             ),
         }
 
-    typed = [TwissMatch(beta_x_m=3.0)]
+    typed = ["match beta_x = 3 m"]
     plan = derive_stage_plan(_reqs(), typed, lattice=_lattice())
     results = run_stage_plan(
         plan,
@@ -588,7 +596,7 @@ def test_run_stage_plan_emits_stage_redesign_requested_and_still_accepts(monkeyp
             next_action="redesign_topology",
         )
 
-    typed = [TwissMatch(beta_x_m=3.0)]
+    typed = ["match beta_x = 3 m"]
     plan = derive_stage_plan(_reqs(), typed, lattice=_lattice())
     events: list[dict] = []
     results = run_stage_plan(
@@ -652,7 +660,7 @@ def test_build_stage_judge_prompt_summarizes_prior_attempts(monkeypatch):
     prompt = _build_stage_judge_prompt(
         _reqs(),
         StageSpec(id="stage-1", description="test", objectives=[0]),
-        [TwissMatch(beta_x_m=3.0)],
+        ["match beta_x = 3 m"],
         {},
         current,
         prior,
@@ -695,7 +703,7 @@ def test_run_stage_plan_emits_stage_redesign_requested_on_redesign_vote(monkeypa
         )
 
     events: list[dict] = []
-    typed = [TwissMatch(beta_x_m=3.0)]
+    typed = ["match beta_x = 3 m"]
     plan = derive_stage_plan(_reqs(), typed, lattice=_lattice())
     results = run_stage_plan(
         plan,
@@ -754,7 +762,7 @@ def test_run_stage_plan_redesign_event_omits_failing_lattice_when_tuned_absent(
         )
 
     events: list[dict] = []
-    typed = [TwissMatch(beta_x_m=3.0)]
+    typed = ["match beta_x = 3 m"]
     plan = derive_stage_plan(_reqs(), typed, lattice=_lattice())
     run_stage_plan(
         plan,

@@ -15,10 +15,12 @@ from agentic_accelerator_design.models import (
     OptimizationProblem,
     ParetoPoint,
     ParsedRequirements,
+    PeriodicSolution,
     Quadrupole,
     Sextupole,
     SimulationResult,
     Solenoid,
+    TransverseDeflectingCavity,
     TwissPlane,
     TwissPoint,
     VocsVariable,
@@ -185,6 +187,23 @@ def test_transform_objectives_regex_maps_beta_and_chromaticity_from_loose_text()
     assert len(chrom) == 1 and chrom[0].chromaticity_x == 0.0
 
 
+def test_periodic_variable_bounds_use_reference_energy():
+    lattice = LatticeDesign(
+        name="cell",
+        elements=[Quadrupole(name="Q", length_m=0.2, k1_1_per_m2=1.0)],
+    )
+    described = ParsedRequirements(
+        goal="test", incoming=BeamDescription(beam=_beam(energy_eV=2.0e9))
+    )
+    periodic = ParsedRequirements(
+        goal="test", incoming=PeriodicSolution(energy_eV=2.0e9)
+    )
+    expected = build_optimization_problem(lattice, described)
+    actual = build_optimization_problem(lattice, periodic)
+    assert actual.variables == expected.variables
+    assert actual.variables["Q.k1_1_per_m2"].bound_source == "physics-default"
+
+
 def test_build_optimization_problem_picks_every_quad_k1():
     lattice = _two_quad_lattice()
 
@@ -213,8 +232,7 @@ def test_build_optimization_problem_target_match_objective_when_target_set():
     # Two objectives → multi-objective MOBO path.
     assert problem.single_objective_fallback is False
     assert set(problem.reference_point) == set(problem.objectives)
-    assert "β_x → 3" in problem.objective_description
-    assert "β_y → 5" in problem.objective_description
+    assert problem.expected_targets == {"beta_x_match": 3, "beta_y_match": 5}
 
 
 def test_build_optimization_problem_single_objective_when_only_one_target_field():
@@ -250,25 +268,25 @@ def test_build_optimization_problem_falls_back_when_no_target():
         "final_beta_x": "MINIMIZE",
         "final_beta_y": "MINIMIZE",
     }
-    assert "β_x" in problem.objective_description
-    assert "β_y" in problem.objective_description
+    assert problem.expected_targets is None
 
 
-def test_build_optimization_problem_falls_back_when_objective_text_is_unrecognized():
-    """Free text the transformation regex can't parse becomes a
-    FreeTextObjective (no BO objective). The safety net at the end of
-    transform_objectives_regex injects MinimizeFinalBeta so the run still has
-    something to optimize."""
-    lattice = _two_quad_lattice()
+def test_build_optimization_problem_refuses_untranslated_prose():
+    from agentic_accelerator_design.objectives_transform import ObjectivesUnprocessable
 
-    problem = build_optimization_problem(
-        lattice, _requirements(objectives=["just focus the beam"])
-    )
+    with pytest.raises(ObjectivesUnprocessable, match="LLM required"):
+        build_optimization_problem(
+            _two_quad_lattice(), _requirements(objectives=["just focus the beam"])
+        )
 
-    assert problem.objectives == {
-        "final_beta_x": "MINIMIZE",
-        "final_beta_y": "MINIMIZE",
-    }
+
+def test_user_variable_bounds_are_enforced_for_lattice_initial():
+    with pytest.raises(ValueError, match="outside the declared bounds"):
+        build_optimization_problem(
+            _two_quad_lattice(),
+            _requirements(),
+            user_variables={"QF.k1_1_per_m2": VocsVariable(lower=4, upper=8)},
+        )
 
 
 def test_build_optimization_problem_emits_one_objective_per_target_field():
@@ -527,11 +545,14 @@ def test_build_optimization_problem_tunes_corrector_angle_when_bounds_set():
     assert var.lower == -1e-3 and var.upper == 1e-3
 
 
-def test_build_optimization_problem_tunes_cavity_voltage_and_phase_independently():
+@pytest.mark.parametrize("element_type", [Cavity, TransverseDeflectingCavity])
+def test_build_optimization_problem_tunes_cavity_voltage_and_phase_independently(
+    element_type,
+):
     lattice = LatticeDesign(
         name="L",
         elements=[
-            Cavity(
+            element_type(
                 name="RF1",
                 length_m=0.3,
                 voltage_V=1.0e6,
@@ -547,6 +568,12 @@ def test_build_optimization_problem_tunes_cavity_voltage_and_phase_independently
 
     assert set(problem.variables) == {"RF1.voltage_V"}
     assert problem.variables["RF1.voltage_V"].lower == 5.0e5
+
+    lattice.elements[0].phase_rad_min = -math.pi
+    lattice.elements[0].phase_rad_max = math.pi
+    problem = build_optimization_problem(lattice, _requirements())
+    assert set(problem.variables) == {"RF1.voltage_V", "RF1.phase_rad"}
+    assert problem.variables["RF1.phase_rad"].upper == math.pi
 
 
 def test_apply_parameters_writes_back_non_quad_kinds_and_clears_conjugate():
@@ -1286,7 +1313,7 @@ def test_build_optimization_problem_picks_chromaticity_objective_when_targeted()
     problem = build_optimization_problem(lattice, _requirements(objectives=objectives))
 
     assert set(problem.objectives) == {"beta_x_match", "chrom_x_match"}
-    assert "ξ_x" in problem.objective_description
+    assert problem.expected_targets["chrom_x_match"] == 0
 
 
 def test_build_optimization_problem_keeps_plain_twiss_objective_when_no_chromaticity():
@@ -1328,3 +1355,14 @@ def test_prune_refuses_to_empty_variable_list():
     pruned = prune_nondispersive_sextupoles(problem, lattice, simulation)
 
     assert "SF.k2_1_per_m3" in pruned.variables
+
+
+def test_explicit_tuning_kinds_exclude_correctors_on_fixed_line():
+    lattice = _two_quad_lattice()
+    lattice.elements.append(HorizontalCorrector(name="HC", angle_rad=0.0))
+    req = _requirements()
+    req.tunable_element_kinds = ["quadrupole", "solenoid"]
+    assert set(build_optimization_problem(lattice, req).variables) == {
+        "QF.k1_1_per_m2",
+        "QD.k1_1_per_m2",
+    }

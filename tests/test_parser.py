@@ -6,6 +6,7 @@ from pydantic import ValidationError
 from agentic_accelerator_design.config import LLMRuntimeConfig
 from agentic_accelerator_design.models import ParsedRequirements
 from agentic_accelerator_design.parser import (
+    _MAX_RESPONSE_TOKENS,
     _SYSTEM_PROMPT,
     _extract_json,
     parse_requirements,
@@ -43,6 +44,7 @@ def test_parse_requirements_returns_validated_model():
     def fake_completion(**kwargs):
         assert kwargs["model"] == "provider/model"
         assert kwargs["api_key"] == "secret"
+        assert kwargs["max_tokens"] == _MAX_RESPONSE_TOKENS
         return {"choices": [{"message": {"content": json.dumps(_valid_payload())}}]}
 
     reqs = parse_requirements("100 MeV proton, beta=3m", CONFIG, fake_completion)

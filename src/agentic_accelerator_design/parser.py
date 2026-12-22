@@ -13,6 +13,12 @@ from .simulation import MissingDependencyError
 
 CompletionClient = Callable[..., Any]
 
+# Anthropic (and providers that front it, e.g. ARGO) require `stream=True`
+# once a request's max_tokens is large enough that the response could take
+# longer than 10 minutes. Parsed requirements are a small JSON object, so
+# capping well under that threshold avoids streaming support entirely.
+_MAX_RESPONSE_TOKENS = 4096
+
 _SYSTEM_PROMPT = (
     "You parse natural-language particle accelerator design requests into "
     "structured JSON conforming to the provided JSON Schema. The schema is "
@@ -23,10 +29,15 @@ _SYSTEM_PROMPT = (
     "REQUIRED FIELDS — set 'goal' to a one-sentence natural-language "
     "description of what the user wants to design (do not compress or "
     "editorialize; the downstream LLM reads this to reason about the whole "
-    "run). Set 'incoming' to exactly one of three shapes: "
+    "run). Set 'incoming' to exactly one of four shapes: "
     '{"kind": "described", "beam": {…BeamInput fields…}} when the user '
     "describes the incoming beam in natural language (particle, energy, "
     "Twiss, emittances); "
+    'use {"kind":"gaussian_profile", ...} for Gaussian spatial profiles without '
+    "entrance Twiss. Keep unknown species, kinetic energy and divergences null. "
+    "Use rms_radius_m for RMS radius sqrt(<x²+y²>), sigma_x_m and sigma_y_m "
+    "for per-plane RMS sizes. Convert an RMS duration to bunch_length_m = c * sigma_t. "
+    "Record any ambiguous width conventions in notes.beam. "
     '{"kind": "file", "path": "…"} when the user names a beam '
     "distribution file already on disk; or "
     '{"kind": "periodic"} when the user asks for a matched periodic '
@@ -43,7 +54,7 @@ _SYSTEM_PROMPT = (
     "'constraints' — each entry is one structural rule (e.g. 'exactly 2 "
     "quadrupoles', 'no dipoles', 'FODO topology', 'total length < 5 m'). "
     "'available_elements' — bare kind names the planner may use, taken "
-    "from {drift, quadrupole, sextupole, octupole, dipole, solenoid, cavity, "
+    "from {drift, quadrupole, sextupole, octupole, dipole, solenoid, cavity, transverse_deflecting_cavity, "
     "hcor, vcor, monitor, marker}. Leave [] when the user did not restrict "
     "what magnets are allowed. "
     "'notes' is a three-channel free-text bundle for context that doesn't "
@@ -54,29 +65,22 @@ _SYSTEM_PROMPT = (
     "trials / evaluations / iterations (e.g. 'run 50 trials', '100 "
     "evaluations'), set it to that integer (minimum 4); otherwise leave null "
     "and the system will pick. "
+    "Set tunable_element_kinds to the named kinds when the user specifies which magnets to optimize. "
+    "Keep that selection separate from the available hardware. Leave it empty otherwise. "
+    "An uploaded lattice supplies the initial design. Only describe topology as fixed if the user explicitly requests it. "
+    "For an uploaded lattice, identify requested magnet kinds absent from the selected line in notes.lattice. "
     "FILE CONTEXT — the user's request may also include an 'Incoming "
     "beam (from uploaded file)' and/or 'Lattice (from uploaded file)' section "
     "with pre-parsed physics context. When present, USE THEM: "
-    '(a) always emit `incoming` as {"kind": "described", "beam": '
+    'When a beam file is supplied, emit `incoming` as {"kind": "described", "beam": '
     "{…}} populated from the beam-file summary (particle, energy_eV, "
     "twiss_x, twiss_y, emittance_x_normalized_m_rad, "
     "emittance_y_normalized_m_rad, energy_spread if given). The uploaded "
     "beam is authoritative — never invent a placeholder or ignore the "
-    "summary. (b) when the user's typed prompt is empty or trivial, "
-    "SYNTHESIZE a physics-motivated goal + objectives from the file "
-    "context: transport line with drifts+quads and no bends → 'match β at "
-    "exit given the incoming Twiss'; chicane-shaped bend sequence "
-    "(+θ,−θ,−θ,+θ) → 'compress bunch (R_56 tuning)'; achromat (≥2 dipoles "
-    "with quad triplets between) → 'zero exit dispersion'; closed-cell / "
-    "ring keyword in lattice name or sum(bend)≈2π → 'match periodic "
-    "Twiss, correct chromaticity'; spectrometer-shaped (1 dipole + drift "
-    "to screen) → 'maximize R_16 dispersion resolution'; otherwise → "
-    "'match β_x, β_y = 3.0 m at exit as a sensible default'. Emit "
-    "concrete typed objectives like 'match beta_x = 3.0 m at exit' rather "
-    "than vague prose so the downstream regex parser can score them. "
-    "(c) when the user's typed prompt IS specific, honor it: the file "
-    "context is background evidence for what's feasible, not an override "
-    "of user intent. "
+    "summary. Use the uploaded lattice and beam as context for the requested "
+    "observables. Preserve each stated objective, location, unit and tolerance. "
+    "When files are supplied without a stated goal, describe the input and leave "
+    "the objective list empty for review. "
     "Return ONLY a JSON object — no markdown fences, no commentary."
 )
 
@@ -104,6 +108,7 @@ def parse_requirements(
         model=config.litellm_model,
         api_key=config.api_key,
         api_base=str(config.api_base),
+        max_tokens=_MAX_RESPONSE_TOKENS,
         messages=[
             {"role": "system", "content": _SYSTEM_PROMPT},
             {

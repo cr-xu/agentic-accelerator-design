@@ -270,7 +270,7 @@ def test_stages_step_writes_spec_and_result_per_stage(tmp_path, monkeypatch):
         Quadrupole,
         TwissPlane,
     )
-    from agentic_accelerator_design.objectives_transform import MinimizeFinalBeta
+    from agentic_accelerator_design.objectives_transform import render_objective_program
     from agentic_accelerator_design.optimization import build_optimization_problem
     from agentic_accelerator_design.server import _stages_step
 
@@ -286,7 +286,7 @@ def test_stages_step_writes_spec_and_result_per_stage(tmp_path, monkeypatch):
     run.confirmed_requirements = ParsedRequirements(
         goal="writer-test",
         incoming=BeamDescription(beam=beam),
-        objectives=[],
+        objectives=["match beta_x = 3 m"],
         notes=NotesBundle(),
     )
     run.lattice_design = LatticeDesign(
@@ -302,12 +302,14 @@ def test_stages_step_writes_spec_and_result_per_stage(tmp_path, monkeypatch):
             ),
         ],
     )
-    run.typed_objectives = [MinimizeFinalBeta()]
+    run.objective_program = render_objective_program(
+        run.confirmed_requirements.objectives
+    )
     run.budget_value = 6
     run.optimization_problem = build_optimization_problem(
         run.lattice_design,
         run.confirmed_requirements,
-        typed_objectives=run.typed_objectives,
+        objective_program=run.objective_program,
     )
 
     _stages_step(run)
@@ -356,7 +358,7 @@ def test_finalize_run_populates_stage_ids_only_when_present(tmp_path, monkeypatc
                 emittance_y_normalized_m_rad=1e-6,
             )
         ),
-        objectives=[],
+        objectives=["match beta_x = 3 m"],
         notes=NotesBundle(),
     )
     run.stage_ids = ["stage-1", "stage-2"]
@@ -397,7 +399,7 @@ def test_finalize_run_result_json_shape_unchanged_for_legacy_run(tmp_path, monke
                 emittance_y_normalized_m_rad=1e-6,
             )
         ),
-        objectives=[],
+        objectives=["match beta_x = 3 m"],
         notes=NotesBundle(),
     )
 

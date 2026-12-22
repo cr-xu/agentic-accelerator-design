@@ -159,7 +159,14 @@ def _resolve_stage_reports(
     # stage id is missing, splice the deterministic entry in place so no
     # stage silently disappears from the report.
     llm_by_id = {sr.stage_id: sr for sr in parsed}
-    return [llm_by_id.get(det.stage_id, det) for det in deterministic]
+    return [
+        (
+            det.model_copy(update={"notes": llm_by_id[det.stage_id].notes})
+            if det.stage_id in llm_by_id
+            else det
+        )
+        for det in deterministic
+    ]
 
 
 def _build_report_prompt(
@@ -242,10 +249,18 @@ def _build_report_prompt(
         for sr in stage_results:
             spec = specs_by_id.get(sr.stage_id)
             desc = spec.description if spec is not None else ""
-            obj_summary = ""
+            obj_summary = (
+                ", ".join(
+                    requirements.objectives[i]
+                    for i in spec.objectives
+                    if i < len(requirements.objectives)
+                )
+                if spec
+                else ""
+            )
             if spec is not None and typed_objectives:
                 obj_summary = ", ".join(
-                    getattr(typed_objectives[i], "kind", "?")
+                    typed_objectives[i].kind
                     for i in spec.objectives
                     if i < len(typed_objectives)
                 )
@@ -258,6 +273,10 @@ def _build_report_prompt(
                     f"      loss {sr.optimization_result.initial_loss} → "
                     f"{sr.optimization_result.best_loss} "
                     f"({sr.optimization_result.total_iterations} iters)"
+                )
+            if sr.confirmed_residuals is not None:
+                stage_lines.append(
+                    f"      Confirmed run objectives at stage exit: {sr.confirmed_residuals}"
                 )
             if sr.error:
                 stage_lines.append(f"      error: {sr.error}")
@@ -458,17 +477,28 @@ def _build_stage_report(
             status="skipped",
             notes="stage did not run",
         )
-    if sr.status == "failed":
+    if sr.status in {"failed", "aborted"}:
         return StageReport(
             stage_id=sr.stage_id,
             description=description,
             status="error",
-            error=sr.error or "stage failed",
+            error=sr.error or (sr.verdict.reason if sr.verdict else sr.status),
         )
     # status == "ok": pull loss + iterations from the opt result and
     # populate objective-specific metrics from the tuned simulation.
     opt = sr.optimization_result
-    metrics = _stage_metrics(sr, spec, typed_objectives)
+    if opt is not None and opt.best_losses and not typed_objectives:
+        metrics = [
+            MetricValue(
+                name=key,
+                label=key,
+                value=value,
+                initial=(opt.initial_losses or {}).get(key),
+            )
+            for key, value in opt.best_losses.items()
+        ]
+    else:
+        metrics = _stage_metrics(sr, spec, typed_objectives)
     return StageReport(
         stage_id=sr.stage_id,
         description=description,
@@ -629,10 +659,9 @@ def _deterministic_report_body(
     lat = os.path.basename(lattice_file_path) if lattice_file_path else "user lattice"
     beam = os.path.basename(beam_file_path) if beam_file_path else "user beam"
     lines.append(
-        f"Bayesian optimization of the user-supplied lattice `{lat}` "
-        f"against the ingested beam distribution `{beam}`. "
-        "This report was generated deterministically from the run artifacts; "
-        "no LLM was invoked."
+        f"The starting lattice was `{lat}`. The evaluated line is `{lattice.name}`. "
+        + (f"The uploaded beam was `{beam}`. " if beam_file_path else "")
+        + "This report uses recorded results. No LLM was invoked to write it."
     )
     lines.append("")
     lines.append(f"**Goal.** {requirements.goal}")
@@ -703,6 +732,11 @@ def _deterministic_report_body(
             else:
                 err = (sr.error or "unknown error").replace("|", r"\|")[:80]
                 lines.append(f"| **{sr.stage_id}** | error | — | — | — | {err} |")
+
+    if stage_results and stage_results[-1].confirmed_residuals is not None:
+        lines.extend(["", "## Confirmed objectives on the final lattice", ""])
+        for key, value in stage_results[-1].confirmed_residuals.items():
+            lines.append(f"- `{key}` = {_fmt_precise(value)}")
 
     return "\n".join(lines).strip() + "\n"
 
@@ -878,7 +912,7 @@ def judge_stage_result(
     *,
     requirements: ParsedRequirements,
     stage: StageSpec,
-    stage_objectives: list[TypedObjective],
+    stage_objectives: list[str | TypedObjective],
     frozen_snapshot: dict[str, float],
     result: StageResult,
     config: LLMRuntimeConfig,
@@ -932,7 +966,7 @@ def judge_stage_result(
 def _build_stage_judge_prompt(
     requirements: ParsedRequirements,
     stage: StageSpec,
-    stage_objectives: list[TypedObjective],
+    stage_objectives: list[str | TypedObjective],
     frozen_snapshot: dict[str, float],
     result: StageResult,
     prior_attempts: list[StageResult],
@@ -940,11 +974,26 @@ def _build_stage_judge_prompt(
     parts = [
         "Requirements:\n" + requirements.model_dump_json(indent=2),
         "Stage under judgment:\n" + stage.model_dump_json(indent=2),
-        "Stage objectives (typed):\n"
-        + json.dumps([o.model_dump(mode="json") for o in stage_objectives], indent=2),
+        "Stage objectives:\n"
+        + json.dumps(
+            [
+                o if isinstance(o, str) else o.model_dump(mode="json")
+                for o in stage_objectives
+            ],
+            indent=2,
+        ),
         "Frozen variables carried in from prior stages (name → value):\n"
         + json.dumps(frozen_snapshot, indent=2, sort_keys=True),
     ]
+    if result.confirmed_residuals is not None:
+        parts.append(
+            "Confirmed run objectives at stage exit:\n"
+            + json.dumps(result.confirmed_residuals)
+        )
+    if result.exit_observables:
+        parts.append(
+            "Measured exit observables:\n" + json.dumps(result.exit_observables)
+        )
     if prior_attempts:
         parts.append(
             "Prior attempts of THIS stage (chronological — the current attempt is "
@@ -973,7 +1022,8 @@ def _build_stage_judge_prompt(
             f"Loss trace: {loss_trace}\n"
             f"Initial loss: {opt.initial_loss}\n"
             f"Best loss: {opt.best_loss}\n"
-            f"Best params: {opt.best_params}"
+            f"Best params: {opt.best_params}\n"
+            f"Initial residuals: {opt.initial_losses}\nBest residuals: {opt.best_losses}"
         )
     else:
         parts.append("Optimizer produced no result (stage failed before running).")

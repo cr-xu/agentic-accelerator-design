@@ -1,5 +1,6 @@
 """Validated data models for the dashboard pipeline."""
 
+import math
 from typing import Annotated, Any, Literal, Union
 
 from pydantic import (
@@ -7,6 +8,7 @@ from pydantic import (
     ConfigDict,
     Field,
     PositiveFloat,
+    PrivateAttr,
     computed_field,
     field_validator,
     model_validator,
@@ -21,6 +23,9 @@ class TwissPlane(BaseModel):
 
 
 class BeamInput(BaseModel):
+    # Runtime tracking input. JSON artifacts and planner prompts carry only moments.
+    _particle_beam: Any = PrivateAttr(default=None)
+
     particle: Literal["proton", "electron", "positron"] = "proton"
     energy_eV: PositiveFloat
     energy_spread: float = 0.0  # sigma_E / E, relative
@@ -43,6 +48,66 @@ class BeamDescription(BaseModel):
 
     kind: Literal["described"] = "described"
     beam: BeamInput
+
+
+class GaussianProfile(BaseModel):
+    """Uncoupled Gaussian source at a waist, with RMS widths in SI units."""
+
+    kind: Literal["gaussian_profile"] = "gaussian_profile"
+    particle: Literal["electron", "positron", "proton"] | None = None
+    energy_eV: PositiveFloat | None = None
+    rms_radius_m: PositiveFloat | None = None
+    sigma_x_m: PositiveFloat | None = None
+    sigma_y_m: PositiveFloat | None = None
+    sigma_xp_rad: PositiveFloat | None = None
+    sigma_yp_rad: PositiveFloat | None = None
+    bunch_length_m: PositiveFloat | None = None
+    energy_spread: float | None = Field(default=None, ge=0)
+    bunch_charge_C: float | None = None
+
+    @model_validator(mode="after")
+    def check_widths(self) -> "GaussianProfile":
+        if self.rms_radius_m is not None and (
+            self.sigma_x_m is not None or self.sigma_y_m is not None
+        ):
+            raise ValueError("Specify either RMS radius or per-plane RMS sizes.")
+        return self
+
+    def tracking_input(self) -> BeamInput:
+        from .simulation import REST_MASS_eV, momentum_eV_over_c, total_energy_eV
+
+        sx, sy = self.sigma_x_m, self.sigma_y_m
+        if self.rms_radius_m is not None:
+            sx = sy = self.rms_radius_m / math.sqrt(2)
+        missing = [
+            label
+            for label, value in (
+                ("particle species", self.particle),
+                ("kinetic energy", self.energy_eV),
+                ("horizontal RMS size", sx),
+                ("vertical RMS size", sy),
+                ("horizontal RMS divergence", self.sigma_xp_rad),
+                ("vertical RMS divergence", self.sigma_yp_rad),
+            )
+            if value is None
+        ]
+        if missing:
+            raise ValueError(
+                "Complete the Gaussian profile for tracking: " + ", ".join(missing)
+            )
+        total = total_energy_eV(self.particle, self.energy_eV)
+        bg = momentum_eV_over_c(total, self.particle) / REST_MASS_eV[self.particle]
+        return BeamInput(
+            particle=self.particle,
+            energy_eV=self.energy_eV,
+            energy_spread=self.energy_spread or 0.0,
+            bunch_charge_C=self.bunch_charge_C,
+            bunch_length_m=self.bunch_length_m,
+            twiss_x=TwissPlane(beta_m=sx / self.sigma_xp_rad),
+            twiss_y=TwissPlane(beta_m=sy / self.sigma_yp_rad),
+            emittance_x_normalized_m_rad=bg * sx * self.sigma_xp_rad,
+            emittance_y_normalized_m_rad=bg * sy * self.sigma_yp_rad,
+        )
 
 
 class BeamFileReference(BaseModel):
@@ -90,7 +155,7 @@ def synthetic_beam_from_periodic(source: PeriodicSolution) -> BeamInput:
 
 
 BeamSource = Annotated[
-    Union[BeamDescription, BeamFileReference, PeriodicSolution],
+    Union[BeamDescription, BeamFileReference, PeriodicSolution, GaussianProfile],
     Field(discriminator="kind"),
 ]
 
@@ -137,6 +202,7 @@ class ParsedRequirements(BaseModel):
     objectives: list[str] = Field(default_factory=list)
     constraints: list[str] = Field(default_factory=list)
     available_elements: list[str] = Field(default_factory=list)
+    tunable_element_kinds: list[str] = Field(default_factory=list)
 
     notes: NotesBundle = Field(default_factory=NotesBundle)
     # No upper bound on the model — the runtime cap comes from
@@ -186,6 +252,8 @@ def resolved_beam(req: "ParsedRequirements") -> BeamInput:
     error.
     """
     source = req.incoming
+    if isinstance(source, GaussianProfile):
+        return source.tracking_input()
     if isinstance(source, BeamDescription):
         return source.beam
     if isinstance(source, BeamFileReference):
@@ -326,8 +394,7 @@ class Solenoid(_ElementBase):
         return self
 
 
-class Cavity(_ElementBase):
-    kind: Literal["cavity"] = "cavity"
+class _RFCavityBase(_ElementBase):
     voltage_V: float
     frequency_Hz: PositiveFloat
     phase_rad: float = 0.0
@@ -337,7 +404,7 @@ class Cavity(_ElementBase):
     phase_rad_max: float | None = None
 
     @model_validator(mode="after")
-    def validate_bounds(self) -> "Cavity":
+    def validate_bounds(self) -> "_RFCavityBase":
         _check_bounds_consistency(
             "voltage_V", self.voltage_V, self.voltage_V_min, self.voltage_V_max
         )
@@ -345,6 +412,19 @@ class Cavity(_ElementBase):
             "phase_rad", self.phase_rad, self.phase_rad_min, self.phase_rad_max
         )
         return self
+
+
+class Cavity(_RFCavityBase):
+    """Accelerating cavity. Zero phase is on crest."""
+
+    kind: Literal["cavity"] = "cavity"
+
+
+class TransverseDeflectingCavity(_RFCavityBase):
+    """Transverse RF kick. Zero phase is zero crossing; zero tilt is horizontal."""
+
+    kind: Literal["transverse_deflecting_cavity"] = "transverse_deflecting_cavity"
+    tilt_rad: float = 0.0
 
 
 class HorizontalCorrector(_ElementBase):
@@ -394,6 +474,7 @@ Element = Annotated[
         Dipole,
         Solenoid,
         Cavity,
+        TransverseDeflectingCavity,
         HorizontalCorrector,
         VerticalCorrector,
         Monitor,
@@ -903,6 +984,8 @@ class StageResult(BaseModel):
     optimization_result: OptimizationResult | None = None
     tuned_lattice: LatticeDesign | None = None
     simulation_result: SimulationResult | None = None
+    exit_observables: dict[str, float] = Field(default_factory=dict)
+    confirmed_residuals: dict[str, float] | None = None
     error: str | None = None
     verdict: StageVerdict | None = None
     # Step-6 per-stage retry history: earlier attempts whose verdicts said

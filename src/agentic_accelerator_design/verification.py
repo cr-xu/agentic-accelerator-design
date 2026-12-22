@@ -88,6 +88,14 @@ def compute_verification(
     primary_backend = plan.primary_backend
     verifier_backend = plan.verifier_backend
 
+    if beam._particle_beam is not None and verifier_backend == "elegant":
+        return VerificationSummary(
+            primary_backend=primary_backend,
+            verifier_backend=verifier_backend,
+            status="skipped",
+            agreement="unknown",
+            error="Elegant optics mode cannot verify tracking of the uploaded distribution.",
+        )
     try:
         verifier_result = simulate_design(beam, lattice, backend=verifier_backend)
     except Exception as exc:

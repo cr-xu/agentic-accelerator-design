@@ -390,6 +390,14 @@ function _showPill(id) {
   if (el) el.hidden = false;
 }
 
+function backendLabel(meta) {
+  const primary = meta.primary_backend || '—';
+  if (meta.verifier_backend && primary !== meta.verifier_backend) {
+    return `${primary} (verifier: ${meta.verifier_backend})`;
+  }
+  return primary;
+}
+
 function renderRunHeaderStrip() {
   const strip = document.getElementById('run-header-strip');
   const meta = state.runMeta;
@@ -401,12 +409,7 @@ function renderRunHeaderStrip() {
   // on _mode_is_autonomous(config) server-side.
   _setPillText('run-pill-mode-value', meta.mode || '—');
   _showPill('run-pill-mode');
-  const backendText = meta.primary_backend
-    ? (meta.verifier_backend && meta.verifier_backend !== meta.primary_backend
-        ? `${meta.primary_backend} → ${meta.verifier_backend}`
-        : meta.primary_backend)
-    : '—';
-  _setPillText('run-pill-backend-value', backendText);
+  _setPillText('run-pill-backend-value', backendLabel(meta));
   _showPill('run-pill-backend');
   _showPill('run-pill-elapsed');
   _showPill('run-pill-heartbeat');
@@ -629,9 +632,9 @@ function renderFastPathPreview() {
     return;
   }
   const chips = [];
-  if (hasLattice) chips.push(`<span class="fast-path-chip fast-path-chip-lattice">Lattice from file</span>`);
+  if (hasLattice) chips.push(`<span class="fast-path-chip fast-path-chip-lattice">Starting lattice from file</span>`);
   if (hasBeam) chips.push(`<span class="fast-path-chip fast-path-chip-beam">Beam from file</span>`);
-  if (hasLattice && hasBeam) chips.push(`<span class="fast-path-chip fast-path-chip-full">Full fast path — no LLM</span>`);
+  if (hasLattice) chips.push("The stage judge may request a redesign. Changes appear in the activity feed and report.");
   el.innerHTML = chips.join('');
   el.hidden = false;
 }
@@ -836,6 +839,9 @@ function setRunning(running) {
 
 function setPromptLocked(locked) {
   document.getElementById('prompt-input').readOnly = locked;
+  for (const id of ['upload-lattice', 'upload-lattice-clear', 'upload-beam', 'upload-beam-clear', 'lattice-line']) {
+    document.getElementById(id).disabled = locked;
+  }
 }
 
 const selectedRunIds = new Set();
@@ -1126,8 +1132,9 @@ function hydrateFromRun(data) {
   const replay = (text, level = 'info') => pushActivity({ level, text: `[replay] ${text}` });
   if (data.run_meta) {
     const mm = data.run_meta;
-    replay(`Ran in ${mm.mode}${mm.autonomous ? ' (autonomous)' : ''} — ${mm.primary_backend} → ${mm.verifier_backend}`, 'agent');
+    replay(`Ran in ${mm.mode}${mm.autonomous ? ' (autonomous)' : ''} — ${backendLabel(mm)}`, 'agent');
   }
+  for (const change of a.redesigns || []) replay(change.message + ' Reason: ' + change.reason, 'warn');
   if (a.requirements && a.requirements.goal) {
     replay(`Parsed requirements: "${(a.requirements.goal || '').slice(0, 80)}"`, 'agent');
   }
@@ -1239,12 +1246,33 @@ function hydrateFromRun(data) {
   }
 }
 
+function startRequestBody(prompt, previewMeta = null) {
+  const body = { prompt };
+  if (state.uploadedLatticePath) {
+    body.lattice_file_path = state.uploadedLatticePath;
+    body.lattice_line = document.getElementById('lattice-line').value || null;
+  }
+  if (state.uploadedBeamPath) body.beam_file_path = state.uploadedBeamPath;
+  if (previewMeta?.input_files) {
+    body.lattice_file_path = previewMeta.input_files.lattice;
+    body.lattice_line = previewMeta.lattice_line;
+    body.beam_file_path = previewMeta.input_files.beam;
+  }
+  const vocs = collectVocsOverride();
+  if (vocs) body.vocs = vocs;
+  return body;
+}
+
 async function startRun() {
   const prompt = document.getElementById('prompt-input').value.trim();
   // A prompt is only required when no fast-path files are supplied.
   // With both files uploaded the pipeline can proceed prompt-less.
   const lattice = state.uploadedLatticePath;
   const beam = state.uploadedBeamPath;
+  if (pendingUploads) return showError('Wait for the upload to finish.');
+  if (lattice && !document.getElementById('lattice-line').value) {
+    return showError('Select an Elegant beamline before parsing the request.');
+  }
   if (!prompt && !lattice && !beam) return;
   state.lastPrompt = prompt;
   clearError();
@@ -1252,11 +1280,7 @@ async function startRun() {
   setPromptLocked(true);
   stepRunning('step-prompt');
 
-  const body = { prompt };
-  if (lattice) body.lattice_file_path = lattice;
-  if (beam) body.beam_file_path = beam;
-  const vocs = collectVocsOverride();
-  if (vocs) body.vocs = vocs;
+  const body = startRequestBody(prompt);
 
   try {
     const res = await fetch('/api/start', {
@@ -1281,6 +1305,8 @@ async function startRun() {
 // server-returned path in state.uploaded{Lattice,Beam}Path; startRun
 // threads those paths into the StartRequest so the backend hits the
 // same fast-path code the CLI/API tests exercise.
+let pendingUploads = 0;
+
 async function uploadFile(kind, file) {
   const form = new FormData();
   form.append('file', file);
@@ -1289,7 +1315,7 @@ async function uploadFile(kind, file) {
     body: form,
   });
   if (!res.ok) throw new Error(await res.text());
-  return (await res.json()).path;
+  return res.json();
 }
 
 function wireUploadInput(kind, inputId, statusId, clearId, stateKey) {
@@ -1300,22 +1326,39 @@ function wireUploadInput(kind, inputId, statusId, clearId, stateKey) {
   input.addEventListener('change', async () => {
     const file = input.files?.[0];
     if (!file) return;
+    pendingUploads++;
+    input.disabled = true;
     status.textContent = `uploading ${file.name}…`;
     status.hidden = false;
     clear.hidden = true;
     try {
-      const path = await uploadFile(kind, file);
-      state[stateKey] = path;
+      const upload = await uploadFile(kind, file);
+      state[stateKey] = upload.path;
+      if (kind === 'lattice') {
+        const select = document.getElementById('lattice-line');
+        select.replaceChildren(new Option('Select a line…', ''));
+        for (const line of upload.lines) {
+          const option = new Option(line, line);
+          select.add(option);
+          if (line.toUpperCase() === upload.default_line?.toUpperCase()) option.selected = true;
+        }
+        document.getElementById('line-picker').hidden = false;
+      }
       status.textContent = `✓ ${file.name}`;
       clear.hidden = false;
       renderFastPathPreview();
     } catch (e) {
       state[stateKey] = null;
+      if (kind === 'lattice') document.getElementById('line-picker').hidden = true;
       status.textContent = `✗ upload failed: ${e.message || 'unknown error'}`;
       renderFastPathPreview();
+    } finally {
+      pendingUploads--;
+      input.disabled = false;
     }
   });
   clear.addEventListener('click', () => {
+    if (kind === 'lattice') document.getElementById('line-picker').hidden = true;
     state[stateKey] = null;
     input.value = '';
     status.hidden = true;
@@ -1416,7 +1459,7 @@ async function confirmRun() {
     const res = await fetch('/api/start', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ prompt: state.lastPrompt, requirements: collectEdits() }),
+      body: JSON.stringify({ ...startRequestBody(state.lastPrompt, state.runMeta), requirements: collectEdits() }),
     });
     if (!res.ok) {
       const body = await res.json().catch(() => ({}));
@@ -1472,6 +1515,7 @@ function resetUI() {
   state.lastRequirements = null;
   state.stages = {};
   state.stageOrder = [];
+  document.getElementById('line-picker').hidden = true;
   state.uploadedLatticePath = null;
   state.uploadedBeamPath = null;
   ['upload-lattice', 'upload-beam'].forEach(id => {
@@ -1538,7 +1582,7 @@ function connectSSE(runId) {
       : state.runMeta.mode;
     pushActivity({
       level: 'agent',
-      text: `Run started in ${modeLabel} mode. Backend: ${state.runMeta.primary_backend} → ${state.runMeta.verifier_backend}.`,
+      text: `Run started in ${modeLabel} mode. Backend: ${backendLabel(state.runMeta)}.`,
     });
   });
 
@@ -1621,6 +1665,15 @@ function connectSSE(runId) {
       text: `Parsed requirements: "${goal}${reqs && reqs.goal && reqs.goal.length > 80 ? '…' : ''}".`,
       sectionId: 'sec-requirements',
     });
+  });
+
+  src.addEventListener('plan_redesigning', e => {
+    const { reason } = JSON.parse(e.data);
+    pushActivity({ level: 'warn', text: 'Planner is preparing a lattice redesign. Reason: ' + reason });
+  });
+  src.addEventListener('redesign_outcome', e => {
+    const { message, reason } = JSON.parse(e.data);
+    pushActivity({ level: 'warn', text: message + ' Reason: ' + reason, sectionId: 'sec-lattice' });
   });
 
   src.addEventListener('lattice', e => {
@@ -2126,6 +2179,26 @@ function renderRequirements(reqs) {
         <h4>Incoming beam <span class="req-incoming-tag">from file</span></h4>
         <p class="req-incoming-path"><code>${esc(incoming.path || '')}</code></p>
       </section>`;
+  } else if (incoming.kind === 'gaussian_profile') {
+    const field = (label, key) =>
+      `<dt>${label}</dt><dd>${num('incoming.' + key, incoming[key], true)}</dd>`;
+    incomingBlock = `
+      <section class="req-incoming">
+        <h4>Incoming beam <span class="req-incoming-tag">Gaussian profile</span></h4>
+        <p>Tracking assumes an uncoupled waist. Supply RMS divergences for the angular distribution.</p>
+        <dl>
+          <dt>Particle</dt><dd>${sel('incoming.particle', incoming.particle || '', ['', 'electron', 'positron', 'proton'])}</dd>
+          ${field('Kinetic energy (eV)', 'energy_eV')}
+          ${incoming.rms_radius_m != null
+            ? field('RMS radius (m), √⟨x² + y²⟩', 'rms_radius_m')
+            : field('RMS x (m)', 'sigma_x_m') + field('RMS y (m)', 'sigma_y_m')}
+          ${field('RMS x′ (rad)', 'sigma_xp_rad')}
+          ${field('RMS y′ (rad)', 'sigma_yp_rad')}
+          ${field('RMS bunch length cσₜ (m)', 'bunch_length_m')}
+          ${field('Relative energy spread (default 0)', 'energy_spread')}
+          ${field('Bunch charge (C)', 'bunch_charge_C')}
+        </dl>
+      </section>`;
   } else if (incoming.kind === 'periodic') {
     incomingBlock = `
       <section class="req-incoming req-incoming-periodic">
@@ -2173,9 +2246,11 @@ function renderRequirements(reqs) {
       <div class="req-chip-grid">
         ${chipRow(objectives, 'Objectives', 'No structured objectives — the AI will minimize final β by default.')}
         ${chipRow(constraints, 'Constraints', 'No structural constraints declared.')}
+        ${reqs.tunable_element_kinds?.length ? chipRow(reqs.tunable_element_kinds, 'Requested tuning kinds', '') : ''}
         ${chipRow(availableElements, 'Available elements', 'No inventory declared — the AI can pick any element.')}
       </div>
     </div>
+    <p class="req-incoming-note">Optimization backend: <strong>${incoming.kind === 'periodic' ? 'Elegant (matched periodic optics)' : 'Cheetah (particle tracking)'}</strong></p>
     ${incomingBlock}
     <div class="req-notes">
       ${notesBox('notes.beam', notes.beam, 'Beam notes', 'Anything about the incoming beam that did not fit above — source, jitter, halo, etc.')}
@@ -2212,6 +2287,7 @@ const ELEMENT_CLASS = {
   dipole: 'lat-dipole',
   solenoid: 'lat-solenoid',
   cavity: 'lat-cavity',
+  transverse_deflecting_cavity: 'lat-cavity',
   hcor: 'lat-corrector',
   vcor: 'lat-corrector',
   monitor: 'lat-monitor',
@@ -2220,7 +2296,7 @@ const ELEMENT_CLASS = {
 
 const ELEMENT_LABEL = {
   drift: 'Drift', quadrupole: 'Quad', sextupole: 'Sext', octupole: 'Oct',
-  dipole: 'Dipole', solenoid: 'Solenoid', cavity: 'Cavity',
+  dipole: 'Dipole', solenoid: 'Solenoid', cavity: 'Cavity', transverse_deflecting_cavity: 'Transverse deflecting cavity',
   hcor: 'H-cor', vcor: 'V-cor', monitor: 'BPM', marker: 'Marker',
 };
 
@@ -2279,6 +2355,7 @@ function elementKeyParam(el) {
         k ? `k = ${k} m⁻¹`   : null,
       );
     }
+    case 'transverse_deflecting_cavity':
     case 'cavity':     return `${(el.voltage_V / 1e6).toFixed(2)} MV @ ${(el.frequency_Hz / 1e6).toFixed(1)} MHz`;
     case 'hcor':
     case 'vcor': {

@@ -61,6 +61,16 @@ def _write_beam_pickle(tmp_path):
     return path
 
 
+def _preview_then_confirm(run, loop):
+    preview = Run(run_id=run.run_id + "-preview", loop=loop, prompt=run.prompt)
+    preview.lattice_file_path = run.lattice_file_path
+    preview.beam_file_path = run.beam_file_path
+    _run_pipeline(preview, prefilled=None)
+    assert preview.parsed_requirements is not None
+    _run_pipeline(run, prefilled=preview.parsed_requirements)
+    return preview
+
+
 def test_full_fast_path_never_calls_llm_and_produces_tuned_lattice(
     tmp_path, monkeypatch
 ):
@@ -86,14 +96,14 @@ def test_full_fast_path_never_calls_llm_and_produces_tuned_lattice(
 
     loop = asyncio.new_event_loop()
     threading.Thread(target=loop.run_forever, daemon=True).start()
-    run = Run(run_id="r-fastpath", loop=loop, prompt="please optimize my design")
+    run = Run(run_id="r-fastpath", loop=loop, prompt="match beta_x = 3.0 m")
     run.lattice_file_path = str(lte)
     run.beam_file_path = str(beam)
     # Preset budget so _budget_step doesn't block waiting for user input.
     run.budget_value = 6
     run.budget_event.set()
 
-    _run_pipeline(run, prefilled=None)
+    preview = _preview_then_confirm(run, loop)
 
     # Beam ingested → confirmed_requirements populated from the pickle.
     assert run.confirmed_requirements is not None
@@ -138,13 +148,13 @@ def test_full_fast_path_never_calls_llm_and_produces_tuned_lattice(
     #   * planner is skipped because lattice_file_path supplies the lattice.
     step_events = [
         e["data"]
-        for e in run._history
+        for e in preview._history + run._history
         if e.get("event") == "step"
         and e["data"].get("step") in {"step-parser", "step-planner"}
     ]
     parser_statuses = [d["status"] for d in step_events if d["step"] == "step-parser"]
     planner_statuses = [d["status"] for d in step_events if d["step"] == "step-planner"]
-    assert parser_statuses == ["running", "done"]
+    assert parser_statuses == ["running", "done", "skipped"]
     assert planner_statuses == ["skipped"]
     parser_done_evt = next(
         d for d in step_events if d["step"] == "step-parser" and d["status"] == "done"
@@ -180,7 +190,7 @@ def test_fast_path_with_vocs_override_uses_declared_variables_only(
 
     loop = asyncio.new_event_loop()
     threading.Thread(target=loop.run_forever, daemon=True).start()
-    run = Run(run_id="r-vocs", loop=loop, prompt="please optimize my design")
+    run = Run(run_id="r-vocs", loop=loop, prompt="match beta_x = 3.0 m")
     run.lattice_file_path = str(lte)
     run.beam_file_path = str(beam)
     run.budget_value = 6
@@ -191,7 +201,7 @@ def test_fast_path_with_vocs_override_uses_declared_variables_only(
     }
     run.user_objectives = ["match beta_x = 3.0 m and beta_y = 3.0 m"]
 
-    _run_pipeline(run, prefilled=None)
+    _preview_then_confirm(run, loop)
 
     assert run.optimization_problem is not None
     variables = run.optimization_problem.variables
@@ -251,13 +261,13 @@ def test_fast_path_objective_program_source_is_actual_bo_residual(
     run.budget_event.set()
     run.user_objectives = ["match beta_x = 3.0 m"]
 
-    _run_pipeline(run, prefilled=None)
+    _preview_then_confirm(run, loop)
 
     # The persisted artifact must have landed alongside the other run files.
     artifact = tmp_path / "r-prog" / "objective_program.json"
     assert artifact.exists(), "objective_program.json must be persisted per run"
     payload = _json.loads(artifact.read_text())
-    assert payload["name"] in {"regex_fallback", "llm_generated"}
+    assert payload["name"] in {"template_library", "llm_generated"}
     assert "def objective(sim_output)" in payload["source"], payload["source"]
 
     # Compile the SAVED source and run it on the tuned simulation output.
@@ -341,7 +351,6 @@ def test_full_periodic_pipeline_routes_to_elegant_and_populates_ring_scalars(
     cooperate for the assertions below to pass.
     """
     from agentic_accelerator_design.models import (
-        BeamDescription,
         NotesBundle,
         ParsedRequirements,
         PeriodicSolution,
@@ -420,3 +429,170 @@ def test_full_periodic_pipeline_routes_to_elegant_and_populates_ring_scalars(
     payload = report_events[0]["data"]
     assert payload["deterministic"] is True
     assert payload["report"].strip()
+
+
+@pytest.mark.parametrize("redesign", [False, True], ids=["original", "redesigned"])
+def test_confirmed_dashboard_run_scores_native_bunch_length(
+    tmp_path, monkeypatch, redesign
+):
+    """Exercise the two HTTP requests used by the dashboard and replay the result."""
+    import json
+
+    from fastapi.testclient import TestClient
+
+    from agentic_accelerator_design import objectives_transform
+    from agentic_accelerator_design.config import LLMRuntimeConfig
+    from agentic_accelerator_design.models import Drift, StageVerdict
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(server_module, "_runs_dir", tmp_path / "runs")
+    reason = "Try a longer exit drift."
+    verdicts = iter(["redesign_topology", "accept"])
+
+    def judge(**kwargs):
+        action = next(verdicts)
+        return StageVerdict(
+            feasible=action == "accept", reason=reason, confidence=1, next_action=action
+        )
+
+    def replan(run):
+        original = run.lattice_design
+        return original.model_copy(
+            update={
+                "name": "LONG_EXIT",
+                "elements": [
+                    *original.elements,
+                    Drift(name="EXIT_DRIFT", length_m=0.5),
+                ],
+            }
+        )
+
+    monkeypatch.setattr(
+        server_module, "judge_stage_result", judge if redesign else None
+    )
+    if redesign:
+        monkeypatch.setattr(server_module, "max_plan_redesigns", lambda config: 1)
+        monkeypatch.setattr(server_module, "_replan_after_redesign_request", replan)
+    monkeypatch.setenv("AAD_RUN_MODE", "test")
+    config = LLMRuntimeConfig(
+        model="test",
+        provider="openai",
+        api_key="unused",
+        api_base="https://invalid.example",
+    )
+    monkeypatch.setattr(server_module, "resolve_report_llm_config", lambda: config)
+
+    def offline_parser(*args, **kwargs):
+        raise RuntimeError("Use the file-based requirements summary")
+
+    monkeypatch.setattr(server_module, "parse_requirements", offline_parser)
+    source = (
+        '"""Minimize exit rms bunch length in metres."""\n'
+        "def objective(sim_output):\n"
+        "    losses = {}\n"
+        '    losses["bunch_length_m"] = sim_output.per_element_full[-1].sigma_tau_m\n'
+        "    return losses\n"
+    )
+    calls = []
+
+    def completion(**kwargs):
+        calls.append(kwargs)
+        return {"choices": [{"message": {"content": source}}]}
+
+    monkeypatch.setattr(
+        objectives_transform, "_load_litellm_completion", lambda: completion
+    )
+    request = {
+        "prompt": "Minimize the exit rms bunch length",
+        "lattice_file_path": str(_write_lattice_file(tmp_path)),
+        "beam_file_path": str(_write_beam_pickle(tmp_path)),
+    }
+    with TestClient(server_module.app) as client:
+        preview = client.post("/api/start", json=request).json()["run_id"]
+        client.get("/api/events", params={"run_id": preview})
+        req = json.loads(
+            (tmp_path / "runs" / preview / "requirements.json").read_text()
+        )
+        run_id = client.post(
+            "/api/start", json={**request, "requirements": req}
+        ).json()["run_id"]
+        client.post(
+            "/api/set_budget", json={"run_id": run_id, "budget": 4}
+        ).raise_for_status()
+        events = client.get("/api/events", params={"run_id": run_id}).text
+        assert "event: error_msg" not in events, events[-4000:]
+        replay = client.get(f"/api/run/{run_id}").json()
+        assert client.post("/api/mode", json={"mode": "test"}).status_code == 200
+        from agentic_accelerator_design.run_config import clear_current_mode
+
+        clear_current_mode()
+
+    assert len(calls) == 1
+    root = tmp_path / "runs" / run_id
+    stage = root / "stages" / "stage-1"
+    saved = json.loads((stage / "objective_program.json").read_text())
+    assert saved["source"].strip() == source.strip()
+    assert saved["expected_keys"] == ["bunch_length_m"]
+    opt = json.loads((root / "optimization.json").read_text())
+    report = json.loads((root / "report.json").read_text())
+    (metric,) = report["stage_reports"][0]["metrics"]
+    assert metric["name"] == "bunch_length_m"
+    assert metric["value"] == opt["best_losses"]["bunch_length_m"]
+    stage_result = json.loads((stage / "result.json").read_text())
+    assert metric["value"] == pytest.approx(
+        stage_result["exit_observables"]["sigma_tau_m"]
+    )
+    assert metric["value"] > 0
+    assert replay["stage_ids"] == ["stage-1"]
+    if redesign:
+        (change,) = replay["artifacts"]["redesigns"]
+        assert change["status"] == "applied"
+        assert change["reason"] == reason
+        assert change["replacement"]["elements"][-1]["name"] == "EXIT_DRIFT"
+        event_data = events.split("event: redesign_outcome\ndata: ", 1)[1].splitlines()[
+            0
+        ]
+        assert json.loads(event_data)["message"] == change["message"]
+        assert report["name"] == "Redesigned line LONG_EXIT"
+        assert reason in report["report"]
+        assert "LONG_EXIT" not in (tmp_path / "user.lte").read_text()
+        assert stage_result["tuned_lattice"]["elements"][-1]["name"] == "EXIT_DRIFT"
+    assert "bunch_length_m" in (root / "report.md").read_text()
+
+
+def test_tracking_preserves_distinct_profiles_with_equal_moments(tmp_path):
+    import cheetah
+    import torch
+
+    from agentic_accelerator_design.ingest import read_beam_file
+    from agentic_accelerator_design.models import Drift, LatticeDesign
+    from agentic_accelerator_design.simulation import simulate_design_full
+
+    path = _write_beam_pickle(tmp_path)
+    original = read_beam_file(path)
+    lattice = LatticeDesign(name="drift", elements=[Drift(name="D", length_m=0.25)])
+    reference_drift = cheetah.Drift(
+        length=torch.tensor(0.25, dtype=original.particles.dtype)
+    )
+    covariances = []
+    profiles = []
+    for pattern in ([-1.0, -1.0, 1.0, 1.0], [-(2**0.5), 0.0, 0.0, 2**0.5]):
+        beam = original.clone()
+        beam.particles[:] = original.particles[::4].repeat_interleave(4, dim=0)
+        tau = torch.tensor(pattern).repeat(beam.num_particles // 4) * 1e-3
+        beam.particles[:, 4] = tau
+        covariances.append(torch.cov(beam.particles[:, :6].double().T))
+        expected = reference_drift.track(beam)
+        with path.open("wb") as stream:
+            pickle.dump(beam, stream)
+        run = Run("beam", asyncio.new_event_loop(), "")
+        run.beam_file_path = str(path)
+        summary, _ = server_module._load_beam_file_context(run)
+        run._loop.close()
+        output = simulate_design_full(summary, lattice, num_particles=32)
+        assert output.result.status == "ok"
+        torch.testing.assert_close(output.outgoing_beam.particles, expected.particles)
+        assert not torch.equal(expected.particles[:, 0], beam.particles[:, 0])
+        profiles.append(output.per_element_full[-1].sigma_tau_m)
+    torch.testing.assert_close(covariances[0], covariances[1], rtol=1e-6, atol=1e-17)
+    assert profiles[0] == pytest.approx(profiles[1])

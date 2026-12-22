@@ -351,8 +351,8 @@ class ObjectiveProgram:
     statements produce. Populated at construction time (regex path emits them
     inline; LLM path uses :func:`extract_program_expected_keys` on the source).
     ``None`` when extraction failed (dynamic keys, unparseable source, no
-    literal dict returns) — callers fall back to the legacy typed-classes-
-    drive-BO path in that case. When non-empty, this is the AUTHORITATIVE
+    literal dict returns). In that case the optimizer discovers the names from
+    the program output on the actual starting lattice. When non-empty, this is the AUTHORITATIVE
     source of truth for ``problem.objectives.keys()`` — the LLM's Python
     output IS what BO scores against, not a closed pre-registered vocabulary.
     Finishes the M2 consumer swap the module docstring anticipated: BO no
@@ -416,9 +416,8 @@ def extract_program_expected_keys(source: str) -> list[str] | None:
         if not isinstance(node, ast.Return) or node.value is None:
             continue
         if not isinstance(node.value, ast.Dict):
-            # Non-dict return (None sentinel, expression returning a
-            # dict-typed value we can't inspect statically); skip — the
-            # other returns might still be literal-dict.
+            if not (isinstance(node.value, ast.Constant) and node.value.value is None):
+                incomplete = True
             continue
         for k in node.value.keys:
             if k is None:
@@ -437,12 +436,7 @@ def extract_program_expected_keys(source: str) -> list[str] | None:
         # sentinels only, or every return dict was dynamic.
         return None
     if incomplete:
-        # Some keys were discoverable but others were dynamic — the static
-        # set is a subset of the real one. Callers that need completeness
-        # (coverage checks) should treat this as "unknown"; but for driving
-        # problem.objectives, a subset is usable — we return what we have
-        # and let the runtime tier widen it if it fires.
-        pass
+        return None
     return keys_ordered
 
 
@@ -667,6 +661,8 @@ _PROGRAM_SYSTEM_PROMPT = (
     "(zero when satisfied, positive penalty otherwise)\n"
     "  - Multiple independent objectives → multiple dict keys; MOBO Pareto-optimizes them.\n"
     "\n"
+    "Transport lines use Cheetah. Matched periodic optics use Elegant. For transmission, "
+    "read the actual survival counts. If a required measurement is unavailable return None.\n"
     "sim_output fields you can read:\n"
     "  sim_output.result.status: 'ok' | 'failed'\n"
     "  sim_output.result.outgoing: TwissPoint at exit with fields:\n"
@@ -684,12 +680,15 @@ _PROGRAM_SYSTEM_PROMPT = (
     "is also available: list[CheetahPerElement] with the widened fields:\n"
     "    s_m, name, kind  (per-element identifiers; name/kind are None for the "
     "entrance entry)\n"
-    "    sigma_tau_m  (bunch length)\n"
+    "    sigma_tau_m  (rms bunch length in metres)\n"
     "    sigma_p  (relative momentum spread)\n"
     "    mu_x_m, mu_y_m  (trajectory centroid position)\n"
     "    emittance_x_normalized_m_rad, emittance_y_normalized_m_rad\n"
-    "    num_particles_alive\n"
+    "    num_particles_alive, r16_m (linear screen response dx/d(delta p/p) to entrance momentum).\n"
+    "    Use r16_m for optical dispersion even for a monoenergetic input. Sample dispersion_x_m "
+    "is ill-conditioned when the entrance momentum spread is negligible.\n"
     "    (plus every TwissPoint field)\n"
+    "  sim_output.outgoing_beam is the tracked Cheetah ParticleBeam.\n"
     "\n"
     "If sim_output is an ElegantOutput (backend='elegant'), sim_output.per_element_full "
     "is available: list[ElegantPerElement] with the widened fields:\n"
@@ -705,6 +704,7 @@ _PROGRAM_SYSTEM_PROMPT = (
     "is None: return None`. Row i / column j is Elegant's R_{i+1}{j+1}, so R_16 is "
     "matrix_R_cumulative[0][5] and R_56 is matrix_R_cumulative[4][5].)\n"
     "    (plus every TwissPoint field)\n"
+    "  sim_output.outgoing_beam is the tracked Cheetah ParticleBeam.\n"
     "  For per-element lookups by name, iterate sim_output.per_element_full and "
     "match on .name (case-insensitive prefix works because of the _1 suffix).\n"
     "  Momentum resolution at a spectrometer screen (the canonical Elegant-side "

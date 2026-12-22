@@ -28,17 +28,11 @@ from agentic_accelerator_design.models import (
     TwissPlane,
     TwissPoint,
 )
-from agentic_accelerator_design.objectives_transform import (
-    ChromaticityMatch,
-    MinimizeFinalBeta,
-    TwissMatch,
-)
 from agentic_accelerator_design.orchestrator import (
-    _variables_for_objective,
     derive_stage_plan,
     run_stage_plan,
 )
-
+from agentic_accelerator_design.simulation_backends.output import SimulationOutput
 
 def _beam() -> BeamInput:
     return BeamInput(
@@ -145,50 +139,11 @@ def _stub_opt(best_params: dict[str, float]) -> OptimizationResult:
 # ---------------------------------------------------------------------------
 
 
-def test_variables_for_objective_returns_only_quadrupole_vars_for_twiss_match():
-    lattice = _mixed_lattice()
-    vars_ = _variables_for_objective(lattice, TwissMatch(beta_x_m=3.0))
-    assert vars_ == ["QF.k1_1_per_m2", "QD.k1_1_per_m2"]
-
-
-def test_variables_for_objective_returns_only_sextupole_vars_for_chromaticity_match():
-    lattice = _mixed_lattice()
-    vars_ = _variables_for_objective(lattice, ChromaticityMatch(chromaticity_x=0.0))
-    assert vars_ == ["SF.k2_1_per_m3"]
-
-
-def test_variables_for_objective_returns_quadrupoles_for_minimize_final_beta():
-    lattice = _mixed_lattice()
-    vars_ = _variables_for_objective(lattice, MinimizeFinalBeta())
-    assert vars_ == ["QF.k1_1_per_m2", "QD.k1_1_per_m2"]
-
-
-def test_derive_stage_plan_with_lattice_populates_variables_include_per_kind():
-    """Two objectives (Twiss + chromaticity) → two stages, each with its
-    own include set narrowed to the natural element kind."""
-    typed = [TwissMatch(beta_x_m=3.0), ChromaticityMatch(chromaticity_x=0.0)]
-    plan = derive_stage_plan(_reqs(), typed, lattice=_mixed_lattice())
-    assert plan is not None
-    assert plan.stages[0].variables_include == [
-        "QF.k1_1_per_m2",
-        "QD.k1_1_per_m2",
-    ]
-    assert plan.stages[1].variables_include == ["SF.k2_1_per_m3"]
-
-
-def test_derive_stage_plan_without_lattice_leaves_variables_include_empty():
-    """Back-compat: callers that don't pass lattice (e.g. pre-commit-6
-    tests) get the pre-commit-6 shape — empty includes, meaning the stage
-    tunes every derived variable."""
-    typed = [TwissMatch(beta_x_m=3.0), ChromaticityMatch(chromaticity_x=0.0)]
-    plan = derive_stage_plan(_reqs(), typed, lattice=None)
-    assert plan.stages[0].variables_include == []
-    assert plan.stages[1].variables_include == []
-
-
-# ---------------------------------------------------------------------------
-# run_stage_plan: frozen memory across stages
-# ---------------------------------------------------------------------------
+def test_automatic_stages_keep_all_available_variables():
+    objectives = ["match beta_x = 3 m", "", "minimize exit spot size"]
+    plan = derive_stage_plan(_reqs(), objectives, lattice=_mixed_lattice())
+    assert [stage.objectives for stage in plan.stages] == [[0], [2]]
+    assert all(stage.variables_include == [] for stage in plan.stages)
 
 
 def test_run_stage_plan_freezes_stage_1_best_params_into_stage_2_starting_lattice(
@@ -212,20 +167,24 @@ def test_run_stage_plan_freezes_stage_1_best_params_into_stage_2_starting_lattic
         return _stub_opt({"SF.k2_1_per_m3": 250.0})
 
     monkeypatch.setattr(orch_module, "run_optimization", _fake_run_opt)
-    monkeypatch.setattr(orch_module, "simulate_design", _stub_sim)
+    monkeypatch.setattr(
+        orch_module,
+        "simulate_design_full",
+        lambda *a, **kw: SimulationOutput(_stub_sim(*a, **kw)),
+    )
 
-    typed = [TwissMatch(beta_x_m=3.0), ChromaticityMatch(chromaticity_x=0.0)]
+    typed = ["match beta_x = 3 m", "match beta_y = 4 m"]
     plan = derive_stage_plan(_reqs(), typed, lattice=_mixed_lattice())
     results = run_stage_plan(plan, _mixed_lattice(), _reqs(), typed)
 
     assert [r.status for r in results] == ["ok", "ok"]
-    # Stage 1 saw quadrupole variables only (include filter).
+    # Both automatic stages can tune every knob.
     assert sorted(captured[0]["variables"]) == [
         "QD.k1_1_per_m2",
         "QF.k1_1_per_m2",
+        "SF.k2_1_per_m3",
     ]
-    # Stage 2 saw sextupole variables only. QF/QD are frozen (excluded).
-    assert captured[1]["variables"] == ["SF.k2_1_per_m3"]
+    assert sorted(captured[1]["variables"]) == sorted(captured[0]["variables"])
     # And stage 2's starting lattice carries stage 1's tuned QF/QD.
     stage2_lattice = captured[1]["lattice"]
     qf = next(el for el in stage2_lattice.elements if el.name == "QF")
@@ -251,7 +210,11 @@ def test_run_stage_plan_frozen_dict_accumulates_across_multiple_stages(monkeypat
         return _stub_opt({"QD.k1_1_per_m2": -1.5})
 
     monkeypatch.setattr(orch_module, "run_optimization", _fake_run_opt)
-    monkeypatch.setattr(orch_module, "simulate_design", _stub_sim)
+    monkeypatch.setattr(
+        orch_module,
+        "simulate_design_full",
+        lambda *a, **kw: SimulationOutput(_stub_sim(*a, **kw)),
+    )
 
     # Hand-craft a plan where each stage's include isolates one variable
     # so we can watch frozen grow.
@@ -275,9 +238,9 @@ def test_run_stage_plan_frozen_dict_accumulates_across_multiple_stages(monkeypat
         ]
     )
     typed = [
-        TwissMatch(beta_x_m=3.0),
-        ChromaticityMatch(chromaticity_x=0.0),
-        MinimizeFinalBeta(),
+        "match beta_x = 3 m",
+        "match beta_y = 4 m",
+        "match alpha_x = 0",
     ]
     results = run_stage_plan(plan, _mixed_lattice(), _reqs(), typed)
 
@@ -306,7 +269,11 @@ def test_run_stage_plan_frozen_memory_survives_stage_reset_via_starting_lattice_
         )
 
     monkeypatch.setattr(orch_module, "run_optimization", _fake_run_opt)
-    monkeypatch.setattr(orch_module, "simulate_design", _stub_sim)
+    monkeypatch.setattr(
+        orch_module,
+        "simulate_design_full",
+        lambda *a, **kw: SimulationOutput(_stub_sim(*a, **kw)),
+    )
 
     from agentic_accelerator_design.models import StagePlan, StageSpec
 
@@ -321,7 +288,7 @@ def test_run_stage_plan_frozen_memory_survives_stage_reset_via_starting_lattice_
             ),
         ]
     )
-    typed = [TwissMatch(beta_x_m=3.0), ChromaticityMatch(chromaticity_x=0.0)]
+    typed = ["match beta_x = 3 m", "match beta_y = 4 m"]
     results = run_stage_plan(plan, _mixed_lattice(), _reqs(), typed)
 
     assert [r.status for r in results] == ["ok", "ok"]
@@ -342,11 +309,8 @@ def test_derive_stage_plan_single_objective_still_produces_one_stage():
     single-typed-objective input, and that stage's include narrows to
     quadrupoles (a proper subset for the mixed lattice; identical for a
     quad-only lattice)."""
-    typed = [MinimizeFinalBeta()]
+    typed = ["match alpha_x = 0"]
     plan = derive_stage_plan(_reqs(), typed, lattice=_mixed_lattice())
     assert plan is not None
     assert len(plan.stages) == 1
-    assert plan.stages[0].variables_include == [
-        "QF.k1_1_per_m2",
-        "QD.k1_1_per_m2",
-    ]
+    assert plan.stages[0].variables_include == []

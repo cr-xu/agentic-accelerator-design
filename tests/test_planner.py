@@ -460,34 +460,25 @@ def test_retry_prompt_cross_attempt_diff_renders_na_for_missing_values():
 # ---------------------------------------------------------------------------
 
 
-def test_system_prompt_documents_physics_informed_topology_patterns():
-    """The system prompt must teach the LLM the load-bearing physics patterns
-    so it can pick a topology that actually reaches the objectives instead of
-    producing something and letting BO fail. Each of these is called out
-    explicitly in plan/LongTermDesign.md as a required design capability."""
-    from agentic_accelerator_design.planner import _SYSTEM_PROMPT
+def test_transport_observable_does_not_force_topology_retry():
+    req = _requirements().model_copy(
+        update={
+            "goal": "Measure R56",
+            "constraints": [],
+            "notes": NotesBundle(),
+            "available_elements": [],
+        }
+    )
+    calls = []
 
-    # Section header — the physics-informed topology block exists.
-    assert "PHYSICS-INFORMED TOPOLOGY" in _SYSTEM_PROMPT
+    def propose(**kwargs):
+        calls.append(kwargs)
+        return {"choices": [{"message": {"content": json.dumps(_valid_design())}}]}
 
-    # Each named physics pattern must appear so the LLM can reason about
-    # which one applies to a given goal.
-    for pattern in (
-        "DISPERSION GENERATION",
-        "CHICANE",
-        "ACHROMAT",
-        "MATCHED CELL",
-        "FODO",
-        "DAMPING PARTITIONS",
-    ):
-        assert pattern in _SYSTEM_PROMPT, f"missing physics pattern: {pattern}"
-
-    # The dispersion rule must connect "needs dispersion" → "needs a dipole",
-    # since chromaticity / R_16 / R_56 objectives are all downstream of that
-    # single implication and the LLM otherwise emits sextupoles with nowhere
-    # to work.
-    assert "downstream of a" in _SYSTEM_PROMPT
-    assert "Dipole" in _SYSTEM_PROMPT
+    design, violations = design_lattice_with_constraint_retry(req, CONFIG, propose)
+    assert violations == []
+    assert len(calls) == 1
+    assert all(el.kind != "dipole" for el in design.elements)
 
 
 def _periodic_requirements() -> ParsedRequirements:
@@ -717,13 +708,31 @@ def test_extract_lattice_constraints_picks_up_exact_count_phrasings():
     }
     assert extract_lattice_constraints("3 dipoles arranged as a chicane.") == {
         "exact_counts": {"dipole": 3},
-        "min_counts": {"dipole": 4},
     }
     assert extract_lattice_constraints(
         "EXACTLY 4 quads with thin drifts between them."
     ) == {
         "exact_counts": {"quadrupole": 4},
     }
+
+
+def test_explicit_count_ranges_allow_interior_counts():
+    constraints = derive_lattice_constraints(
+        _basic_reqs(
+            constraints=["at least one quadrupole", "at most three quadrupoles"]
+        )
+    )
+    assert constraints == {
+        "min_counts": {"quadrupole": 1},
+        "max_counts": {"quadrupole": 3},
+    }
+    assert not check_lattice_against_constraints(
+        _lattice_from_kinds("quadrupole", "quadrupole"), constraints
+    )
+    assert check_lattice_against_constraints(_lattice_from_kinds("drift"), constraints)
+    assert check_lattice_against_constraints(
+        _lattice_from_kinds(*["quadrupole"] * 4), constraints
+    )
 
 
 def test_extract_lattice_constraints_picks_up_forbidden_kinds():
@@ -803,9 +812,21 @@ def test_derive_lattice_constraints_normalizes_available_elements_to_kinds():
     """available_elements accepts loose kind names ('quads', 'bend') and
     canonicalizes them to the ``Element.kind`` discriminator values used by
     the checker."""
-    reqs = _basic_reqs(available_elements=["quadrupole", "drift", "bend"])
+    reqs = _basic_reqs(
+        available_elements=[
+            "quadrupole",
+            "drift",
+            "bend",
+            "transverse deflecting cavities",
+        ]
+    )
     out = derive_lattice_constraints(reqs)
-    assert out.get("allowed_kinds") == ["quadrupole", "drift", "dipole"]
+    assert out.get("allowed_kinds") == [
+        "quadrupole",
+        "drift",
+        "dipole",
+        "transverse_deflecting_cavity",
+    ]
 
 
 def test_derive_lattice_constraints_skips_unrecognized_available_elements():

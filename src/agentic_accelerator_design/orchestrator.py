@@ -65,22 +65,20 @@ from .models import (
     StageVerdict,
     VocsVariable,
     beam_for_pipeline,
-    resolved_beam,
 )
-from .objectives_templates import element_kind_for_objective
 from .objectives_transform import (
     ObjectiveProgram,
-    ObjectivesUnprocessable,
-    program_covers_problem,
     render_objective_program,
 )
 from .optimization import (
-    TUNABLE_FIELDS,
     apply_parameters,
     build_optimization_problem,
+    resolve_objective_keys,
     run_optimization,
+    score_confirmed_program,
+    validate_objective_sample,
 )
-from .simulation import DEFAULT_NUM_PARTICLES, simulate_design
+from .simulation import DEFAULT_NUM_PARTICLES, simulate_design_full
 from .simulation_backends.output import SimulationOutput
 
 logger = logging.getLogger(__name__)
@@ -104,69 +102,25 @@ def derive_stage_plan(
     objectives: list[str],
     lattice: LatticeDesign | None = None,
 ) -> StagePlan | None:
-    """One-stage-per-free-text-objective plan derivation.
-
-    Emits one :class:`StageSpec` per objective string in ``objectives``
-    (order preserved), chained so each stage starts from the prior stage's
-    tuned lattice.
-
-    When ``lattice`` is provided, each stage's ``variables_include`` is
-    populated from :func:`_variables_for_objective` — a Twiss/β objective
-    (``element_kind_for_objective(str) == "quadrupole"``) tunes quadrupole
-    knobs only, a chromaticity objective tunes sextupole knobs only.
-    Prose objectives that don't template-match get ``element_kind=None`` →
-    empty include list → the stage tunes every derived variable, letting
-    the LLM-authored objective program figure out how each knob affects
-    the target.
-
-    Returns ``None`` when ``objectives`` is empty; the caller should fall
-    back to the legacy single-optimization path.
-    """
-    del requirements  # unused today; the LLM planner in later steps will use it
-    scorable_objectives = [obj for obj in objectives if obj.strip()]
-    if not scorable_objectives:
-        return None
+    """Build one stage per nonempty objective. Stage indices refer to confirmed text."""
     stages: list[StageSpec] = []
-    for i, obj in enumerate(scorable_objectives):
-        stage_number = i + 1
-        include: list[str] = []
-        if lattice is not None:
-            include = _variables_for_objective(lattice, obj)
+    for i, obj in enumerate(objectives):
+        if not obj.strip():
+            continue
+        stage_number = len(stages) + 1
         stages.append(
             StageSpec(
                 id=f"stage-{stage_number}",
                 description=obj[:80],
                 objectives=[i],
-                variables_include=include,
                 starting_lattice_from=(
                     f"stage-{stage_number - 1}" if stage_number > 1 else None
                 ),
             )
         )
+    if not stages:
+        return None
     return StagePlan(derivation="one_per_objective", stages=stages)
-
-
-def _variables_for_objective(lattice: LatticeDesign, objective: str) -> list[str]:
-    """Return the variable names (``<element>.<field>``) an objective
-    naturally tunes, filtered to elements actually present on the lattice.
-
-    Uses :func:`element_kind_for_objective` — a chromaticity objective
-    returns sextupole knobs only, a Twiss/β objective returns quadrupole
-    knobs only. Returns ``[]`` for prose objectives that no template
-    matches; the stage then defaults to tuning every derived variable
-    (LLM-authored objective programs need broad access).
-    """
-    element_kind = element_kind_for_objective(objective)
-    if element_kind is None:
-        return []
-    tunable = TUNABLE_FIELDS.get(element_kind, ())
-    names: list[str] = []
-    for el in lattice.elements:
-        if el.kind != element_kind:
-            continue
-        for field in tunable:
-            names.append(f"{el.name}.{field.name}")
-    return names
 
 
 def _select_objectives_for_stage(
@@ -287,40 +241,71 @@ def run_stage_plan(
         # any string needs it, ObjectivesUnprocessable when it needs the LLM
         # but there is no runtime — the outer try/except turns that into a
         # stage_failed event with the untemplated strings surfaced.
-        stage_program = objective_program
-        if stage_objectives:
-            try:
+        try:
+            all_objectives = [obj for obj in objectives if obj.strip()]
+            if objective_program is not None and stage_objectives == all_objectives:
+                stage_program = objective_program
+            else:
                 stage_program = render_objective_program(
                     stage_objectives,
                     goal=requirements.goal,
                     config=runtime,
                     completion_client=completion_client,
                 )
-            except ObjectivesUnprocessable as exc:
-                logger.warning(
-                    "per-stage render for %s refused (%s); reusing whole-run "
-                    "objective_program",
-                    stage.id,
-                    exc,
+            stage_variables = user_variables
+            if user_variables and stage.starting_lattice_from is not None:
+                # Carry tuned values forward inside the same declared limits.
+                stage_variables = {
+                    name: decl.model_copy(update={"initial": None})
+                    for name, decl in user_variables.items()
+                }
+            sample = coverage_sample if index == 0 else None
+            seed_lattice = starting_lattice
+            initials = {
+                k: v.initial
+                for k, v in (stage_variables or {}).items()
+                if v.initial is not None
+                and k not in combined_exclude
+                and (not stage.variables_include or k in stage.variables_include)
+            }
+            if initials:
+                seed_lattice = apply_parameters(starting_lattice, initials)
+                sample = None
+            if sample is None:
+                sample = simulate_design_full(
+                    beam,
+                    seed_lattice,
+                    seed=seed,
+                    num_particles=num_particles,
+                    backend=backend,
+                    matched=matched,
+                    executor=executor,
                 )
-                stage_program = objective_program
-            except Exception as exc:
-                logger.warning(
-                    "per-stage render for %s failed (%s); reusing whole-run "
-                    "objective_program",
-                    stage.id,
-                    exc,
-                )
-                stage_program = objective_program
-
-        try:
+            resolve_objective_keys(
+                stage_program, sample, requirements, seed_lattice, seed
+            )
             problem = build_optimization_problem(
                 starting_lattice,
                 requirements,
-                user_variables=user_variables,
+                user_variables=stage_variables,
                 include_variables=stage.variables_include or None,
                 exclude_variables=combined_exclude or None,
                 objective_program=stage_program,
+            )
+            _emit(
+                "stage_program",
+                stage,
+                index,
+                {
+                    "program_name": stage_program.name,
+                    "program_rationale": stage_program.rationale,
+                    "program_source": stage_program.source,
+                    "expected_keys": stage_program.expected_keys,
+                    "expected_targets": stage_program.expected_targets,
+                },
+            )
+            validate_objective_sample(
+                stage_program, sample, problem, requirements, seed_lattice, seed
             )
         except Exception as exc:
             result = StageResult(stage_id=stage.id, status="failed", error=repr(exc))
@@ -337,72 +322,6 @@ def run_stage_plan(
             )
             _skip_remaining(plan.stages, index + 1, stage.id, results, memory, _emit)
             return results
-
-        # Runtime coverage check on the per-stage program — the AST
-        # extractor might have missed a branch (dynamic key construction)
-        # or the LLM might have declared keys it doesn't actually produce.
-        # A dry-run against the coverage sample catches both. When the
-        # program has no expected_keys OR coverage_sample is None (test /
-        # single-stage caller that didn't plumb it) we skip the check.
-        # When the check FAILS, we fall back to the deterministic
-        # regex-scoped-to-stage program AND rebuild the problem to match.
-        if (
-            stage_program is not None
-            and coverage_sample is not None
-            and stage_program.expected_keys
-        ):
-            expected_keys = set(problem.objectives.keys())
-            if not program_covers_problem(
-                stage_program, expected_keys, coverage_sample
-            ):
-                logger.warning(
-                    "per-stage program %r for %s doesn't cover VOCS keys "
-                    "%s at runtime; falling back to regex-scoped-to-stage",
-                    stage_program.name,
-                    stage.id,
-                    sorted(expected_keys),
-                )
-                # Fallback: render the stage's free text through the
-                # deterministic (LLM-free) path so BO gets a template-composed
-                # program whose keys match by construction. If the strings
-                # need an LLM this raises — we just keep the original
-                # (rejected) program rather than crashing the stage.
-                try:
-                    stage_program = render_objective_program(
-                        stage_objectives, goal=requirements.goal, config=None
-                    )
-                except ObjectivesUnprocessable:
-                    pass
-                # Rebuild problem with the fallback program's keys —
-                # otherwise BO would keep the LLM's rejected key set.
-                try:
-                    problem = build_optimization_problem(
-                        starting_lattice,
-                        requirements,
-                        user_variables=user_variables,
-                        include_variables=stage.variables_include or None,
-                        exclude_variables=combined_exclude or None,
-                        objective_program=stage_program,
-                    )
-                except Exception:
-                    # Extremely defensive — the problem was buildable a
-                    # moment ago with the LLM program; the regex fallback
-                    # is a superset of what worked. If this raises, keep
-                    # the old problem and let coverage-filtered evaluation
-                    # surface the mismatch.
-                    pass
-        _emit(
-            "stage_program",
-            stage,
-            index,
-            {
-                "program_name": stage_program.name if stage_program else None,
-                "program_rationale": (
-                    stage_program.rationale if stage_program else None
-                ),
-                "program_source": stage_program.source if stage_program else None,
-            },
-        )
 
         def _on_iter(iter_event: dict, *, sid=stage.id, sidx=index) -> None:
             _emit_iter = on_event
@@ -476,8 +395,14 @@ def run_stage_plan(
                 return results
 
             tuned_lattice = apply_parameters(starting_lattice, opt_result.best_params)
-            tuned_sim = simulate_design(
-                beam, tuned_lattice, seed=attempt_seed, num_particles=num_particles
+            tuned_output = simulate_design_full(
+                beam,
+                tuned_lattice,
+                seed=attempt_seed,
+                num_particles=num_particles,
+                backend=backend,
+                matched=matched,
+                executor=executor,
             )
             candidate = StageResult(
                 stage_id=stage.id,
@@ -485,8 +410,39 @@ def run_stage_plan(
                 problem=problem,
                 optimization_result=opt_result,
                 tuned_lattice=tuned_lattice,
-                simulation_result=tuned_sim,
+                simulation_result=tuned_output.result,
+                exit_observables=tuned_output.exit_observables(),
             )
+            if index == total - 1 and objective_program is not None:
+                candidate.confirmed_residuals = score_confirmed_program(
+                    objective_program,
+                    tuned_output,
+                    requirements,
+                    tuned_lattice,
+                    attempt_seed,
+                )
+            invalid_final = (
+                index == total - 1
+                and objective_program is not None
+                and candidate.confirmed_residuals is None
+            )
+            if tuned_output.result.status != "ok" or invalid_final:
+                candidate.status = "failed"
+                candidate.error = (
+                    tuned_output.result.error
+                    or "Confirmed objectives cannot be evaluated on the final lattice"
+                )
+                results.append(candidate)
+                _emit(
+                    "stage_failed",
+                    stage,
+                    index,
+                    {"result": _dump_stage_result(candidate), "error": candidate.error},
+                )
+                _skip_remaining(
+                    plan.stages, index + 1, stage.id, results, memory, _emit
+                )
+                return results
             # Step-5 judge annotates BEFORE the freeze/retry decision so
             # abort_plan can veto and retry_same_stage can loop without
             # moving the hook. Runtime=None (fast path) synthesizes a
@@ -613,7 +569,10 @@ def run_stage_plan(
             winner = candidate.model_copy(update={"prior_attempts": prior_attempts})
             results.append(winner)
             memory.completed_stages.append(winner)
-            for name, value in opt_result.best_params.items():
+            for name in stage.variables_include:
+                if name not in opt_result.best_params:
+                    continue
+                value = opt_result.best_params[name]
                 memory.frozen[name] = float(value)
                 memory.frozen_by_stage[name] = stage.id
             _emit(

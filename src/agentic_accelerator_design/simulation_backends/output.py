@@ -15,7 +15,9 @@ them, per the "don't overspecify" principle.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
+from typing import Any
 
 from ..models import SimulationResult
 
@@ -30,6 +32,21 @@ class SimulationOutput:
     """
 
     result: SimulationResult
+
+    def exit_observables(self) -> dict[str, float]:
+        """Finite scalar readings at the exit, in the backend's native units."""
+        points = getattr(self, "per_element_full", [])
+        readings = (
+            vars(points[-1]).copy() if points else self.result.outgoing.model_dump()
+        )
+        scalars = getattr(self, "twiss_scalars", None)
+        if scalars is not None:
+            readings.update(vars(scalars))
+        return {
+            key: value
+            for key, value in readings.items()
+            if isinstance(value, (int, float)) and math.isfinite(value)
+        }
 
 
 @dataclass
@@ -70,7 +87,9 @@ class CheetahPerElement:
     emittance_x_normalized_m_rad: float
     emittance_y_normalized_m_rad: float
     energy_eV: float
-    num_particles_alive: int
+    num_particles_alive: float
+    # Linear screen response to entrance fractional momentum deviation, at fixed x and x'.
+    r16_m: float | None = None
 
 
 @dataclass
@@ -85,6 +104,7 @@ class CheetahOutput(SimulationOutput):
     """
 
     per_element_full: list[CheetahPerElement] = field(default_factory=list)
+    outgoing_beam: Any = None
 
 
 @dataclass

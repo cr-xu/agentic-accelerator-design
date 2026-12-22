@@ -287,3 +287,32 @@ def test_resolved_beam_raises_for_unresolved_file_reference():
     req = ParsedRequirements(goal="x", incoming=BeamFileReference(path="/tmp/nope.h5"))
     with pytest.raises(RuntimeError, match="ingestion layer"):
         resolved_beam(req)
+
+
+def test_profile_only_preview_and_waist_resolution():
+    req = ParsedRequirements.model_validate(
+        {
+            "goal": "Measure at exit",
+            "incoming": {
+                "kind": "gaussian_profile",
+                "rms_radius_m": 1e-3,
+                "bunch_length_m": 299792458e-12,
+            },
+        }
+    )
+    assert "twiss_x" not in req.model_dump()["incoming"]
+    with pytest.raises(
+        ValueError, match="particle species.*kinetic energy.*divergence"
+    ):
+        resolved_beam(req)
+    req.incoming.particle = "electron"
+    req.incoming.energy_eV = 5e6
+    req.incoming.sigma_xp_rad = 1e-3
+    req.incoming.sigma_yp_rad = 2e-3
+    beam = resolved_beam(req)
+    assert beam.twiss_x.beta_m == pytest.approx(2**-0.5)
+    assert beam.twiss_y.beta_m == pytest.approx(0.5 * beam.twiss_x.beta_m)
+    assert beam.emittance_y_normalized_m_rad == pytest.approx(
+        2 * beam.emittance_x_normalized_m_rad
+    )
+    assert beam.bunch_length_m == req.incoming.bunch_length_m

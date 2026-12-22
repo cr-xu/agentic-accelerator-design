@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from typing import Any, Literal, NamedTuple
 
 from .models import (
@@ -16,6 +16,7 @@ from .models import (
     OptimizationResult,
     ParetoPoint,
     ParsedRequirements,
+    PeriodicSolution,
     SimulationResult,
     VocsVariable,
     resolved_beam,
@@ -42,6 +43,8 @@ class TunableField(NamedTuple):
     conjugate: str | None = None
 
 
+_RF_FIELDS = (TunableField("voltage_V"), TunableField("phase_rad"))
+
 TUNABLE_FIELDS: dict[str, tuple[TunableField, ...]] = {
     "quadrupole": (TunableField("k1_1_per_m2", conjugate="gradient_T_per_m"),),
     "sextupole": (TunableField("k2_1_per_m3", conjugate="gradient2_T_per_m2"),),
@@ -49,7 +52,8 @@ TUNABLE_FIELDS: dict[str, tuple[TunableField, ...]] = {
     "dipole": (TunableField("bend_angle_rad", conjugate="field_T"),),
     "hcor": (TunableField("angle_rad", conjugate="field_integral_T_m"),),
     "vcor": (TunableField("angle_rad", conjugate="field_integral_T_m"),),
-    "cavity": (TunableField("voltage_V"), TunableField("phase_rad")),
+    "cavity": _RF_FIELDS,
+    "transverse_deflecting_cavity": _RF_FIELDS,
 }
 
 
@@ -64,19 +68,19 @@ _SOLENOID_FIELD_T_CEILING = 2.0  # warm-bore solenoid
 _CORRECTOR_ANGLE_RAD_CEILING = 1.0e-3  # ±1 mrad steering
 
 
-def _magnetic_rigidity_T_m(beam: BeamInput) -> float:
+def _magnetic_rigidity_T_m(energy_eV: float) -> float:
     """Bρ = p/q ≈ E/c in the ultra-relativistic limit.
 
     This approximation is sufficient for the conservative default bounds.
     """
-    return float(beam.energy_eV) / _SPEED_OF_LIGHT_M_PER_S
+    return energy_eV / _SPEED_OF_LIGHT_M_PER_S
 
 
 def _physics_bounds(
-    field_name: str, kind: str, beam: BeamInput
+    field_name: str, kind: str, energy_eV: float
 ) -> tuple[float, float] | None:
     """Conservative tunable range from beam rigidity × nominal hardware limits; None when no defensible default exists for this (kind, field)."""
-    brho = _magnetic_rigidity_T_m(beam)
+    brho = _magnetic_rigidity_T_m(energy_eV)
     if brho <= 0:
         return None
     if kind == "quadrupole" and field_name == "k1_1_per_m2":
@@ -96,10 +100,12 @@ def _physics_bounds(
 
 
 def _variables_from_lattice(
-    lattice: LatticeDesign, beam: BeamInput
+    lattice: LatticeDesign, energy_eV: float, kinds: tuple[str, ...] = ()
 ) -> dict[str, DesignVariable]:
     variables: dict[str, DesignVariable] = {}
     for el in lattice.elements:
+        if kinds and el.kind not in kinds:
+            continue
         for field in TUNABLE_FIELDS.get(el.kind, ()):
             value = getattr(el, field.name, None)
             if value is None:
@@ -113,7 +119,7 @@ def _variables_from_lattice(
                     "planner",
                 )
             else:
-                physics = _physics_bounds(field.name, el.kind, beam)
+                physics = _physics_bounds(field.name, el.kind, energy_eV)
                 if physics is None:
                     continue
                 phys_lo, phys_hi = physics
@@ -170,15 +176,22 @@ def _variables_from_user_declaration(
                     f"element has no current value for {field_name!r}"
                 )
             initial = float(current)
-        # Widen if the seed sits outside the declared range — matches the
-        # planner-emitted policy above so a lattice with a strong prior
-        # value isn't rejected on the user's chosen bounds.
-        lower = min(float(decl.lower), initial)
-        upper = max(float(decl.upper), initial)
+        lower, upper = float(decl.lower), float(decl.upper)
+        if not lower <= initial <= upper:
+            raise ValueError(
+                f"Initial value {initial} for {name} is outside the declared bounds "
+                f"[{lower}, {upper}]; supply an initial value inside the interval"
+            )
         variables[name] = DesignVariable(
             initial=initial, lower=lower, upper=upper, bound_source="user"
         )
     return variables
+
+
+def _render_default_program(requirements: ParsedRequirements) -> ObjectiveProgram:
+    return render_objective_program(
+        requirements.objectives, goal=requirements.goal, config=None
+    )
 
 
 def build_optimization_problem(
@@ -206,11 +219,22 @@ def build_optimization_problem(
     dict — the multi-stage orchestrator uses these to tune only a stage's
     subset; both empty (default) means "tune everything derived".
     """
-    beam = resolved_beam(requirements)
+    source = requirements.incoming
+    energy_eV = (
+        source.energy_eV
+        if isinstance(source, PeriodicSolution)
+        else resolved_beam(requirements).energy_eV
+    )
     if user_variables:
         variables = _variables_from_user_declaration(lattice, user_variables)
     else:
-        variables = _variables_from_lattice(lattice, beam)
+        variables = _variables_from_lattice(
+            lattice, energy_eV, tuple(requirements.tunable_element_kinds)
+        )
+        if requirements.tunable_element_kinds and not variables:
+            raise ValueError(
+                f"No eligible tuning knobs for {requirements.tunable_element_kinds} in {lattice.name}."
+            )
     if include_variables is not None:
         variables = {k: v for k, v in variables.items() if k in include_variables}
         if not variables:
@@ -231,14 +255,14 @@ def build_optimization_problem(
             "default. Add Quadrupole/Sextupole/Solenoid/Corrector elements, or "
             "emit *_min/_max on a Dipole or Cavity."
         )
-    if objective_program is None or not objective_program.expected_keys:
+    if objective_program is None:
         # Legacy caller path — synthesize a deterministic program from the
         # requirements' free-text objectives. Raises ObjectivesUnprocessable
         # if the input needs an LLM and none is available.
-        objective_program = render_objective_program(
-            list(requirements.objectives),
-            goal=requirements.goal,
-            config=None,
+        objective_program = _render_default_program(requirements)
+    if not objective_program.expected_keys:
+        raise ValueError(
+            f"Objective program {objective_program.name!r} needs named residual keys"
         )
     objectives = {name: "MINIMIZE" for name in objective_program.expected_keys}
     description = (
@@ -369,48 +393,110 @@ def evaluate_objectives(
     fn = _compiled_program_fn
     if fn is None:
         if objective_program is None:
-            objective_program = render_objective_program(
-                list(requirements.objectives),
-                goal=requirements.goal,
-                config=None,
-            )
+            objective_program = _render_default_program(requirements)
         fn = compile_objective_program(objective_program)
-    # Prefer the real backend output when available (Cheetah/Elegant
-    # subclass with per_element_full / matrix_R_cumulative / twiss_scalars)
-    # so programs can reach backend-native fields; otherwise wrap the
-    # flat SimulationResult in a bare SimulationOutput.
     wrapper = sim_output if sim_output is not None else SimulationOutput(result=result)
-    # Pre-compute chromaticity and stuff it on the wrapper when the
-    # problem asks for a ξ objective — the program's source has no way
-    # to run a three-energy re-track itself, so we do it once per iteration
-    # outside the sandbox and hand the result in via sim_output.chromaticity.
-    #
-    # Post-0.5 heuristic: recognize the canonical `chrom_x_match`/
-    # `chrom_y_match` keys AND any LLM-named residual whose key contains
-    # `chrom` or `xi` (case-insensitive). This unblocks LLM programs that
-    # name their chromaticity residual something like `chromaticity_penalty`
-    # or `xi_x_residual` — pre-0.5 those would silently miss the ξ
-    # attachment and every iteration would return None from the sandboxed
-    # program's `if chrom is None: return None` guard.
-    needs_chrom = (
-        _CHROM_X_OBJ in problem.objectives
-        or _CHROM_Y_OBJ in problem.objectives
-        or any(
-            "chrom" in name.lower() or "xi" in name.lower()
-            for name in problem.objectives
-        )
+    return _score_residuals(
+        fn, wrapper, problem.objectives.keys(), requirements, lattice, seed
+    )
+
+
+def _score_residuals(
+    fn: Callable,
+    output: SimulationOutput,
+    names: Collection[str] | None,
+    requirements: ParsedRequirements,
+    lattice: LatticeDesign | None,
+    seed: int,
+) -> dict[str, float] | None:
+    # The optional analysis is needed for programs that access the field,
+    # including getattr(output, "chromaticity") and legacy match programs.
+    code = getattr(fn, "__code__", None)
+    reads_chrom = code is not None and (
+        "chromaticity" in code.co_names or "chromaticity" in code.co_consts
+    )
+    needs_chrom = reads_chrom or bool(
+        {_CHROM_X_OBJ, _CHROM_Y_OBJ}.intersection(names or ())
     )
     if needs_chrom and lattice is not None:
         from .chromaticity import compute_chromaticity
 
-        wrapper.chromaticity = compute_chromaticity(requirements, lattice, seed=seed)
+        output.chromaticity = compute_chromaticity(requirements, lattice, seed=seed)
     else:
-        wrapper.chromaticity = None
-    program_losses = run_objective_program(fn, wrapper)
-    if program_losses is None:
+        output.chromaticity = None
+    program_losses = run_objective_program(fn, output)
+    if names is None or program_losses is None:
+        return program_losses
+    filtered = {k: v for k, v in program_losses.items() if k in names}
+    return filtered if filtered.keys() == set(names) else None
+
+
+def resolve_objective_keys(
+    program: ObjectiveProgram,
+    output: SimulationOutput | None,
+    requirements: ParsedRequirements,
+    lattice: LatticeDesign,
+    seed: int,
+) -> None:
+    """Discover dynamically constructed residuals on native seed output."""
+    if program.expected_keys:
+        return
+    if output is None or output.result.status != "ok":
+        raise ValueError(
+            "Objective key discovery requires a successful seed simulation."
+        )
+    losses = _score_residuals(
+        compile_objective_program(program), output, None, requirements, lattice, seed
+    )
+    if not losses:
+        raise ValueError(
+            f"Objective {program.name!r} returned no usable residuals on "
+            f"{type(output).__name__} at the starting lattice."
+        )
+    program.expected_keys = list(losses)
+
+
+def score_confirmed_program(
+    program: ObjectiveProgram,
+    output: SimulationOutput,
+    requirements: ParsedRequirements,
+    lattice: LatticeDesign,
+    seed: int,
+) -> dict[str, float] | None:
+    if output.result.status != "ok":
         return None
-    filtered = {k: v for k, v in program_losses.items() if k in problem.objectives}
-    return filtered if filtered else None
+    return _score_residuals(
+        compile_objective_program(program),
+        output,
+        program.expected_keys or [],
+        requirements,
+        lattice,
+        seed,
+    )
+
+
+def validate_objective_sample(
+    program: ObjectiveProgram,
+    output: SimulationOutput,
+    problem: OptimizationProblem,
+    requirements: ParsedRequirements,
+    lattice: LatticeDesign | None,
+    seed: int,
+) -> None:
+    losses = evaluate_objectives(
+        output.result,
+        problem,
+        requirements,
+        lattice=lattice,
+        seed=seed,
+        objective_program=program,
+        sim_output=output,
+    )
+    if losses is None:
+        raise ValueError(
+            f"Objective program {program.name!r} did not produce all finite residuals "
+            f"{list(problem.objectives)} on {type(output).__name__} at the starting lattice"
+        )
 
 
 def scalarize_objectives(losses: dict[str, float] | None) -> float:
@@ -507,9 +593,9 @@ def run_optimization(
     matched: bool = False,
     executor: object = None,
 ) -> OptimizationResult:
-    """`seed` is reused for every per-evaluation simulation so the particle realization is fixed across BO steps; otherwise sampling noise drowns the real signal in the BO surface. ``objective_program`` defines BO's loss surface via its ``objective(sim_output)`` callable; when omitted, the deterministic regex fallback is built once from ``requirements`` and reused for every iteration. The compiled callable is passed via ``_compiled_program_fn`` to :func:`evaluate_objectives` so each iteration reuses the same compiled function object. ``backend`` + ``matched`` are threaded to :func:`simulate_design_full` on every iteration — periodic runs pass ``backend="elegant", matched=True``; see ``plan/BackendChoice.md``."""
+    """`seed` is reused for every per-evaluation simulation so the particle realization is fixed across BO steps; otherwise sampling noise drowns the real signal in the BO surface. ``objective_program`` defines BO's loss surface via its ``objective(sim_output)`` callable; when omitted, the deterministic objective program is built once from ``requirements`` and reused for every iteration. The compiled callable is passed via ``_compiled_program_fn`` to :func:`evaluate_objectives` so each iteration reuses the same compiled function object. ``backend`` + ``matched`` are threaded to :func:`simulate_design_full` on every iteration — periodic runs pass ``backend="elegant", matched=True``; see ``plan/BackendChoice.md``."""
     if objective_program is None:
-        objective_program = transform_objectives_regex_to_program(requirements)
+        objective_program = _render_default_program(requirements)
     compiled_program_fn = compile_objective_program(objective_program)
     objective_names = list(problem.objectives.keys())
     state: dict[str, Any] = {

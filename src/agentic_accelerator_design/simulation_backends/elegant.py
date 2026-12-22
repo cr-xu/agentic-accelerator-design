@@ -56,6 +56,10 @@ class ElegantBackend:
         that returns to the start). See ``build_ele_body`` for the
         matched-vs-transport LTE differences.
         """
+        if beam._particle_beam is not None:
+            raise NotImplementedError(
+                "Elegant optics mode accepts beam moments; particle tracking is unavailable"
+            )
         available, reason = self.is_available()
         if not available:
             raise ElegantMissingError(reason)

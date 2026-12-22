@@ -1,15 +1,8 @@
-"""Parser for Elegant `.lte` lattice files.
-
-Reads the common subset of the Elegant lattice grammar (element and
-beamline definitions, USE directive, subline nesting, `-` reversal,
-`!` comments, `&`- or paren-continued lines) into our LatticeDesign
-model. Unsupported syntax surfaces as entries on the returned
-warnings list rather than silent wrong physics; genuinely broken
-input raises LteParseError.
-"""
+"""Adapt Cheetah's parsed Elegant definitions to the framework's LatticeDesign."""
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, field
 
@@ -17,12 +10,16 @@ from ..models import (
     Dipole,
     Drift,
     Element,
+    HorizontalCorrector,
     LatticeDesign,
     Marker,
     Monitor,
     Octupole,
     Quadrupole,
     Sextupole,
+    Solenoid,
+    TransverseDeflectingCavity,
+    VerticalCorrector,
 )
 
 
@@ -38,85 +35,65 @@ class ParsedLte:
     warnings: list[str] = field(default_factory=list)
 
 
-def parse_lte(text: str) -> ParsedLte:
-    """Parse Elegant .lte text into a ParsedLte."""
-    warnings: list[str] = []
-    lines = _strip_comments_and_join_continuations(text)
+def _definitions(text: str):
+    from cheetah.converters.utils.fortran_namelist import parse_lines
 
-    # name (upper) -> (elegant_type_upper, params_dict, original_case_name)
-    element_defs: dict[str, tuple[str, dict[str, str], str]] = {}
-    # name (upper) -> list of (referenced_name_upper, reversed_flag)
-    beamline_defs: dict[str, list[tuple[str, bool]]] = {}
-    beamline_order: list[str] = []
-    used_beamline: str | None = None
+    # Cheetah expects lower-case logical lines. Keep the display names because
+    # optimizer knobs use the original element spelling as their identifiers.
+    lines = []
+    names = {}
+    used = None
+    for line in _strip_comments_and_join_continuations(text):
+        for statement in line.replace("'", '"').split(";"):
+            statement = statement.strip()
+            if re.match(r"^USE\b", statement, re.IGNORECASE):
+                used = _parse_use_directive(statement)
+                continue
+            match = re.match(r'^("[^"]+"|[\w.-]+)\s*:', statement)
+            if match:
+                name = match[1].strip('"')
+                names[name.lower()] = name
+            lines.append(statement.lower())
+    try:
+        context = parse_lines(lines)
+    except (ValueError, SyntaxError, ArithmeticError, KeyError, IndexError) as exc:
+        raise LteParseError(
+            f"Cheetah could not parse the Elegant lattice: {exc}"
+        ) from exc
+    beamlines = [
+        name for key, name in names.items() if isinstance(context.get(key), list)
+    ]
+    return context, names, beamlines, used
 
-    for line in lines:
-        line = line.rstrip(";").strip()
-        if not line:
-            continue
 
-        # USE directive comes before beamline check so `USE, LATTICE` isn't
-        # mistaken for an element named USE.
-        if re.match(r"^USE\b", line, re.IGNORECASE):
-            used_beamline = _parse_use_directive(line)
-            continue
+def lattice_lines(text: str) -> tuple[list[str], str | None]:
+    """List selectable lines and the unambiguous default, if any."""
+    _, _, lines, used = _definitions(text)
+    return lines, used or (lines[0] if len(lines) == 1 else None)
 
-        # Definition-name pattern: either a bare identifier (\w+) or a
-        # quoted string ("NAME" / 'NAME'). Real Elegant decks quote names
-        # that contain namespace separators like `:` (e.g. "LTS:Q1"),
-        # which the bare-identifier regex used to skip as unrecognized,
-        # producing "unresolved element" errors downstream.
-        _DEF_NAME = r'(?:"([^"]+)"|\'([^\']+)\'|(\w+))'
 
-        line_match = re.match(
-            rf"^{_DEF_NAME}\s*:\s*LINE\s*=\s*\((.*)\)\s*$",
-            line,
-            re.IGNORECASE,
-        )
-        if line_match:
-            original_name = (
-                line_match.group(1) or line_match.group(2) or line_match.group(3)
-            )
-            name_upper = original_name.upper()
-            beamline_defs[name_upper] = _parse_line_body(line_match.group(4))
-            beamline_order.append(name_upper)
-            continue
-
-        elem_match = re.match(rf"^{_DEF_NAME}\s*:\s*(\w+)\s*(?:,(.*))?$", line)
-        if elem_match:
-            original_name = (
-                elem_match.group(1) or elem_match.group(2) or elem_match.group(3)
-            )
-            elegant_type = elem_match.group(4).upper()
-            params_text = elem_match.group(5) or ""
-            params = _parse_kv_pairs(params_text)
-            element_defs[original_name.upper()] = (
-                elegant_type,
-                params,
-                original_name,
-            )
-            continue
-
-        warnings.append(f"skipped unrecognized line: {line!r}")
-
-    if used_beamline is not None:
-        if used_beamline.upper() not in beamline_defs:
-            raise LteParseError(f"USE names unknown beamline: {used_beamline!r}")
-        top = used_beamline.upper()
-    elif beamline_order:
-        top = beamline_order[-1]
-    else:
+def parse_lte(text: str, line_name: str | None = None) -> ParsedLte:
+    """Expand the selected line, otherwise honor USE or the final definition."""
+    context, names, lines, used = _definitions(text)
+    if not lines:
         raise LteParseError("no beamline (LINE=...) found in .lte input")
-
-    flat = _flatten_beamline(top, beamline_defs, seen=frozenset())
-
+    selected = line_name or used or lines[-1]
+    top = selected.lower()
+    if not isinstance(context.get(top), list):
+        raise LteParseError(
+            f"unknown beamline {selected!r}. Available: {', '.join(lines)}"
+        )
+    warnings = []
     elements: list[Element] = []
-    for name_upper, is_reversed in flat:
-        if name_upper not in element_defs:
+    for key, is_reversed in _flatten_beamline(top, context, frozenset()):
+        entry = context.get(key)
+        if not isinstance(entry, dict) or "element_type" not in entry:
             raise LteParseError(
-                f"unresolved element {name_upper!r} referenced in beamline {top!r}"
+                f"unresolved element {key!r} referenced in beamline {top!r}"
             )
-        elegant_type, params, original_name = element_defs[name_upper]
+        original_name = names[key]
+        elegant_type = entry["element_type"].upper()
+        params = {field.upper(): value for field, value in entry.items()}
         factory = _ELEMENT_FACTORIES.get(elegant_type)
         if factory is None:
             warnings.append(
@@ -143,8 +120,8 @@ def parse_lte(text: str) -> ParsedLte:
 
     return ParsedLte(
         lattice=LatticeDesign(
-            name=top,
-            description=f"parsed from .lte (top beamline: {top})",
+            name=top.upper(),
+            description=f"parsed from .lte (top beamline: {top.upper()})",
             elements=elements,
         ),
         warnings=warnings,
@@ -215,7 +192,54 @@ def _make_marker(name: str, params: dict[str, str]):
     return Marker(name=name, length_m=0.0), None
 
 
+def _make_solenoid(name: str, params: dict[str, str]):
+    # Elegant uses KS/2 in its transfer matrix; a nonzero KS overrides B.
+    ks = _get_float(params, "KS", 0.0)
+    strength = (
+        {"k_1_per_m": ks / 2} if ks else {"field_T": _get_float(params, "B", 0.0)}
+    )
+    return Solenoid(name=name, length_m=_get_float(params, "L", 0.0), **strength), None
+
+
+def _make_rfdf(name: str, params: dict):
+    # Elegant cos(phi + omega*t) = Cheetah sin(pi/2 - phi - omega*t).
+    cavity = TransverseDeflectingCavity(
+        name=name,
+        length_m=_get_float(params, "L", 0.0),
+        voltage_V=_get_float(params, "VOLTAGE", 0.0),
+        frequency_Hz=_get_float(params, "FREQUENCY", 2856e6),
+        phase_rad=math.radians(90.0 - _get_float(params, "PHASE", 0.0)),
+        tilt_rad=_get_float(params, "TILT", 0.0),
+    )
+    extra = sorted(
+        params.keys()
+        - {"ELEMENT_TYPE", "L", "VOLTAGE", "FREQUENCY", "PHASE", "TILT", "N_KICKS"}
+    )
+    warnings = []
+    if extra:
+        warnings.append(f"{name}: unmodeled RFDF properties: {', '.join(extra)}.")
+    if _get_float(params, "N_KICKS", 0) != 1:
+        warnings.append(f"{name}: using a single centered RF deflection kick.")
+    return cavity, " ".join(warnings) or None
+
+
+def _make_kicker(cls, name, params):
+    return (
+        cls(
+            name=name,
+            length_m=_get_float(params, "L", 0.0),
+            angle_rad=_get_float(params, "KICK", 0.0),
+        ),
+        None,
+    )
+
+
 _ELEMENT_FACTORIES = {
+    "RFDF": _make_rfdf,
+    "QUADRUPOLE": _make_quad,
+    "SOLE": _make_solenoid,
+    "HKICK": lambda n, p: _make_kicker(HorizontalCorrector, n, p),
+    "VKICK": lambda n, p: _make_kicker(VerticalCorrector, n, p),
     "DRIF": _make_drift,
     "DRIFT": _make_drift,
     "EDRIFT": _make_drift,
@@ -269,80 +293,22 @@ def _strip_comments_and_join_continuations(text: str) -> list[str]:
     return joined
 
 
-def _parse_kv_pairs(text: str) -> dict[str, str]:
-    """Turn `k1=v1, k2=v2` into {"K1": "v1", "K2": "v2"} (keys uppercased)."""
-    out: dict[str, str] = {}
-    for chunk in _split_top_level(text, ","):
-        chunk = chunk.strip()
-        if "=" not in chunk:
-            continue
-        k, v = chunk.split("=", 1)
-        out[k.strip().upper()] = v.strip().strip('"')
-    return out
-
-
-def _split_top_level(text: str, sep: str) -> list[str]:
-    """Split on `sep` only at parenthesis depth 0 — protects nested (a, b)."""
-    out: list[str] = []
-    buf: list[str] = []
-    depth = 0
-    for ch in text:
-        if ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth -= 1
-        if ch == sep and depth == 0:
-            out.append("".join(buf))
-            buf = []
-        else:
-            buf.append(ch)
-    if buf:
-        out.append("".join(buf))
-    return out
-
-
-def _parse_line_body(body: str) -> list[tuple[str, bool]]:
-    """Parse a `LINE=(a, -b, "subline")` body into [(name_upper, reversed), ...].
-    Element and subline names may be quoted; quotes are stripped before
-    the caller's uppercase lookup so `"QF"` and `QF` collide correctly."""
-    tokens: list[tuple[str, bool]] = []
-    for raw in _split_top_level(body, ","):
-        tok = raw.strip()
-        if not tok:
-            continue
-        is_reversed = tok.startswith("-")
-        if is_reversed:
-            tok = tok[1:].strip()
-        # Strip surrounding quotes (single or double) so quoted refs
-        # match the unquoted definitions in element_defs / beamline_defs.
-        if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'"):
-            tok = tok[1:-1]
-        tokens.append((tok.upper(), is_reversed))
-    return tokens
-
-
-def _flatten_beamline(
-    name: str,
-    beamline_defs: dict[str, list[tuple[str, bool]]],
-    seen: frozenset[str],
-) -> list[tuple[str, bool]]:
-    """Recursively expand subline references into a flat element sequence."""
+def _flatten_beamline(name: str, context: dict, seen: frozenset[str]):
+    """Expand Cheetah's named references in traversal order, preserving reversal."""
     if name in seen:
         raise LteParseError(f"circular reference to beamline {name!r}")
-    seen = seen | {name}
-    out: list[tuple[str, bool]] = []
-    for tok_name, tok_reversed in beamline_defs.get(name, []):
-        if tok_name in beamline_defs:
-            sub = _flatten_beamline(tok_name, beamline_defs, seen)
-            if tok_reversed:
-                # Reversing a subline reverses element order and flips each
-                # element's own reversal flag — physics reversal is on the
-                # element, not the container.
-                sub = list(reversed([(n, not r) for n, r in sub]))
-            out.extend(sub)
+    flat = []
+    for ref in context[name]:
+        key = ref.removeprefix("-").strip('"')
+        reversed_ref = ref.startswith("-")
+        if isinstance(context.get(key), list):
+            members = _flatten_beamline(key, context, seen | {name})
+            if reversed_ref:
+                members = [(n, not rev) for n, rev in reversed(members)]
+            flat.extend(members)
         else:
-            out.append((tok_name, tok_reversed))
-    return out
+            flat.append((key, reversed_ref))
+    return flat
 
 
 def _parse_use_directive(line: str) -> str:

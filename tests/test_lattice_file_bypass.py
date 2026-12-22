@@ -37,6 +37,9 @@ def _make_run_with_lattice_file(tmp_path, lte_body: str) -> Run:
     lte = tmp_path / "user.lte"
     lte.write_text(lte_body)
     run.lattice_file_path = str(lte)
+    run.objective_program = server_module.render_objective_program(
+        run.confirmed_requirements.objectives
+    )
     return run
 
 
@@ -50,9 +53,14 @@ def test_design_from_lattice_file_populates_run_lattice_from_parsed_lte(
         D1: DRIF, L=1.0
         Q1: QUAD, L=0.2, K1=1.5
         USER: LINE=(D1, Q1, D1)
+        OTHER: LINE=(D1)
         """,
     )
 
+    run.lattice_line = "user"
+    preview, summary = server_module._load_lattice_file_context(run)
+    assert preview.name == "USER"
+    assert "quadrupole" in summary
     _design_from_lattice_file(run)
 
     assert run.lattice_design is not None

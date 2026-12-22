@@ -21,6 +21,7 @@ from agentic_accelerator_design.models import (
     TwissPlane,
     TwissPoint,
 )
+from agentic_accelerator_design.objectives_transform import render_objective_program
 from agentic_accelerator_design.server import (
     Run,
     _budget_step,
@@ -97,6 +98,9 @@ def _make_run(
         outgoing=_twiss(),
         per_element=[_twiss()],
         total_length_m=0.4,
+    )
+    run.objective_program = render_objective_program(
+        run.confirmed_requirements.objectives
     )
     return run
 
@@ -886,7 +890,13 @@ def _install_design_loop_stubs(
             total_length_m=0.4,
         )
 
-    monkeypatch.setattr(server_module, "simulate_design", fake_sim)
+    from agentic_accelerator_design.simulation_backends.output import SimulationOutput
+
+    monkeypatch.setattr(
+        server_module,
+        "simulate_design_full",
+        lambda *a, **kw: SimulationOutput(fake_sim(*a, **kw)),
+    )
 
     sparse_call_index = {"i": 0}
     default_losses = [12.0, 8.0, 4.0, 2.0, 1.0, 0.5]
@@ -1407,6 +1417,9 @@ def test_emit_best_solution_includes_chromaticity_when_target_set():
             ]
         }
     )
+    run.objective_program = render_objective_program(
+        run.confirmed_requirements.objectives
+    )
     result = OptimizationResult(
         status="ok",
         initial_loss=10.0,
@@ -1687,6 +1700,7 @@ def test_consume_pending_redesign_reinvokes_planner_and_resets_state(monkeypatch
     from agentic_accelerator_design.models import StageResult
 
     original_lattice = run.lattice_design
+    run.lattice_file_path = "/tmp/seed.lte"
     run.stage_plan = object()  # opaque marker just to check it's cleared
     # StageResult (real model) rather than a placeholder string because
     # _snapshot_failing_stage walks this list looking for the failing
@@ -1716,6 +1730,19 @@ def test_consume_pending_redesign_reinvokes_planner_and_resets_state(monkeypatch
     assert attempt.lattice.name == "L"  # the FAILING lattice
     assert "redesign_topology" in attempt.verdict_reason
     assert "chromaticity" in attempt.verdict_reason
+
+    (change,) = run.redesign_history
+    assert change["previous"] == original_lattice.model_dump(mode="json")
+    assert change["replacement"] == fresh_lattice.model_dump(mode="json")
+    assert "uploaded line L from seed.lte" in change["message"]
+    assert change["status"] == "applied"
+    run.beam_file_path = "/tmp/beam.pkl"
+    server_module._report_step(run)
+    server_module._finalize_run(run, None)
+    replay = asyncio.run(server_module.api_run(run.run_id))["artifacts"]
+    assert replay["redesigns"] == [change]
+    assert change["message"] in replay["report_md"]
+    assert change["reason"] in replay["report_md"]
 
     # Fresh lattice installed.
     assert run.lattice_design is fresh_lattice

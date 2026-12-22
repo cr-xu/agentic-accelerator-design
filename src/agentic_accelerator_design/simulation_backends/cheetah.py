@@ -100,8 +100,20 @@ def _build_cheetah_element(
             cheetah.Cavity(
                 length=L,
                 voltage=torch.tensor(el.voltage_V),
-                phase=torch.tensor(el.phase_rad),
+                phase=torch.tensor(math.degrees(el.phase_rad)),
                 frequency=torch.tensor(el.frequency_Hz),
+                name=name,
+            ),
+            None,
+        )
+    if kind == "transverse_deflecting_cavity":
+        return (
+            cheetah.TransverseDeflectingCavity(
+                length=L,
+                voltage=torch.tensor(el.voltage_V),
+                frequency=torch.tensor(el.frequency_Hz),
+                phase=torch.tensor(el.phase_rad / math.tau),
+                tilt=torch.tensor(el.tilt_rad),
                 name=name,
             ),
             None,
@@ -170,18 +182,6 @@ def _safe_moment(beam: Any, attr: str) -> float:
     return v if math.isfinite(v) else 0.0
 
 
-def _num_particles(beam: Any) -> int:
-    """Best-effort count of particles carried by the beam. Zero when the
-    attribute isn't there (ParameterBeam doesn't carry individual particles)."""
-    value = getattr(beam, "num_particles", None)
-    if value is None:
-        return 0
-    try:
-        return int(_as_float(value))
-    except ValueError, TypeError:
-        return 0
-
-
 def _cheetah_per_element(beam: Any, s: float, src: Any | None) -> CheetahPerElement:
     """Widened Cheetah per-element view exposing everything the tracked beam
     computes for free — bunch length, momentum spread, trajectory centroid,
@@ -206,7 +206,7 @@ def _cheetah_per_element(beam: Any, s: float, src: Any | None) -> CheetahPerElem
         emittance_x_normalized_m_rad=_safe_moment(beam, "normalized_emittance_x"),
         emittance_y_normalized_m_rad=_safe_moment(beam, "normalized_emittance_y"),
         energy_eV=_as_float(beam.energy),
-        num_particles_alive=_num_particles(beam),
+        num_particles_alive=_as_float(beam.num_particles_survived),
     )
 
 
@@ -218,6 +218,7 @@ _SUPPORTED_KINDS: set[str] = {
     "dipole",
     "solenoid",
     "cavity",
+    "transverse_deflecting_cavity",
     "hcor",
     "vcor",
     "monitor",
@@ -279,53 +280,87 @@ class CheetahBackend:
         torch.manual_seed(seed)
 
         total_e = total_energy_eV(beam.particle, beam.energy_eV)
-        rest = REST_MASS_eV[beam.particle]
-        gamma = total_e / rest
-        beta_rel = math.sqrt(max(0.0, 1.0 - 1.0 / (gamma * gamma)))
-        if beta_rel <= 0:
-            raise ValueError(
-                f"Kinetic energy {beam.energy_eV} eV is too low for {beam.particle}"
+        incoming = beam._particle_beam
+        if incoming is not None:
+            incoming = incoming.clone()
+        else:
+            rest = REST_MASS_eV[beam.particle]
+            gamma = total_e / rest
+            beta_rel = math.sqrt(max(0.0, 1.0 - 1.0 / (gamma * gamma)))
+            if beta_rel <= 0:
+                raise ValueError(
+                    f"Kinetic energy {beam.energy_eV} eV is too low for {beam.particle}"
+                )
+
+            eps_x = beam.emittance_x_normalized_m_rad / (beta_rel * gamma)
+            eps_y = beam.emittance_y_normalized_m_rad / (beta_rel * gamma)
+
+            # Floor sigma_p so the 6x6 covariance stays positive-definite for Cheetah's
+            # Cholesky-based sampler; 1e-12 is numerically negligible downstream.
+            sigma_p_floor = max(float(beam.energy_spread), 1.0e-12)
+            incoming = cheetah.ParticleBeam.from_twiss(
+                num_particles=num_particles,
+                beta_x=torch.tensor(beam.twiss_x.beta_m),
+                alpha_x=torch.tensor(beam.twiss_x.alpha),
+                emittance_x=torch.tensor(eps_x),
+                beta_y=torch.tensor(beam.twiss_y.beta_m),
+                alpha_y=torch.tensor(beam.twiss_y.alpha),
+                emittance_y=torch.tensor(eps_y),
+                dispersion_x=torch.tensor(beam.twiss_x.dispersion_m),
+                dispersion_y=torch.tensor(beam.twiss_y.dispersion_m),
+                dispersion_px=torch.tensor(beam.twiss_x.dispersion_prime),
+                dispersion_py=torch.tensor(beam.twiss_y.dispersion_prime),
+                sigma_p=torch.tensor(sigma_p_floor),
+                sigma_tau=(
+                    torch.tensor(beam.bunch_length_m)
+                    if beam.bunch_length_m is not None
+                    else None
+                ),
+                total_charge=(
+                    torch.tensor(beam.bunch_charge_C)
+                    if beam.bunch_charge_C is not None
+                    else None
+                ),
+                energy=torch.tensor(total_e),
+                species=cheetah.Species(beam.particle),
             )
 
-        eps_x = beam.emittance_x_normalized_m_rad / (beta_rel * gamma)
-        eps_y = beam.emittance_y_normalized_m_rad / (beta_rel * gamma)
-
-        # Floor sigma_p so the 6x6 covariance stays positive-definite for Cheetah's
-        # Cholesky-based sampler; 1e-12 is numerically negligible downstream.
-        sigma_p_floor = max(float(beam.energy_spread), 1.0e-12)
-        incoming = cheetah.ParticleBeam.from_twiss(
-            num_particles=num_particles,
-            beta_x=torch.tensor(beam.twiss_x.beta_m),
-            alpha_x=torch.tensor(beam.twiss_x.alpha),
-            emittance_x=torch.tensor(eps_x),
-            beta_y=torch.tensor(beam.twiss_y.beta_m),
-            alpha_y=torch.tensor(beam.twiss_y.alpha),
-            emittance_y=torch.tensor(eps_y),
-            dispersion_x=torch.tensor(beam.twiss_x.dispersion_m),
-            dispersion_y=torch.tensor(beam.twiss_y.dispersion_m),
-            dispersion_px=torch.tensor(beam.twiss_x.dispersion_prime),
-            dispersion_py=torch.tensor(beam.twiss_y.dispersion_prime),
-            sigma_p=torch.tensor(sigma_p_floor),
-            energy=torch.tensor(total_e),
-            species=cheetah.Species(beam.particle),
-        )
-
+        # Bmad-X converts between total energy and relative deviations inside
+        # the deflector. Float32 can erase the spread of a monoenergetic seed.
+        if any(el.kind == "transverse_deflecting_cavity" for el in lattice.elements):
+            if incoming.particles.device.type != "mps":
+                incoming = incoming.to(dtype=torch.float64)
         warnings: list[str] = []
         elements = []
         for el in lattice.elements:
             ch_el, warn = _build_cheetah_element(
                 el, cheetah, torch, total_e, beam.particle
             )
+            ch_el.to(device=incoming.particles.device, dtype=incoming.particles.dtype)
             elements.append(ch_el)
             if warn:
                 warnings.append(warn)
 
         points = [_twiss_point(incoming, 0.0)]
         full_points = [_cheetah_per_element(incoming, 0.0, None)]
+        # Cheetah coordinate 6 is ΔE/(p0 c); its derivative with respect
+        # to entrance Δp/p0 is beta_rel. The affine coordinate has derivative 0.
+        response = incoming.particles.new_zeros(7)
+        response[5] = (1 - (incoming.species.mass_eV / incoming.energy) ** 2).sqrt()
+        full_points[0].r16_m = 0.0
         current = incoming
         s = 0.0
         for ch_el, src in zip(elements, lattice.elements):
             try:
+                if response is not None:
+                    try:
+                        matrix = ch_el.first_order_transfer_map(
+                            current.energy, current.species
+                        )
+                    except NotImplementedError:
+                        response = None
+                    else:
+                        response = matrix @ response
                 current = ch_el.track(current)
             except Exception as exc:
                 return CheetahOutput(
@@ -344,6 +379,8 @@ class CheetahBackend:
             pt = _twiss_point(current, s)
             points.append(pt)
             full_points.append(_cheetah_per_element(current, s, src))
+            if response is not None:
+                full_points[-1].r16_m = _as_float(response[0])
             if not (math.isfinite(pt.beta_x_m) and math.isfinite(pt.beta_y_m)):
                 return CheetahOutput(
                     result=SimulationResult(
@@ -371,6 +408,7 @@ class CheetahBackend:
                 warnings=warnings,
             ),
             per_element_full=full_points,
+            outgoing_beam=current,
         )
 
 

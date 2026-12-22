@@ -13,7 +13,7 @@ from agentic_accelerator_design.models import (
     Sextupole,
     TwissPlane,
 )
-from agentic_accelerator_design.simulation import simulate_design
+from agentic_accelerator_design.simulation import simulate_design, simulate_design_full
 from agentic_accelerator_design.simulation_backends import get_backend
 
 _backend = get_backend("elegant")
@@ -374,3 +374,24 @@ def test_elegant_bad_lattice_returns_failed_status_not_crash():
     assert result.status == "failed"
     assert result.error is not None
     assert len(result.error) > 0
+
+
+def test_rfdf_zero_crossing_has_longitudinal_transverse_coupling():
+    from agentic_accelerator_design.models import TransverseDeflectingCavity
+
+    beam = _electron_beam()
+    lattice = LatticeDesign(
+        name="line",
+        elements=[
+            TransverseDeflectingCavity(
+                name="TDC", length_m=0, voltage_V=1e6, frequency_Hz=1e9, phase_rad=0
+            ),
+            Drift(name="D", length_m=0.1),
+        ],
+    )
+    out = simulate_design_full(beam, lattice, backend="elegant")
+    assert out.result.status == "ok", out.result.error
+    assert not out.result.warnings
+    matrix = out.per_element_full[-1].matrix_R_cumulative
+    assert abs(matrix[1][4]) > 1e-3
+    assert abs(matrix[5][0]) > 1e-3

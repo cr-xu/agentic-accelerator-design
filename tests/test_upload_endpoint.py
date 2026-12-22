@@ -88,3 +88,29 @@ def test_upload_sanitizes_filename(tmp_path, monkeypatch):
     assert path.parent.parent == (tmp_path / "uploads").resolve()
     assert "/" not in path.name
     assert path.name == "evilname.pkl"
+
+
+def test_multi_line_upload_requires_dashboard_choice():
+    response = TestClient(app).post(
+        "/api/upload?kind=lattice",
+        files={
+            "file": ("branches.lte", b"D: DRIF\nFirst: LINE=(D)\nOther: LINE=(First,D)")
+        },
+    )
+    assert response.json()["lines"] == ["First", "Other"]
+    assert response.json()["default_line"] is None
+
+
+def test_incomplete_profile_is_editable_before_tracking():
+    response = TestClient(app).post(
+        "/api/start",
+        json={
+            "prompt": "",
+            "requirements": {
+                "goal": "Focus beam",
+                "incoming": {"kind": "gaussian_profile", "rms_radius_m": 0.001},
+            },
+        },
+    )
+    assert response.status_code == 400
+    assert "horizontal RMS divergence" in response.json()["detail"]

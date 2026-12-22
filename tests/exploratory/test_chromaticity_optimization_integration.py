@@ -147,7 +147,7 @@ def test_objective_promoted_when_chromaticity_target_set():
     problem = build_optimization_problem(_drift_lattice(), reqs)
 
     assert "chrom_x_match" in problem.objectives
-    assert "ξ_x" in problem.objective_description
+    assert problem.expected_targets["chrom_x_match"] == 0
 
 
 def test_objective_plain_twiss_when_no_chromaticity_target():
@@ -406,7 +406,17 @@ def test_evaluate_objectives_chromaticity_is_none_when_lattice_diverges_under_tr
         ],
     )
     beam = _beam()
-    sim = simulate_design(beam, diverging_lattice, seed=7)
+    # At float32 both particle and moment tracking can lose precision here.
+    # Resolve the primary trajectory in double precision and exercise the
+    # single-precision chromaticity failure separately on the same lattice.
+    import torch
+
+    original_dtype = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.float64)
+        sim = simulate_design(beam, diverging_lattice, seed=7)
+    finally:
+        torch.set_default_dtype(original_dtype)
 
     reqs = _reqs(
         objectives=[
@@ -420,6 +430,12 @@ def test_evaluate_objectives_chromaticity_is_none_when_lattice_diverges_under_tr
     # uniquely attributed to the chromaticity branch.
     assert sim.status == "ok"
 
-    losses = evaluate_objectives(sim, problem, reqs, lattice=diverging_lattice, seed=7)
+    try:
+        torch.set_default_dtype(torch.float32)
+        losses = evaluate_objectives(
+            sim, problem, reqs, lattice=diverging_lattice, seed=7
+        )
+    finally:
+        torch.set_default_dtype(original_dtype)
     assert losses is None
     assert math.isinf(scalarize_objectives(losses))

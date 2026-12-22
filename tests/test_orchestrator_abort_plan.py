@@ -22,15 +22,11 @@ from agentic_accelerator_design.models import (
     TwissPlane,
     TwissPoint,
 )
-from agentic_accelerator_design.objectives_transform import (
-    ChromaticityMatch,
-    TwissMatch,
-)
 from agentic_accelerator_design.orchestrator import (
     derive_stage_plan,
     run_stage_plan,
 )
-
+from agentic_accelerator_design.simulation_backends.output import SimulationOutput
 
 def _beam() -> BeamInput:
     return BeamInput(
@@ -154,7 +150,11 @@ def test_abort_plan_verdict_marks_stage_aborted_and_skips_remaining(monkeypatch)
         return _stub_opt_result({"SF.k2_1_per_m3": 2.5})
 
     monkeypatch.setattr(orch_module, "run_optimization", _fake_run_opt)
-    monkeypatch.setattr(orch_module, "simulate_design", _stub_simulate)
+    monkeypatch.setattr(
+        orch_module,
+        "simulate_design_full",
+        lambda *a, **kw: SimulationOutput(_stub_simulate(*a, **kw)),
+    )
 
     def _abort_judge(**_kwargs):
         return StageVerdict(
@@ -164,7 +164,7 @@ def test_abort_plan_verdict_marks_stage_aborted_and_skips_remaining(monkeypatch)
             next_action="abort_plan",
         )
 
-    typed = [TwissMatch(beta_x_m=3.0), ChromaticityMatch(chromaticity_x=0.0)]
+    typed = ["match beta_x = 3 m", "match beta_y = 3 m"]
     plan = derive_stage_plan(_reqs(), typed, lattice=_mixed_lattice())
     results = run_stage_plan(
         plan,
@@ -225,9 +225,13 @@ def test_abort_plan_does_not_freeze_aborted_stage_params(monkeypatch):
         )
 
     monkeypatch.setattr(orch_module, "run_optimization", _fake_run_opt)
-    monkeypatch.setattr(orch_module, "simulate_design", _stub_simulate)
+    monkeypatch.setattr(
+        orch_module,
+        "simulate_design_full",
+        lambda *a, **kw: SimulationOutput(_stub_simulate(*a, **kw)),
+    )
 
-    typed = [TwissMatch(beta_x_m=3.0)]
+    typed = ["match beta_x = 3 m"]
     plan = derive_stage_plan(_reqs(), typed, lattice=_mixed_lattice())
     run_stage_plan(
         plan,
@@ -262,9 +266,13 @@ def test_accept_verdict_still_freezes_and_advances(monkeypatch):
         return StageVerdict(feasible=True, confidence=0.9, reason="ok")
 
     monkeypatch.setattr(orch_module, "run_optimization", _fake_run_opt)
-    monkeypatch.setattr(orch_module, "simulate_design", _stub_simulate)
+    monkeypatch.setattr(
+        orch_module,
+        "simulate_design_full",
+        lambda *a, **kw: SimulationOutput(_stub_simulate(*a, **kw)),
+    )
 
-    typed = [TwissMatch(beta_x_m=3.0), ChromaticityMatch(chromaticity_x=0.0)]
+    typed = ["match beta_x = 3 m", "match beta_y = 3 m"]
     plan = derive_stage_plan(_reqs(), typed, lattice=_mixed_lattice())
     results = run_stage_plan(
         plan,
@@ -304,9 +312,13 @@ def test_retry_same_stage_verdict_currently_treated_as_accept(monkeypatch):
         )
 
     monkeypatch.setattr(orch_module, "run_optimization", _fake_run_opt)
-    monkeypatch.setattr(orch_module, "simulate_design", _stub_simulate)
+    monkeypatch.setattr(
+        orch_module,
+        "simulate_design_full",
+        lambda *a, **kw: SimulationOutput(_stub_simulate(*a, **kw)),
+    )
 
-    typed = [TwissMatch(beta_x_m=3.0)]
+    typed = ["match beta_x = 3 m"]
     plan = derive_stage_plan(_reqs(), typed, lattice=_mixed_lattice())
     results = run_stage_plan(
         plan,
@@ -354,9 +366,13 @@ def test_abort_on_second_stage_leaves_first_stage_frozen(monkeypatch):
         )
 
     monkeypatch.setattr(orch_module, "run_optimization", _fake_run_opt)
-    monkeypatch.setattr(orch_module, "simulate_design", _stub_simulate)
+    monkeypatch.setattr(
+        orch_module,
+        "simulate_design_full",
+        lambda *a, **kw: SimulationOutput(_stub_simulate(*a, **kw)),
+    )
 
-    typed = [TwissMatch(beta_x_m=3.0), ChromaticityMatch(chromaticity_x=0.0)]
+    typed = ["match beta_x = 3 m", "match beta_y = 3 m"]
     plan = derive_stage_plan(_reqs(), typed, lattice=_mixed_lattice())
     results = run_stage_plan(
         plan,

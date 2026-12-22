@@ -37,6 +37,8 @@ See [`plan/Progress.md`](plan/Progress.md) for detailed milestone status and
 next steps. [`plan/LongTermDesign.md`](plan/LongTermDesign.md) describes the
 longer-term accelerator-physics goals.
 
+For a local dashboard walkthrough, an offline physics check, and a guide to the saved artifacts, see the [V3 run and audit guide](plan/V3RunGuide.md).
+
 ## Quick start
 
 ### Prerequisites
@@ -117,13 +119,13 @@ unavailable.
 
 1. The LLM parser converts the prompt into `ParsedRequirements` with a goal,
    objectives, constraints, available elements, and incoming-beam mode.
-2. The planner proposes a lattice and retries when schema, hard-constraint, or
-   physics-sanity checks fail.
+2. The planner proposes a lattice and retries when the lattice fails schema validation or
+   violates parsed structural constraints.
 3. Objective text becomes an executable residual function through deterministic
    templates or an LLM. The unified renderer refuses unsupported objectives
    explicitly; the remaining legacy call sites are being migrated to it.
 4. The orchestrator runs the stage plan, carrying tuned values forward and
-   freezing variables already completed by earlier stages.
+   freezing explicitly selected variables. Automatically derived stages can revisit knobs from earlier stages.
 5. A stage judge can accept, retry from a new seed, abort, or request a new
    topology. Redesign attempts are bounded by the selected run mode.
 6. The server saves requirements, lattices, objective programs, stage results,
@@ -132,7 +134,7 @@ unavailable.
 ### Optimization-only file path
 
 Upload an Elegant `.lte` lattice through the dashboard. The pipeline parses the
-lattice and skips LLM topology design. A beam may be supplied as openPMD HDF5,
+selected line and uses it as the starting lattice. A configured stage judge may request a redesign. The dashboard and report identify the replacement and the reason; the run keeps both designs in `redesigns.json`. A beam may be supplied as openPMD HDF5,
 Elegant SDDS, or a pickled Cheetah `ParticleBeam`; beam formats are detected by
 file contents rather than file extension. Users can also provide explicit VOCS
 variable and objective overrides in the dashboard's advanced controls.
@@ -232,7 +234,7 @@ flowchart TD
 | --- | --- |
 | `server.py` | FastAPI routes, SSE events, run persistence, and the end-to-end run state machine |
 | `parser.py` | Natural language plus file context to `ParsedRequirements` |
-| `planner.py` | LLM lattice topology planning, validation, and physics-aware retries |
+| `planner.py` | LLM lattice planning, schema validation, and explicit structural constraints |
 | `models.py` | Pydantic contracts shared across pipeline stages |
 | `orchestrator.py` | Sequential stage execution, memory, retries, and verdict handling |
 | `optimization.py` | Xopt VOCS construction and Bayesian optimization loop |

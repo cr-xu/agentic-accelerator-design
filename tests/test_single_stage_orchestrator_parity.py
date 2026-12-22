@@ -27,7 +27,7 @@ from agentic_accelerator_design.models import (
     Quadrupole,
     TwissPlane,
 )
-from agentic_accelerator_design.objectives_transform import MinimizeFinalBeta
+from agentic_accelerator_design.objectives_transform import render_objective_program
 from agentic_accelerator_design.optimization import build_optimization_problem
 from agentic_accelerator_design.server import Run, _optimization_step, _stages_step
 
@@ -75,7 +75,7 @@ def _reqs() -> ParsedRequirements:
     return ParsedRequirements(
         goal="parity",
         incoming=BeamDescription(beam=_beam()),
-        objectives=[],
+        objectives=["match beta_x = 3 m"],
         notes=NotesBundle(),
     )
 
@@ -86,12 +86,12 @@ def _make_run(tmp_path, run_id: str) -> Run:
     r = Run(run_id=run_id, loop=loop, prompt="p")
     r.confirmed_requirements = _reqs()
     r.lattice_design = _lattice()
-    r.typed_objectives = [MinimizeFinalBeta()]  # single scorable objective
+    r.objective_program = render_objective_program(r.confirmed_requirements.objectives)
     r.budget_value = 6  # matches split_budget default of 1 + 2 random + 3 bayes
     r.optimization_problem = build_optimization_problem(
         r.lattice_design,
         r.confirmed_requirements,
-        typed_objectives=r.typed_objectives,
+        objective_program=r.objective_program,
     )
     # Deterministic seed so the two runs' RNG sequences match. The Run
     # constructor derives seed from run_id, so the two runs need the same

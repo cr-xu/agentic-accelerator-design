@@ -23,7 +23,7 @@ _SYSTEM_PROMPT = (
     "be scored on — pick a topology that lets those objectives be reached. "
     "The legacy 'notes.lattice' free text and 'notes.goal' may add context "
     "when present. Each element is tagged with a 'kind' discriminator "
-    "(drift, quadrupole, sextupole, octupole, dipole, solenoid, cavity, "
+    "(drift, quadrupole, sextupole, octupole, dipole, solenoid, cavity, transverse_deflecting_cavity, "
     "hcor, vcor, monitor, marker). "
     "Magnet strengths may be expressed in either normalized or physical "
     "units — populate exactly one of each pair: "
@@ -51,54 +51,11 @@ _SYSTEM_PROMPT = (
     "(k_1_per_m_min, _max); Dipole.bend_angle_rad (bend_angle_rad_min, _max); "
     "HorizontalCorrector/VerticalCorrector.angle_rad (angle_rad_min, _max); "
     "Cavity.voltage_V (voltage_V_min, _max) and Cavity.phase_rad (phase_rad_min, _max). "
+    "Transverse deflecting cavities have the same RF knobs; phase_rad=0 is zero crossing, "
+    "tilt_rad=0 deflects horizontally. "
     "Any initial value you set must lie inside any bounds you emit. "
-    "SEXTUPOLE PLACEMENT — Sextupoles correct chromaticity only where the "
-    "horizontal dispersion η_x is non-zero (the kick scales as k2·η_x·δp/p). "
-    "Place Sextupoles AFTER a Dipole or inside a known dispersive section. "
-    "A Sextupole sitting in a drift-only region or before any bend has no "
-    "effect on chromaticity and the optimizer will drop its k2 from the "
-    "BO variable set with a visible warning. "
-    "PHYSICS-INFORMED TOPOLOGY — before choosing the element sequence, "
-    "reason about which physics the objectives actually need, and reject the "
-    "goal as infeasible-with-current-elements if the required physics has no "
-    "element that provides it. Common patterns: "
-    "(a) DISPERSION GENERATION — non-zero η_x only appears downstream of a "
-    "Dipole (or a chain of them). A goal that requires dispersion (matching "
-    "η_x → nonzero, correcting chromaticity, momentum resolution / R_16 "
-    "spectrometry, chicane R_56 for bunch compression) MUST include at least "
-    "one Dipole. If the user forbids dipoles and asks for dispersive physics, "
-    "state this in an emitted Marker's name (e.g. 'INFEASIBLE_NO_BEND') and "
-    "still emit a best-effort lattice — the judge will vote abort_plan. "
-    "(b) CHICANE — bunch compression uses a symmetric 4-bend structure "
-    "(dipole, dipole, dipole, dipole with alternating angles: +θ, −θ, −θ, +θ) "
-    "separated by drifts. R_56 scales roughly with the drift lengths between "
-    "the outer and inner dipole pairs. When the goal names 'bunch "
-    "compression', 'chirp', or 'R_56', emit a chicane structure. "
-    "(c) ACHROMAT — dispersion cancellation across a section uses a "
-    "symmetric multi-dipole layout (double-bend or triple-bend achromat) with "
-    "quadrupoles between the dipoles arranged to zero out η_x and η'_x at "
-    "the exit. When the goal names 'achromat' or 'dispersion cancellation', "
-    "emit ≥2 dipoles with a quadrupole triplet between each pair. "
-    "(d) MATCHED CELL / RING CLOSURE — for periodic/ring designs (see the "
-    "PERIODIC MODE block below when the request is periodic), the lattice's "
-    "one-turn geometry must close: sum of all Dipole.bend_angle_rad values "
-    "must equal 2π for a full ring, or 2π/N for a single cell of an N-cell "
-    "ring. Emit dipole angles consistent with the geometry the user names "
-    "('7-BA cell', 'FODO cell for a 12-cell ring', etc.). The matched Twiss "
-    "and tunes are solved for by Elegant — you don't need to match β/α at "
-    "the cell boundary yourself, only ensure the geometry closes. "
-    "(e) FODO — the workhorse cell for stable focusing: alternating "
-    "focusing/defocusing quadrupoles (QF, drift, QD, drift) sized so the "
-    "phase advance per cell is around π/2 (90°) for good acceptance. When "
-    "the user names 'FODO' or asks for a periodic transport line, emit that "
-    "shape; drift lengths and quad strengths let the optimizer land the tune. "
-    "(f) DAMPING PARTITIONS — radiation damping in a ring redistributes "
-    "cooling among (x, y, δ) via partitions (Jx + Jy + JΔ = 4 for a "
-    "separated-function ring). Combined-function dipoles or interspersed "
-    "gradient dipoles shift the partitions. When the goal names 'damping "
-    "time' targets or an equilibrium ε_x, prefer a lattice with pure dipoles "
-    "so Jx ≈ 1 and Jδ ≈ 2 (the standard baseline); combined-function "
-    "modifications are a follow-on if the target isn't reachable. "
+    "Choose the element sequence and tunable parameters using the incoming beam, "
+    "requested observables, available hardware, and prior simulation results. "
     "USER-SPECIFIED CONSTRAINTS — read the 'constraints' list (free-text "
     "entries such as 'exactly two quadrupoles', 'no dipoles', 'FODO topology', "
     "'total length < 5 m') and the 'available_elements' list (element-kind "
@@ -120,23 +77,17 @@ _PERIODIC_MODE_BLOCK = (
     "will be executed through Elegant's `&twiss_output matched=1` closed-orbit "
     "+ matched-Twiss solver (see plan/BackendChoice.md). What that means for "
     "your design:\n"
-    "  • The lattice must CLOSE geometrically — the sum of all Dipole.bend_angle_rad "
-    "values must equal 2π for a full ring, or 2π/N for a single N-fold-symmetric "
-    "cell (read the goal for N; '7-BA cell of a 12-cell ring' → single cell with "
-    "bend_angle_rad summing to 2π/12).\n"
-    "  • DO NOT try to match β/α/η at the entrance — there is no entrance beam. "
-    "Elegant computes the matched Twiss from the closed-orbit + one-turn matrix. "
-    "Objectives that reference entrance β / α will be silently ignored.\n"
+    "  • If the request specifies a planar ring, check its closure geometry. "
+    "For a full turn the signed bend_angle_rad values sum to ±2π, or ±2π/N for "
+    "one of N identical cells. A periodic transport cell can have zero net bend.\n"
+    "  • Elegant computes the periodic Twiss solution from the cell map. "
+    "Use the matched values when the user specifies a target at a cell boundary.\n"
     "  • Ring-native objectives are available once matched=1 runs: tunes (ν_x, ν_y), "
     "chromaticities (ξ_x, ξ_y — natural chromaticity BEFORE sextupole correction), "
     "momentum compaction (α_c), equilibrium emittance (ε_x^0), energy loss per turn "
     "(U_0), damping times (τ_x, τ_y, τ_δ). All populate on sim_output.twiss_scalars "
     "for LLM-written objective functions to read.\n"
-    "  • For the lattice to have a real matched solution, the beta functions must "
-    "stay finite (no unstable cell). A cell with |trace(M/2)| > 1 for the one-turn "
-    "matrix M is unstable and Elegant will return status='failed'. Keep phase "
-    "advance per cell well below π (per plane) — FODO strength around k ≈ 1/(f·L_cell) "
-    "with f ≈ L_cell/√8 for a 90° cell is a safe starting point.\n"
+    "  • Evaluate stability using the matched solution for the proposed cell.\n"
     "  • Cheetah cannot run this lattice at all — the pipeline routes ring runs "
     "to Elegant exclusively (Cheetah has no closed-orbit solver). Verification is "
     "skipped because there's no second backend to cross-check.\n"
@@ -438,7 +389,14 @@ _KIND_ALIASES = {
     "solenoid": "solenoid",
     "cavity": "cavity",
     "rf cavity": "cavity",
+    "transverse deflecting cavity": "transverse_deflecting_cavity",
+    "transverse_deflecting_cavity": "transverse_deflecting_cavity",
+    "tdc": "transverse_deflecting_cavity",
     "drift": "drift",
+    "marker": "marker",
+    "monitor": "monitor",
+    "hcor": "hcor",
+    "vcor": "vcor",
     "horizontal corrector": "hcor",
     "h-cor": "hcor",
     "hcor": "hcor",
@@ -454,7 +412,6 @@ _TOPOLOGY_SIGNATURES = {
     "triplet": {"quadrupole": 3},
     "doublet": {"quadrupole": 2},
     "fodo": {"quadrupole": 2},
-    "chicane": {"dipole": 4},
 }
 
 
@@ -471,22 +428,32 @@ def extract_lattice_constraints(text: str | None) -> dict:
     """
     if not text:
         return {}
-    text = text.lower()
+    text = re.sub(
+        r"\btransverse[ _-]deflecting[ _-]cavit(?:y|ies)\b", "tdc", text.lower()
+    )
     exact_counts: dict[str, int] = {}
     forbidden: list[str] = []
     min_counts: dict[str, int] = {}
+    max_counts: dict[str, int] = {}
 
     digits = r"(\d+|one|two|three|four|five|six|seven|eight|nine|ten)"
     kinds_pattern = r"([a-z][a-z\- ]*?)"
-    for match in re.finditer(rf"(?:exactly\s+)?{digits}\s+{kinds_pattern}s?\b", text):
-        n_str, kind_str = match.group(1), match.group(2).strip()
+    for match in re.finditer(
+        rf"\b(?:(exactly|at least|at most)\s+)?{digits}\s+{kinds_pattern}s?\b", text
+    ):
+        qualifier, n_str, kind_str = match.groups()
         n = int(n_str) if n_str.isdigit() else _NUMBER_WORDS.get(n_str)
         if n is None:
             continue
-        kind = _KIND_ALIASES.get(kind_str.rstrip("s"))
+        kind = _KIND_ALIASES.get(kind_str.strip().rstrip("s"))
         if kind is None or kind.startswith("_"):
             continue
-        exact_counts[kind] = n
+        if qualifier == "at least":
+            min_counts[kind] = max(min_counts.get(kind, n), n)
+        elif qualifier == "at most":
+            max_counts[kind] = min(max_counts.get(kind, n), n)
+        else:
+            exact_counts[kind] = n
 
     for match in re.finditer(r"\bno\s+([a-z][a-z\- ]+?)s?\b", text):
         kind = _KIND_ALIASES.get(match.group(1).strip().rstrip("s"))
@@ -507,6 +474,8 @@ def extract_lattice_constraints(text: str | None) -> dict:
         constraints["exact_counts"] = exact_counts
     if forbidden:
         constraints["forbidden_kinds"] = sorted(set(forbidden))
+    if max_counts:
+        constraints["max_counts"] = max_counts
     if min_counts:
         constraints["min_counts"] = min_counts
     return constraints
@@ -518,10 +487,8 @@ def _normalize_available_element(text: str) -> str | None:
     junk entries don't accidentally allow every kind through the checker."""
     if not text:
         return None
-    token = text.strip().lower().rstrip("s")
+    token = re.sub(r"cavities$", "cavity", text.strip().lower()).rstrip("s")
     kind = _KIND_ALIASES.get(token)
-    if kind is None or kind.startswith("_"):
-        return None
     return kind
 
 
@@ -547,6 +514,10 @@ def derive_lattice_constraints(requirements: ParsedRequirements) -> dict:
             for kind in other["forbidden_kinds"]:
                 if kind not in merged["forbidden_kinds"]:
                     merged["forbidden_kinds"].append(kind)
+        if "max_counts" in other:
+            current = merged.setdefault("max_counts", {})
+            for kind, count in other["max_counts"].items():
+                current[kind] = min(current.get(kind, count), count)
         if "min_counts" in other:
             current = merged.setdefault("min_counts", {})
             for kind, count in other["min_counts"].items():
@@ -561,8 +532,14 @@ def derive_lattice_constraints(requirements: ParsedRequirements) -> dict:
     allowed: list[str] = []
     for entry in requirements.available_elements:
         canonical = _normalize_available_element(entry)
-        if canonical is not None and canonical not in allowed:
-            allowed.append(canonical)
+        kinds = ("hcor", "vcor") if canonical == "_any_corrector" else (canonical,)
+        for kind in kinds:
+            if kind is not None and kind not in allowed:
+                allowed.append(kind)
+    if requirements.available_elements and not allowed:
+        raise ValueError(
+            f"Unknown available elements: {requirements.available_elements}"
+        )
     if allowed:
         merged["allowed_kinds"] = allowed
 
@@ -598,6 +575,12 @@ def check_lattice_against_constraints(
             violations.append(
                 f"user-specified topology requires at least {minimum} "
                 f"{kind}{'s' if minimum != 1 else ''}, lattice has {actual}"
+            )
+    for kind, maximum in (constraints.get("max_counts") or {}).items():
+        actual = counts.get(kind, 0)
+        if actual > maximum:
+            violations.append(
+                f"user requested at most {maximum} {kind}(s), lattice has {actual}"
             )
     allowed = constraints.get("allowed_kinds")
     if allowed:
@@ -644,22 +627,10 @@ _RING_KEYWORDS = re.compile(
 def check_lattice_against_physics(
     lattice: LatticeDesign, requirements: ParsedRequirements
 ) -> list[str]:
-    """Physics-sanity checks between what the goal / objectives ask for and
-    what the emitted lattice can actually provide. Companion to
-    :func:`check_lattice_against_constraints` — that one catches
-    user-specified structural constraints (counts, forbidden kinds);
-    this one catches physics contradictions the LLM's topology missed.
+    """Legacy topology suggestions based on goal keywords.
 
-    Each violation is a natural-language string the retry loop feeds back
-    to the planner as a synthetic prior-attempt reason, so wording should
-    tell the LLM WHY the check fired and WHAT topology change would fix it.
-
-    Deliberately conservative: only fires when the goal / objectives text
-    UNAMBIGUOUSLY names a physics quantity that requires a specific element
-    class. A goal that says "match beta" doesn't trip any check here; a
-    goal that says "correct chromaticity" trips the dispersion check
-    because chromaticity correction requires a sextupole at nonzero η_x,
-    which requires a dipole upstream.
+    These rules assume particular optics arrangements. The design loop uses
+    explicit structural constraints for retries and simulation to test feasibility.
     """
     violations: list[str] = []
     counts: dict[str, int] = {}
@@ -807,23 +778,6 @@ def _synthetic_attempt_for_validation_error(
     )
 
 
-def _combined_violations(
-    lattice: LatticeDesign,
-    requirements: ParsedRequirements,
-    constraints: dict,
-) -> list[str]:
-    """Merge user-constraint and physics-sanity violations into one list.
-
-    Constraint violations first (the user's explicit "exactly two quads"
-    is more load-bearing than an inferred physics rule), physics second.
-    An empty list means the lattice is BOTH structurally compliant AND
-    physically able to reach the goal.
-    """
-    return check_lattice_against_constraints(
-        lattice, constraints
-    ) + check_lattice_against_physics(lattice, requirements)
-
-
 def design_lattice_with_constraint_retry(
     requirements: ParsedRequirements,
     config: LLMRuntimeConfig,
@@ -831,27 +785,14 @@ def design_lattice_with_constraint_retry(
     prior_attempts: list[RetryAttempt] | None = None,
     max_constraint_retries: int = 2,
 ) -> tuple[LatticeDesign, list[str]]:
-    """Design a lattice, re-calling the planner up to N times on constraint
-    violations OR physics-sanity violations.
-
-    Two-tier validation loop:
-      1. User-specified structural constraints (exact counts, forbidden
-         kinds, allowed_kinds) from :func:`check_lattice_against_constraints`.
-      2. Physics-sanity checks (dispersion needed → dipole required, ring
-         goal → bend closure, etc.) from :func:`check_lattice_against_physics`.
-
-    Both classes share the same retry budget — the LLM sees violations from
-    either source as a unified failure reason and produces a new lattice.
-    Returns (final_lattice, remaining_violations) so the caller can decide
-    whether to proceed and warn or abort when violations persist.
-    """
+    """Retry invalid schemas and explicit structural constraints before simulation."""
     constraints = derive_lattice_constraints(requirements)
     attempts: list[RetryAttempt] = list(prior_attempts or [])
 
     design, attempts = _design_lattice_handling_validation(
         requirements, config, completion_client, attempts
     )
-    violations = _combined_violations(design, requirements, constraints)
+    violations = check_lattice_against_constraints(design, constraints)
     if not violations:
         return design, []
 
@@ -861,16 +802,8 @@ def design_lattice_with_constraint_retry(
             lattice=design,
             sim_status="ok",
             verdict_reason=(
-                "Lattice violates the user's hard structural constraints "
-                "OR the physics required by the stated goal: "
+                "Revise the lattice to satisfy these explicit constraints: "
                 + "; ".join(violations)
-                + ". Produce a NEW lattice that resolves EVERY violation "
-                "above. Structural constraints (exact counts / forbidden "
-                "kinds / allowed kinds) are NOT optional — comply first. "
-                "Physics violations mean the topology can't reach the goal "
-                "as emitted — add or remove elements as directed (e.g. "
-                "if the goal needs dispersion, add a Dipole; if ring closure "
-                "fails, adjust bend angles to sum correctly)."
             ),
             verdict_confidence="high",
         )
@@ -878,7 +811,7 @@ def design_lattice_with_constraint_retry(
         design, attempts = _design_lattice_handling_validation(
             requirements, config, completion_client, attempts
         )
-        violations = _combined_violations(design, requirements, constraints)
+        violations = check_lattice_against_constraints(design, constraints)
         if not violations:
             return design, []
     return design, violations

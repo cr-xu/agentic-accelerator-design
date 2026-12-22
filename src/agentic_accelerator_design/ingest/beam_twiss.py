@@ -55,6 +55,14 @@ def cheetah_beam_to_beam_input(beam: Any) -> BeamInput:
         particle=species_name,
         energy_eV=kinetic_eV,
         energy_spread=sigma_p,
+        bunch_length_m=(
+            _finite(beam.sigma_tau, "sigma_tau") if hasattr(beam, "sigma_tau") else None
+        ),
+        bunch_charge_C=(
+            _finite(beam.total_charge, "total_charge")
+            if hasattr(beam, "total_charge")
+            else None
+        ),
         twiss_x=TwissPlane(beta_m=beta_x, alpha=alpha_x),
         twiss_y=TwissPlane(beta_m=beta_y, alpha=alpha_y),
         emittance_x_normalized_m_rad=nemit_x,

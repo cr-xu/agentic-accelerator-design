@@ -277,3 +277,59 @@ def test_parser_use_of_unknown_beamline_raises():
     """
     with pytest.raises(LteParseError, match="NONEXISTENT"):
         parse_lte(text)
+
+
+def test_selected_nested_line_preserves_hardware_and_overrides_use():
+    text = """
+    "S:1": SOLE, L=0.2, B=0.25
+    H: HKICK, KICK=0.002
+    V: VKICK, KICK=-0.001
+    "Quad:1": QUADRUPOLE, L=0.1, K1=2
+    Source: LINE=("S:1", H, V)
+    ThroughQuad: LINE=(Source, "Quad:1")
+    USE, Source
+    """
+    parsed = parse_lte(text, "throughQuad")
+    assert not parsed.warnings
+    s, h, v, q = parsed.lattice.elements
+    assert (s.kind, s.field_T) == ("solenoid", 0.25)
+    assert (h.kind, h.angle_rad) == ("hcor", 0.002)
+    assert (v.kind, v.angle_rad) == ("vcor", -0.001)
+    assert (q.kind, q.name, q.k1_1_per_m2) == ("quadrupole", "Quad:1", 2)
+    with pytest.raises(LteParseError, match="Available: Source, ThroughQuad"):
+        parse_lte(text, "missing")
+
+
+def test_cheetah_resolves_elegant_assignments_and_element_inheritance():
+    parsed = parse_lte("""
+        base_length = 0.1
+        Base: QUADRUPOLE, L=base_length, K1=3
+        MyQuad: Base, K1=2
+        Arm: LINE=(MyQuad)
+    """)
+    (quad,) = parsed.lattice.elements
+    assert (quad.name, quad.kind, quad.length_m, quad.k1_1_per_m2) == (
+        "MyQuad",
+        "quadrupole",
+        0.1,
+        2,
+    )
+
+
+def test_solenoid_uses_elegant_normalized_strength_when_nonzero():
+    parsed = parse_lte("S: SOLE, L=0.2, KS=-4, B=0.1\nLINE1: LINE=(S)")
+    assert parsed.lattice.elements[0].k_1_per_m == -2
+
+
+def test_rfdf_parser_converts_crest_to_quarter_cycle_and_preserves_tilt():
+    import math
+
+    parsed = parse_lte(
+        "D: RFDF,L=0.1,VOLTAGE=2000,FREQUENCY=1.3e9,PHASE=0,TILT=0.4,N_KICKS=1\nA: LINE=(D)"
+    )
+    (element,) = parsed.lattice.elements
+    assert parsed.warnings == []
+    assert element.kind == "transverse_deflecting_cavity"
+    assert element.phase_rad == pytest.approx(math.pi / 2)
+    assert element.tilt_rad == pytest.approx(0.4)
+    assert element.voltage_V == 2000

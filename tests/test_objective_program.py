@@ -391,52 +391,31 @@ def test_run_optimization_program_reads_elegant_matrix_r_cumulative():
     if not ok:
         pytest.skip(f"ElegantBackend not available: {reason}")
 
-    reqs = _requirements(["minimize final beta"])
-    # Real objectives don't matter for this test — we just need BO to call
-    # the program repeatedly and the program to read matrix_R_cumulative.
+    reqs = _requirements(["minimize squared R12"])
     lattice = _two_quad_lattice()
-    problem = build_optimization_problem(lattice, reqs)
     program = ObjectiveProgram(
         name="reads_elegant_matrix",
+        expected_keys=["r12_squared"],
         source=(
             "def objective(sim_output):\n"
-            "    exit = sim_output.per_element_full[-1]\n"
-            "    if exit.matrix_R_cumulative is None:\n"
+            "    matrix = sim_output.per_element_full[-1].matrix_R_cumulative\n"
+            "    if matrix is None:\n"
             "        return None\n"
-            "    r12 = exit.matrix_R_cumulative[0][1]\n"
-            "    # Use R_12 as a proxy — value moves with quad strengths,\n"
-            "    # so BO has a real surface to optimize.\n"
-            "    return {\n"
-            "        'final_beta_x': float(sim_output.result.outgoing.beta_x_m),\n"
-            "        'final_beta_y': float(sim_output.result.outgoing.beta_y_m),\n"
-            "    }\n"
+            "    return {'r12_squared': matrix[0][1] ** 2}\n"
         ),
     )
-    # Force the elegant backend for this optimization loop.
-    from agentic_accelerator_design import optimization as opt_module
-
-    orig_simulate_design_full = opt_module.simulate_design_full
-
-    def _elegant_simulate_full(beam, tuned, **kwargs):
-        kwargs.setdefault("backend", "elegant")
-        kwargs["backend"] = "elegant"
-        return orig_simulate_design_full(beam, tuned, **kwargs)
-
-    try:
-        opt_module.simulate_design_full = _elegant_simulate_full
-        result = run_optimization(
-            problem=problem,
-            beam=resolved_beam(reqs),
-            lattice=lattice,
-            requirements=reqs,
-            random_evaluations=2,
-            bayes_evaluations=2,
-            seed=1,
-            objective_program=program,
-        )
-    finally:
-        opt_module.simulate_design_full = orig_simulate_design_full
-
+    problem = build_optimization_problem(lattice, reqs, objective_program=program)
+    result = run_optimization(
+        problem=problem,
+        beam=resolved_beam(reqs),
+        lattice=lattice,
+        requirements=reqs,
+        random_evaluations=2,
+        bayes_evaluations=2,
+        seed=1,
+        objective_program=program,
+        backend="elegant",
+    )
     assert result.status == "ok"
     assert result.best_loss is not None
     import math

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 
 from ..models import BeamInput, LatticeDesign
@@ -12,7 +13,16 @@ from ..simulation import augment_lattice_units
 # warning string is returned alongside — that way tracking continues but
 # the caller knows the physics is a stand-in.
 FULLY_MAPPED_KINDS: frozenset[str] = frozenset(
-    {"drift", "quadrupole", "sextupole", "octupole", "dipole", "monitor", "marker"}
+    {
+        "drift",
+        "quadrupole",
+        "sextupole",
+        "octupole",
+        "dipole",
+        "monitor",
+        "marker",
+        "transverse_deflecting_cavity",
+    }
 )
 
 
@@ -78,6 +88,14 @@ def _element_definition(el, elegant_name: str) -> tuple[str, str | None]:
                 f"E1={el.edge_angle_in_rad:.12g},E2={el.edge_angle_out_rad:.12g},"
                 f"HGAP={el.gap_m / 2.0:.12g},FINT={el.fringe_field_integral:.12g}"
             ),
+            None,
+        )
+    if kind == "transverse_deflecting_cavity":
+        phase_deg = 90.0 - math.degrees(el.phase_rad)
+        return (
+            f"{elegant_name}: RFDF,L={L:.12g},VOLTAGE={el.voltage_V:.12g},"
+            f"FREQUENCY={el.frequency_Hz:.12g},PHASE={phase_deg:.12g},"
+            f"TILT={el.tilt_rad:.12g},N_KICKS=1",
             None,
         )
     if kind == "monitor":
