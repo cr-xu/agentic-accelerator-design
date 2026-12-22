@@ -99,7 +99,7 @@ def test_argo_provider_can_be_inferred_from_base_url():
         {
             "AAD_MODEL": "claudeopus47",
             "AAD_API_KEY": "test-user",
-            "AAD_API_BASE": "https://argo-bridge.cels.anl.gov",
+            "AAD_API_BASE": "https://apps.inside.anl.gov/argoapi/v1",
         }
     )
 

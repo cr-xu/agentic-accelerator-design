@@ -15,15 +15,23 @@ import math
 
 from pydantic import BaseModel
 
-from .models import BeamInput, LatticeDesign, ParsedRequirements, TwissPoint
+from .models import (
+    BeamInput,
+    LatticeDesign,
+    ParsedRequirements,
+    TwissPoint,
+    beam_for_pipeline,
+)
 from .simulation import (
     REST_MASS_eV,
-    _as_float,
-    _build_cheetah_element,
-    _safe_dispersion,
     gradient_to_k1,
     sextupole_gradient_to_k2,
     total_energy_eV,
+)
+from .simulation_backends.cheetah import (
+    _as_float,
+    _build_cheetah_element,
+    _safe_dispersion,
 )
 
 DEFAULT_DELTA = 1.0e-3
@@ -144,7 +152,11 @@ def compute_chromaticity(
     propagation, not three perturbed-energy particle tracks.
     """
     del seed, delta, num_particles  # signature-only; no longer used
-    beam = requirements.beam
+    # beam_for_pipeline (not resolved_beam) so periodic runs get a synthetic
+    # reference beam whose particle + energy still let the k1 → ξ formula
+    # compute; the placeholder Twiss/emittance values are irrelevant here
+    # since the loop only reads element strengths + the propagated Twiss.
+    beam = beam_for_pipeline(requirements)
 
     points = _propagate_twiss(beam, lattice)
     if points is None:

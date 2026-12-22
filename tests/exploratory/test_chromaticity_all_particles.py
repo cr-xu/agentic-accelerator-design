@@ -15,6 +15,7 @@ import pytest
 
 from agentic_accelerator_design.chromaticity import compute_chromaticity
 from agentic_accelerator_design.models import (
+    BeamDescription,
     BeamInput,
     Dipole,
     Drift,
@@ -41,8 +42,8 @@ def _beam(particle: str = "electron", energy_eV: float = 1.0e9) -> BeamInput:
 
 def _reqs(beam: BeamInput) -> ParsedRequirements:
     return ParsedRequirements(
-        summary="exploratory",
-        beam=beam,
+        goal="exploratory",
+        incoming=BeamDescription(beam=beam),
         notes=NotesBundle(),
     )
 

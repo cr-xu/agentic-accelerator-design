@@ -150,6 +150,11 @@ venv.bak/
 # Local run artifacts
 runs/
 
+# M4 objective-memory library: LLM-written objective functions accumulate
+# here across runs. Per-project by default; users who want to check them in
+# can remove this line and commit intentionally.
+.aad-objectives/
+
 # Spyder project settings
 .spyderproject
 .spyproject

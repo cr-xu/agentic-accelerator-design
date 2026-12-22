@@ -6,15 +6,19 @@ import asyncio
 import datetime as _dt
 import hashlib
 import json
+import logging
+import math
+import os
 import re
 import shutil
 import threading
 import uuid
 from collections.abc import AsyncIterator
+from dataclasses import asdict
 from pathlib import Path
 
 import uvicorn
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ValidationError
@@ -22,52 +26,107 @@ from starlette.types import Scope
 
 from .chromaticity import Chromaticity, compute_chromaticity
 from .config import resolve_report_llm_config
+from .ingest import (
+    BeamFormatError,
+    BeamStatisticsError,
+    LteParseError,
+    cheetah_beam_to_beam_input,
+    parse_lte,
+    read_beam_file,
+)
+from .ingest.lte_parser import lattice_lines
 from .models import (
+    BeamDescription,
+    BeamFileReference,
+    BeamInput,
+    GaussianProfile,
     LatticeDesign,
+    NotesBundle,
     OptimizationProblem,
     OptimizationResult,
     ParsedRequirements,
+    PeriodicSolution,
     RetryAttempt,
     SimulationResult,
     SparseVerdict,
+    StagePlan,
+    StageResult,
+    VerificationSummary,
+    VocsOverride,
+    VocsVariable,
+    beam_for_pipeline,
+    is_periodic_run,
+)
+from .objectives_templates import (
+    CHROMATICITY_KEYS,
+    SCORABLE_MATCH_KEYS,
+)
+from .objectives_transform import (
+    ObjectiveProgram,
+    ObjectivesUnprocessable,
+    render_objective_program,
 )
 from .optimization import (
     apply_parameters,
     build_optimization_problem,
-    prune_nondispersive_sextupoles,
+    resolve_objective_keys,
     run_optimization,
     split_budget,
     suggest_budget,
+    validate_objective_sample,
 )
-from .parser import parse_requirements
+from .orchestrator import derive_stage_plan, run_stage_plan
+from .parser import (
+    build_beam_summary,
+    build_lattice_summary,
+    parse_requirements,
+)
 from .planner import design_lattice_with_constraint_retry
-from .reporter import generate_report, judge_sparse_eval
-from .simulation import augment_lattice_units, simulate_design
+from .reporter import (
+    build_deterministic_report,
+    generate_report,
+    judge_sparse_eval,
+    judge_stage_result,
+)
+from .run_config import (
+    _VALID_MODES,
+    DEFAULT_RUN_MODE,
+    RunConfig,
+    get_current_mode,
+    load_run_config_from_env,
+    max_budget,
+    max_plan_redesigns,
+    max_stage_retries,
+    set_current_mode,
+)
+from .simulation import augment_lattice_units, simulate_design, simulate_design_full
+from .simulation_backends import get_backend
+from .simulation_backends.output import SimulationOutput
+from .verification import compute_verification, plan_verification
+
+logger = logging.getLogger(__name__)
 
 _FRIENDLY_LABELS = {
-    "summary": "Summary",
-    "beam.particle": "Beam · Particle",
-    "beam.energy_eV": "Beam · Energy",
-    "beam.energy_spread": "Beam · σ_E / E",
-    "beam.bunch_charge_C": "Beam · Bunch charge",
-    "beam.bunch_length_m": "Beam · σ_z",
-    "beam.emittance_x_normalized_m_rad": "Beam · ε_x norm",
-    "beam.emittance_y_normalized_m_rad": "Beam · ε_y norm",
-    "beam.twiss_x.beta_m": "Incoming Twiss · β_x",
-    "beam.twiss_x.alpha": "Incoming Twiss · α_x",
-    "beam.twiss_x.dispersion_m": "Incoming Twiss · η_x",
-    "beam.twiss_x.dispersion_prime": "Incoming Twiss · η'_x",
-    "beam.twiss_y.beta_m": "Incoming Twiss · β_y",
-    "beam.twiss_y.alpha": "Incoming Twiss · α_y",
-    "beam.twiss_y.dispersion_m": "Incoming Twiss · η_y",
-    "beam.twiss_y.dispersion_prime": "Incoming Twiss · η'_y",
-    "target.beta_x_m": "Target · β_x",
-    "target.alpha_x": "Target · α_x",
-    "target.beta_y_m": "Target · β_y",
-    "target.alpha_y": "Target · α_y",
-    "target.dispersion_x_m": "Target · η_x",
-    "target.dispersion_y_m": "Target · η_y",
-    "objective": "Objective",
+    "goal": "Goal",
+    "incoming.described.beam.particle": "Beam · Particle",
+    "incoming.described.beam.energy_eV": "Beam · Energy",
+    "incoming.described.beam.energy_spread": "Beam · σ_E / E",
+    "incoming.described.beam.bunch_charge_C": "Beam · Bunch charge",
+    "incoming.described.beam.bunch_length_m": "Beam · σ_z",
+    "incoming.described.beam.emittance_x_normalized_m_rad": "Beam · ε_x norm",
+    "incoming.described.beam.emittance_y_normalized_m_rad": "Beam · ε_y norm",
+    "incoming.described.beam.twiss_x.beta_m": "Incoming Twiss · β_x",
+    "incoming.described.beam.twiss_x.alpha": "Incoming Twiss · α_x",
+    "incoming.described.beam.twiss_x.dispersion_m": "Incoming Twiss · η_x",
+    "incoming.described.beam.twiss_x.dispersion_prime": "Incoming Twiss · η'_x",
+    "incoming.described.beam.twiss_y.beta_m": "Incoming Twiss · β_y",
+    "incoming.described.beam.twiss_y.alpha": "Incoming Twiss · α_y",
+    "incoming.described.beam.twiss_y.dispersion_m": "Incoming Twiss · η_y",
+    "incoming.described.beam.twiss_y.dispersion_prime": "Incoming Twiss · η'_y",
+    "incoming.file.path": "Beam · File path",
+    "objectives": "Objectives",
+    "constraints": "Constraints",
+    "available_elements": "Available elements",
     "notes.beam": "Notes · Beam",
     "notes.lattice": "Notes · Lattice",
     "notes.goal": "Notes · Goal",
@@ -120,8 +179,36 @@ class Run:
         self.simulation_result: SimulationResult | None = None
         self.optimization_problem: OptimizationProblem | None = None
         self.optimization_result: OptimizationResult | None = None
+        self.optimization_skip_reason: str | None = None
         self.sparse_eval_result: OptimizationResult | None = None
         self.sparse_verdict: SparseVerdict | None = None
+        # Populated once per run by _populate_objective_program. The
+        # ObjectiveProgram's expected_keys drive BO's residual vocabulary
+        # directly; expected_targets carries the per-key numeric target the
+        # user asked for (template path) or None (LLM path — targets baked
+        # into the source formula). No typed-class intermediate.
+        self.objective_program: ObjectiveProgram | None = None
+        # Populated by _stages_step: the derived multi-stage plan (None
+        # when derive_stage_plan can't produce one — e.g. empty objectives
+        # — in which case the legacy single-stage
+        # _optimization_step runs as a fallback). stage_results carries
+        # per-stage outcomes; stage_ids is the flat id list persisted on
+        # result.json so /api/run's read-shim can enumerate stage bundles.
+        self.stage_plan: StagePlan | None = None
+        self.stage_results: list[StageResult] = []
+        self.stage_ids: list[str] = []
+        # A2b outer-loop state. When the orchestrator emits
+        # stage_redesign_requested (judge voted next_action=redesign_topology
+        # on some stage), the server-side handler captures the failing
+        # lattice + judge reason here so _run_post_confirm's outer while
+        # loop can hand them to the planner as a synthetic RetryAttempt
+        # and re-run the stages. The counter caps the loop at
+        # max_plan_redesigns(config) so an over-eager judge can't spin.
+        self.redesign_history: list[dict] = []
+        self.plan_redesign_count: int = 0
+        self.pending_redesign_reason: str | None = None
+        self.pending_redesign_failing_lattice: LatticeDesign | None = None
+        self.pending_redesign_stage_id: str | None = None
         self.budget_event = threading.Event()
         self.budget_value: int | None = None
         self.tuned_lattice: LatticeDesign | None = None
@@ -132,6 +219,8 @@ class Run:
         self.max_retries: int = 24
         self.max_no_improvement_streak: int = 4
         self.best_lattice: LatticeDesign | None = None
+        self.simulation_output: SimulationOutput | None = None
+        self.best_simulation_output: SimulationOutput | None = None
         self.best_simulation: SimulationResult | None = None
         self.best_sparse_result: OptimizationResult | None = None
         self.best_sparse_verdict: SparseVerdict | None = None
@@ -140,6 +229,19 @@ class Run:
         self._history_finalized: bool = False
         self.chromaticity: Chromaticity | None = None
         self.tuned_chromaticity: Chromaticity | None = None
+        self.verification_summary: VerificationSummary | None = None
+        # Read fresh per run so tests using monkeypatch.setenv see current
+        # values without needing to reload the module.
+        self.config: RunConfig = load_run_config_from_env()
+        # Populated when the caller supplied files via StartRequest;
+        # None means the LLM path runs as before.
+        self.lattice_line: str | None = None
+        self.lattice_file_path: str | None = None
+        self.beam_file_path: str | None = None
+        # Optional user-declared VOCS override (fast path only). Empty
+        # dict/list mean "no override" — auto-derive as usual.
+        self.user_variables: dict[str, VocsVariable] | None = None
+        self.user_objectives: list[str] = []
 
     def push(self, event: str, data: object | None = None) -> None:
         """Safe to call from any thread."""
@@ -184,6 +286,20 @@ class Run:
 class StartRequest(BaseModel):
     prompt: str
     requirements: dict | None = None
+    # Server-side path to an Elegant .lte file. When set, the LLM design
+    # loop is skipped and the parsed lattice is used directly.
+    lattice_file_path: str | None = None
+    lattice_line: str | None = None
+    # Server-side path to a particle-beam distribution file (openPMD HDF5,
+    # Elegant SDDS, or Cheetah pickle — dispatched by content sniffing,
+    # any extension accepted). When set, the LLM parser is bypassed for
+    # beam construction; Twiss + emittance come from the file.
+    beam_file_path: str | None = None
+    # Optional user-declared VOCS override for the optimization-only fast
+    # path. When variables is non-empty it REPLACES auto-derived variables;
+    # when objectives is non-empty it REPLACES prompt-derived objectives.
+    # Fields that are empty fall back to the same defaults as the LLM path.
+    vocs: VocsOverride | None = None
 
 
 class RunIdRequest(BaseModel):
@@ -220,7 +336,12 @@ async def api_events(run_id: str):
                 try:
                     item = await asyncio.wait_for(queue.get(), timeout=15.0)
                 except asyncio.TimeoutError:
-                    yield ": keepalive\n\n"
+                    # Real event (not a comment) so EventSource-side handlers
+                    # can observe it — needed to visualize a beating pulse
+                    # in the run header on long-running (hpc) sessions and
+                    # to detect a stalled socket that hasn't triggered
+                    # onerror yet (>45 s gap → client force-reconnects).
+                    yield "event: heartbeat\ndata: {}\n\n"
                     continue
                 if item is None:
                     return
@@ -233,6 +354,46 @@ async def api_events(run_id: str):
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+@app.post("/api/upload")
+async def api_upload(kind: str, file: UploadFile = File(...)) -> dict:
+    """Persist an uploaded file for a subsequent /api/start fast-path call.
+
+    Client posts the raw multipart; server writes it under
+    ``runs/uploads/<random>/<safe-basename>`` and returns the absolute path
+    the client should thread into ``StartRequest.lattice_file_path`` or
+    ``.beam_file_path``. Kept separate from ``/api/start`` because the
+    upload and the run are naturally independent — a user may upload once
+    and start several runs against the same lattice/beam.
+
+    ``kind`` must be ``"lattice"`` or ``"beam"`` and gates the file
+    extension: lattice uploads must end in ``.lte``, beam uploads accept
+    any extension (the beam reader dispatches by content sniff).
+    """
+    if kind not in {"lattice", "beam"}:
+        raise HTTPException(status_code=400, detail=f"unknown kind {kind!r}")
+    raw_name = os.path.basename(file.filename or "").strip() or "upload"
+    safe_name = "".join(c for c in raw_name if c.isalnum() or c in "._-") or "upload"
+    if kind == "lattice" and not safe_name.lower().endswith(".lte"):
+        raise HTTPException(status_code=400, detail="lattice uploads must end in .lte")
+    dest_dir = _runs_dir / "uploads" / uuid.uuid4().hex[:12]
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_path = dest_dir / safe_name
+    contents = await file.read()
+    result = {"path": str(dest_path.resolve()), "size": str(len(contents))}
+    if kind == "lattice":
+        try:
+            names, default = lattice_lines(contents.decode())
+        except (UnicodeError, LteParseError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not names:
+            raise HTTPException(
+                status_code=400, detail="No LINE definitions in lattice"
+            )
+        result.update(lines=names, default_line=default)
+    dest_path.write_bytes(contents)
+    return result
 
 
 @app.post("/api/start")
@@ -250,6 +411,35 @@ async def api_start(req: StartRequest):
                 status_code=400, detail=_format_validation_error(exc)
             ) from exc
 
+    if (
+        prefilled
+        and isinstance(prefilled.incoming, GaussianProfile)
+        and not req.beam_file_path
+    ):
+        try:
+            prefilled.incoming.tracking_input()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if req.lattice_line and not req.lattice_file_path:
+        raise HTTPException(
+            status_code=400, detail="lattice_line requires a lattice file"
+        )
+    run.lattice_line = req.lattice_line
+    if req.lattice_file_path is not None or req.beam_file_path is not None:
+        errors = _validate_ingest_paths(req.lattice_file_path, req.beam_file_path)
+        if errors:
+            raise HTTPException(status_code=400, detail="; ".join(errors))
+        run.lattice_file_path = req.lattice_file_path
+        run.beam_file_path = req.beam_file_path
+
+    if req.vocs is not None:
+        # Empty dict/list means "no override" — leave the Run defaults so the
+        # auto-derivation runs as if vocs hadn't been supplied at all.
+        if req.vocs.variables:
+            run.user_variables = dict(req.vocs.variables)
+        if req.vocs.objectives:
+            run.user_objectives = list(req.vocs.objectives)
+
     app.state.runs[run_id] = run
     thread = threading.Thread(
         target=_run_pipeline,
@@ -258,6 +448,37 @@ async def api_start(req: StartRequest):
     )
     thread.start()
     return {"run_id": run_id}
+
+
+def _validate_ingest_paths(
+    lattice_file_path: str | None, beam_file_path: str | None
+) -> list[str]:
+    """Cheap up-front validation for user-supplied file paths.
+
+    Rejects paths that don't exist, aren't files, or (for lattice files)
+    aren't `.lte`. Beam files accept arbitrary extensions — the beam
+    reader dispatches by content sniffing — but we still confirm the
+    path resolves to an actual readable file before starting a run.
+    """
+    errors: list[str] = []
+    if lattice_file_path is not None:
+        p = Path(lattice_file_path)
+        if not p.exists():
+            errors.append(f"lattice_file_path {lattice_file_path!r} does not exist")
+        elif not p.is_file():
+            errors.append(f"lattice_file_path {lattice_file_path!r} is not a file")
+        elif p.suffix.lower() != ".lte":
+            errors.append(
+                f"lattice_file_path {lattice_file_path!r} must end in .lte "
+                f"(got {p.suffix!r})"
+            )
+    if beam_file_path is not None:
+        p = Path(beam_file_path)
+        if not p.exists():
+            errors.append(f"beam_file_path {beam_file_path!r} does not exist")
+        elif not p.is_file():
+            errors.append(f"beam_file_path {beam_file_path!r} is not a file")
+    return errors
 
 
 @app.post("/api/stop")
@@ -273,11 +494,55 @@ async def api_stop(req: RunIdRequest):
 @app.post("/api/set_budget")
 async def api_set_budget(req: BudgetRequest):
     run = _get_run(req.run_id)
-    if not (1 <= req.budget <= 500):
-        raise HTTPException(status_code=400, detail="Budget must be between 1 and 500.")
+    cap = max_budget(run.config)
+    if not (1 <= req.budget <= cap):
+        raise HTTPException(
+            status_code=400,
+            detail=(f"Budget must be between 1 and {cap} in {run.config.mode!r} mode."),
+        )
     run.budget_value = req.budget
     run.budget_event.set()
     return {"ok": True}
+
+
+class SetModeRequest(BaseModel):
+    mode: str
+
+
+@app.get("/api/mode")
+async def api_get_mode():
+    """Return the effective mode + the modes the UI switcher can offer."""
+    return {
+        "mode": get_current_mode(),
+        "default": DEFAULT_RUN_MODE,
+        "available": sorted(_VALID_MODES),
+    }
+
+
+@app.post("/api/mode")
+async def api_set_mode(req: SetModeRequest):
+    """Switch the process-wide mode override. Rejects the switch while a
+    run is active — mid-flight mode changes would confuse the pipeline
+    (budget caps, retry caps, and autonomy branch all key off the mode
+    that was frozen at run start via _emit_run_meta)."""
+    active = [
+        rid
+        for rid, r in app.state.runs.items()
+        if not r._done and not r.stop_event.is_set()
+    ]
+    if active:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Cannot switch mode while {len(active)} run(s) are active. "
+                f"Stop the run first."
+            ),
+        )
+    try:
+        canon = set_current_mode(req.mode)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"mode": canon}
 
 
 @app.get("/api/runs")
@@ -351,34 +616,822 @@ async def api_run(run_id: str):
         else:
             artifacts[key] = path.read_text()
     result["artifacts"] = artifacts
+    # Dual-emit: return per-stage artifact bundles alongside the flat
+    # ``artifacts`` map. Legacy runs (no ``stage_ids`` key) get a synthetic
+    # ``"legacy"`` stage so the frontend has one code path. Commit 5 does
+    # the JS reshaping; today's frontend ignores the new key silently.
+    result["stages"] = _load_stage_bundles(run_dir, result)
+    # Surface the persisted run_meta so past-run rehydrate can render the
+    # same mode/backend pills the live SSE handler renders. Older runs
+    # written before C6 won't have it — returning None keeps the client
+    # code path uniform (`if data.run_meta`) rather than 404-branching.
+    run_meta_path = run_dir / "run_meta.json"
+    if run_meta_path.exists():
+        try:
+            result["run_meta"] = json.loads(run_meta_path.read_text())
+        except json.JSONDecodeError:
+            result["run_meta"] = None
+    else:
+        result["run_meta"] = None
     return result
+
+
+def _load_stage_bundles(run_dir, result_json: dict) -> list[dict]:
+    stage_ids = result_json.get("stage_ids") or []
+    if not stage_ids:
+        # Legacy shape: synthesize one bundle whose artifacts point at the
+        # top-level flat files so the reader has a uniform structure.
+        return [
+            {
+                "id": "legacy",
+                "artifacts": dict(result_json.get("artifacts", {})),
+            }
+        ]
+    bundles: list[dict] = []
+    for sid in stage_ids:
+        stage_dir = run_dir / "stages" / sid
+        if not stage_dir.exists() or not stage_dir.is_dir():
+            continue
+        bundle_artifacts: dict[str, object] = {}
+        for entry in sorted(stage_dir.iterdir()):
+            if not entry.is_file():
+                continue
+            key = entry.stem
+            if entry.suffix == ".json":
+                bundle_artifacts[key] = json.loads(entry.read_text())
+            else:
+                bundle_artifacts[key] = entry.read_text()
+        bundles.append({"id": sid, "artifacts": bundle_artifacts})
+    return bundles
+
+
+def _emit_run_meta(run: Run, requirements: ParsedRequirements | None = None) -> None:
+    """Push a run_meta event with the mode + backend info the UI needs to
+    render a mode-aware layout (autonomous vs gated), then persist the
+    same payload as run_meta.json so past-run rehydrate can render the
+    matching pills without inventing a synthesis path. Fired once per
+    run, right at the top of _run_pipeline so every SSE consumer knows
+    the mode before any other event lands.
+    """
+    plan = plan_verification(
+        run.config, periodic=requirements is not None and is_periodic_run(requirements)
+    )
+    payload = {
+        "run_id": run.run_id,
+        "mode": run.config.mode,
+        "autonomous": _mode_is_autonomous(run.config),
+        "primary_backend": plan.primary_backend,
+        "verifier_backend": plan.verifier_backend,
+        "max_budget": max_budget(run.config),
+        "max_stage_retries": max_stage_retries(run.config),
+        "seed": run.seed,
+        "lattice_line": run.lattice_line,
+        "input_files": {"lattice": run.lattice_file_path, "beam": run.beam_file_path},
+        "fast_path": {
+            "lattice": run.lattice_file_path is not None,
+            "beam": run.beam_file_path is not None,
+        },
+        "started_at": _dt.datetime.now(_dt.timezone.utc).isoformat(),
+    }
+    run.push("run_meta", payload)
+    _save_artifact(run, "run_meta.json", payload)
+
+
+def _run_post_confirm(run: Run) -> None:
+    """Run the pipeline chain that starts once ``confirmed_requirements``
+    is set: design → budget → stages → report. Shared between the
+    explicit-prefill path (user or fast-path supplied requirements) and
+    the hpc-mode auto-confirm path (LLM parsed, mode is autonomous so we
+    don't wait for a human Confirm click).
+
+    A2b outer redesign loop: after ``_stages_step`` finishes, if the
+    orchestrator captured a ``stage_redesign_requested`` vote on
+    ``run.pending_redesign_reason`` AND we're still under the run mode's
+    ``max_plan_redesigns`` cap, re-invoke the planner with the failing
+    lattice as a synthetic ``RetryAttempt`` and re-run the stages. This
+    lets the judge escape a wrong-topology situation without the run
+    ending in a suboptimal lattice.
+    """
+    if not _guard_incoming_beam(run):
+        return
+    _apply_user_objectives(run)
+    _populate_objective_program(run)
+    if _design_loop(run):
+        if _budget_step(run):
+            _stages_step(run)
+            # Outer redesign loop. Each iteration consumes a pending
+            # redesign vote (if any), asks the planner for a fresh
+            # topology, resets the mid-pipeline state, and re-runs
+            # stages. The cap-check lives inside _consume_pending_redesign
+            # so a single well-placed exit condition governs the loop.
+            while _consume_pending_redesign(run):
+                _stages_step(run)
+    _report_step(run)
+
+
+def _snapshot_failing_stage(run: Run, stage_id: str | None) -> dict[str, object]:
+    """Extract a physics snapshot from the stage that voted
+    ``redesign_topology`` so the planner's retry prompt shows the LLM
+    what the OPTIMIZER actually produced, not just the judge's
+    compressed critique.
+
+    Observables-agnostic by design — nothing hardcodes Twiss or a
+    particular backend. Whatever the ObjectiveProgram's residual dict
+    returned is what surfaces as ``residuals``; whatever the
+    SimulationOutput populated (Twiss exit for every backend, plus
+    twiss_scalars / matrix_R_cumulative / normalized-emittance fields
+    when the backend exposes them) surfaces as ``observables``. That
+    way a run whose LLM wrote a custom momentum-resolution objective
+    sees R_16 in the snapshot alongside the residual; a ring-tuning
+    run sees ν, ξ, α_c; a Twiss-match run sees β and α. The planner's
+    retry-prompt renderer walks whatever's populated without knowing
+    the field list up front.
+
+    Reads ``run.stage_results`` (populated by ``run_stage_plan`` before
+    ``_stages_step`` returns) for the winning attempt of ``stage_id``,
+    plus ``run.objective_program`` for the LLM-authored rationale
+    that BO minimized against. Returns a dict with keys that map 1:1
+    onto :class:`RetryAttempt`'s A2c optional fields; missing keys
+    (unknown stage_id, no optimization_result, etc.) simply don't get
+    populated on the RetryAttempt and the retry-prompt renderer omits
+    them.
+    """
+    snapshot: dict[str, object] = {}
+    if stage_id is None:
+        return snapshot
+    stage_result = next((r for r in run.stage_results if r.stage_id == stage_id), None)
+    if stage_result is None:
+        return snapshot
+    opt = stage_result.optimization_result
+    if opt is not None:
+        snapshot["best_loss"] = opt.best_loss
+        snapshot["initial_loss"] = opt.initial_loss
+        snapshot["loss_trace_sample"] = _sample_loss_trace(opt.iterations)
+        # Residuals: the exact dict BO minimized at its best point. This
+        # IS the ObjectiveProgram's return value — whatever residual
+        # keys the LLM chose (canonical or custom), the planner sees
+        # them here.
+        if opt.best_losses is not None:
+            snapshot["residuals"] = _sanitize_residuals(opt.best_losses)
+    sim = stage_result.simulation_result
+    if sim is not None and sim.status == "ok":
+        observables = stage_result.exit_observables or _collect_lattice_observables(
+            sim, run
+        )
+        if observables:
+            snapshot["observables"] = observables
+    rationale = (
+        stage_result.problem.objective_description if stage_result.problem else None
+    )
+    if not rationale and run.objective_program is not None:
+        rationale = run.objective_program.rationale
+    if rationale:
+        snapshot["objective_program_rationale"] = rationale[:400]
+    return snapshot
+
+
+def _sanitize_residuals(losses: dict[str, float]) -> dict[str, float]:
+    """Keep only finite float residuals from ``losses``. NaN / inf
+    would render as ``nan`` / ``inf`` in the prompt which the LLM
+    might misread as a well-defined target — better to drop those
+    keys entirely and let the planner see 'this residual wasn't
+    reported'."""
+    clean: dict[str, float] = {}
+    for k, v in losses.items():
+        try:
+            fv = float(v)
+        except TypeError, ValueError:
+            continue
+        if math.isfinite(fv):
+            clean[k] = fv
+    return clean
+
+
+def _collect_lattice_observables(sim: SimulationResult, run: Run) -> dict[str, float]:
+    """Adaptive walk of everything the tuned lattice's simulation
+    populated that's worth showing the planner LLM. Never fails —
+    missing fields simply don't appear in the returned dict.
+
+    Sources:
+      * ``SimulationResult.outgoing`` (always available) — exit Twiss
+        (β, α, σ, η, energy).
+      * ``run.tuned_chromaticity`` — ξ_x, ξ_y (populated when the run
+        included chromaticity objectives; the reporter uses the same
+        surface).
+      * Twiss scalars from ring runs (α_c, ν_x, ν_y, U_0, damping
+        times) — not directly reachable from the flat SimulationResult;
+        deferred until the pipeline caches the SimulationOutput
+        subclass on Run (documented in module docstring).
+    """
+    obs: dict[str, float] = {}
+    out = sim.outgoing
+    for field, label in (
+        ("beta_x_m", "beta_x [m]"),
+        ("alpha_x", "alpha_x"),
+        ("beta_y_m", "beta_y [m]"),
+        ("alpha_y", "alpha_y"),
+        ("sigma_x_m", "sigma_x [m]"),
+        ("sigma_y_m", "sigma_y [m]"),
+        ("dispersion_x_m", "dispersion_x [m]"),
+        ("dispersion_y_m", "dispersion_y [m]"),
+    ):
+        val = getattr(out, field, None)
+        if val is None:
+            continue
+        try:
+            fv = float(val)
+        except TypeError, ValueError:
+            continue
+        if not math.isfinite(fv):
+            continue
+        # Drop rows that read as pure noise (zero dispersion on a
+        # dispersion-free lattice would clutter the prompt without
+        # signal). Twiss β / α always show — they're never
+        # meaningfully "trivially zero".
+        if field.startswith("dispersion_") and abs(fv) < 1.0e-12:
+            continue
+        if field.startswith("sigma_") and abs(fv) < 1.0e-15:
+            continue
+        obs[label] = fv
+    # Ring-adjacent scalars the pipeline caches separately from the
+    # SimulationResult when a run's problem includes chromaticity.
+    chrom = run.tuned_chromaticity or run.chromaticity
+    if chrom is not None and chrom.well_defined:
+        if chrom.xi_x is not None:
+            obs["chromaticity_x"] = float(chrom.xi_x)
+        if chrom.xi_y is not None:
+            obs["chromaticity_y"] = float(chrom.xi_y)
+    return obs
+
+
+def _sample_loss_trace(iterations: list) -> list[float] | None:
+    """Downsample the loss trace to at most 6 finite floats — first,
+    best, last, plus up to 3 interior samples evenly spaced. Returns
+    ``None`` when there's nothing worth showing (empty trace, all-None
+    losses)."""
+    if not iterations:
+        return None
+    losses = [
+        float(it.loss)
+        for it in iterations
+        if it.loss is not None
+        and isinstance(it.loss, (int, float))
+        and math.isfinite(float(it.loss))
+    ]
+    if not losses:
+        return None
+    if len(losses) <= 6:
+        return losses
+    # First, three evenly-spaced interior, last. Then add the best
+    # separately if it isn't already one of those.
+    n = len(losses)
+    picks = [0, n // 4, n // 2, (3 * n) // 4, n - 1]
+    sampled = [losses[i] for i in sorted(set(picks))]
+    best_i = min(range(n), key=lambda i: losses[i])
+    if losses[best_i] not in sampled:
+        sampled.append(losses[best_i])
+        sampled.sort()
+    return sampled
+
+
+def _consume_pending_redesign(run: Run) -> bool:
+    """When the last ``_stages_step`` pass captured a redesign vote,
+    invoke the planner with a synthetic RetryAttempt built from the
+    failing lattice + judge's reason, reset the stage-scoped state, and
+    return True so the caller re-invokes ``_stages_step``. Returns
+    False when there's no pending vote or the cap has been reached.
+
+    Cap behavior: ``max_plan_redesigns(run.config)`` is the ceiling on
+    how many redesigns a single run can trigger. Test mode is 0
+    (deterministic single-lattice runs); dev/hpc allow up to 2.
+    Hitting the cap clears the pending fields (so a subsequent stages
+    pass would see them as absent) and logs at INFO — the run still
+    completes with the last stages result rather than aborting.
+
+    Redesign flow when triggered:
+      1. Build ``RetryAttempt`` — the planner treats it the same as a
+         validation-error retry, but ``verdict_reason`` carries the
+         stage judge's physics-informed critique so the LLM knows WHY
+         the topology was wrong.
+      2. Re-invoke ``design_lattice_with_constraint_retry`` with the
+         appended attempt in ``run.retry_history``; on planner failure
+         we log at WARNING and return False (accepting the current
+         lattice — same shape as any planner failure during the
+         initial ``_design_loop``).
+      3. Reset the stage-scoped state so ``_stages_step`` reruns
+         cleanly: ``simulation_result``, ``optimization_problem``,
+         ``stage_plan / stage_results / stage_ids``, ``tuned_lattice /
+         tuned_simulation``, ``objective_program``, ``chromaticity``.
+         ``confirmed_requirements`` and ``typed_objectives`` stay
+         (topology changed, but the goal and its typed decomposition
+         didn't) so ``_populate_objective_program`` doesn't need to
+         re-fire.
+      4. Re-simulate + re-derive the whole-run problem on the new
+         lattice so the next ``_stages_step`` has a fresh coverage
+         sample and a fresh derived VOCS.
+    """
+    if run.pending_redesign_reason is None:
+        return False
+    cap = max_plan_redesigns(run.config)
+    if run.plan_redesign_count >= cap:
+        logger.info(
+            "plan-redesign cap (%d) reached on run %s; accepting last stages "
+            "result instead of triggering another redesign (reason was: %s)",
+            cap,
+            run.run_id,
+            run.pending_redesign_reason[:200],
+        )
+        # Clear pending so a re-invoked _stages_step doesn't see a stale
+        # vote. Note that plan_redesign_count is NOT reset — the run's
+        # remaining budget for redesigns is exhausted.
+        run.pending_redesign_reason = None
+        run.pending_redesign_failing_lattice = None
+        run.pending_redesign_stage_id = None
+        return False
+
+    reason = run.pending_redesign_reason
+    failing = run.pending_redesign_failing_lattice or run.lattice_design
+    stage_id = run.pending_redesign_stage_id
+    if failing is None or run.confirmed_requirements is None:
+        # Defensive: no lattice to hand the planner. Clear pending and
+        # bail — same "just report what we have" shape as cap-hit.
+        run.pending_redesign_reason = None
+        run.pending_redesign_failing_lattice = None
+        run.pending_redesign_stage_id = None
+        return False
+
+    attempt_index = len(run.retry_history) + 1
+    physics = _snapshot_failing_stage(run, stage_id)
+    run.retry_history.append(
+        RetryAttempt(
+            attempt_index=attempt_index,
+            lattice=failing,
+            sim_status="ok",  # the failing lattice DID simulate — the judge just wants a different topology
+            verdict_reason=(
+                f"Stage {stage_id!r} judge voted redesign_topology: {reason}"
+            )[:800],
+            verdict_confidence="high",
+            was_feasible=False,
+            sparse_best_loss=None,
+            best_loss=physics.get("best_loss"),
+            initial_loss=physics.get("initial_loss"),
+            loss_trace_sample=physics.get("loss_trace_sample"),
+            residuals=physics.get("residuals"),
+            observables=physics.get("observables"),
+            objective_program_rationale=physics.get("objective_program_rationale"),
+        )
+    )
+    _persist_retry_history(run)
+    run.push(
+        "plan_redesigning",
+        {
+            "redesign_index": run.plan_redesign_count + 1,
+            "max_redesigns": cap,
+            "reason": reason,
+            "stage_id": stage_id,
+        },
+    )
+    # Clear pending BEFORE re-planning so a planner exception falls
+    # through to the same "no redesign happened" shape as an empty vote.
+    run.pending_redesign_reason = None
+    run.pending_redesign_failing_lattice = None
+    run.pending_redesign_stage_id = None
+
+    previous = run.lattice_design or failing
+    source = (
+        f"uploaded line {previous.name} from {Path(run.lattice_file_path).name}"
+        if run.lattice_file_path and run.plan_redesign_count == 0
+        else f"line {previous.name}"
+    )
+    record = {
+        "stage_id": stage_id,
+        "reason": reason,
+        "upload": run.lattice_file_path,
+        "previous": previous.model_dump(mode="json"),
+    }
+    try:
+        new_design = _replan_after_redesign_request(run)
+        problem = build_optimization_problem(
+            new_design,
+            run.confirmed_requirements,
+            user_variables=run.user_variables,
+            objective_program=run.objective_program,
+        )
+    except Exception as exc:
+        message = f"Redesign of {source} failed; kept {previous.name}. {exc}"
+        record.update(status="failed", message=message)
+        logger.warning("%s", message)
+    else:
+        message = (
+            f"Redesigned {source} as {new_design.name} "
+            f"({len(previous.elements)} → {len(new_design.elements)} elements)."
+        )
+        record.update(
+            status="applied",
+            replacement=new_design.model_dump(mode="json"),
+            message=message,
+        )
+    run.redesign_history.append(record)
+    _save_artifact(run, "redesigns.json", run.redesign_history)
+    run.push(
+        "redesign_outcome",
+        {"status": record["status"], "message": message, "reason": reason},
+    )
+    if record["status"] == "failed":
+        return False
+
+    # Reset stage-scoped state. Preserved: confirmed_requirements and
+    # objective_program (derived from
+    # requirements not lattice), retry_history (accumulates across
+    # redesigns), user_variables (an explicit override the caller
+    # asserted).
+    run.lattice_design = new_design
+    run.simulation_result = None
+    run.optimization_problem = None
+    run.stage_plan = None
+    run.stage_results = []
+    run.stage_ids = []
+    run.tuned_lattice = None
+    run.tuned_simulation = None
+    run.chromaticity = None
+    run.tuned_chromaticity = None
+    run.optimization_result = None
+    run.plan_redesign_count += 1
+
+    # Persist + emit the fresh lattice under the standard step-planner
+    # "done" frame so the frontend rerenders sec-planner with the new
+    # design (physicists reviewing the run will see BOTH lattices — the
+    # planner section always shows the most-recent one; the earlier
+    # attempts live in run.retry_history and are surfaced by the
+    # per-attempt panel).
+    _save_artifact(run, "lattice.json", new_design.model_dump(mode="json"))
+    run.push("lattice", new_design.model_dump(mode="json"))
+    _simulation_step(run)
+    run.optimization_problem = problem
+    return True
+
+
+def _replan_after_redesign_request(run: Run) -> LatticeDesign:
+    """Invoke the LLM planner with ``run.retry_history`` (already
+    augmented with a synthetic RetryAttempt describing the redesign
+    request) and return the fresh LatticeDesign. Isolated in its own
+    helper so unit tests can stub it and drive _consume_pending_redesign
+    end-to-end without hitting a real LLM. Applies the same
+    augment-units pass ``_design_step`` does so downstream code
+    (physics-derivations, VOCS bounds) sees a consistent lattice.
+    """
+    assert run.confirmed_requirements is not None
+    config = resolve_report_llm_config()
+    design, violations = design_lattice_with_constraint_retry(
+        run.confirmed_requirements,
+        config,
+        prior_attempts=list(run.retry_history),
+    )
+    if violations:
+        raise ValueError("Unmet lattice constraints: " + "; ".join(violations))
+    return augment_lattice_units(beam_for_pipeline(run.confirmed_requirements), design)
 
 
 def _run_pipeline(run: Run, prefilled: ParsedRequirements | None) -> None:
     error: str | None = None
     try:
-        run.push("started", {"run_id": run.run_id, "prompt": run.prompt})
+        _emit_run_meta(run, prefilled)
         _save_artifact(run, "prompt.txt", run.prompt)
         if prefilled is None:
-            _parse_step(run)
+            # Post-D unified parser: always run _parse_step, with beam
+            # and lattice file contexts loaded up front so the LLM
+            # sees the physics of whatever the user uploaded alongside
+            # any typed prompt. When the LLM path is unavailable (env
+            # unset / monkey-patched / API error), _parse_step falls
+            # back to a deterministic ParsedRequirements built from the
+            # beam file — preserving CI/tests as a specific corner
+            # rather than as the default.
+            beam: BeamInput | None = None
+            beam_summary: str | None = None
+            if run.beam_file_path is not None:
+                beam_context = _load_beam_file_context(run)
+                if beam_context is None:
+                    # Beam-file loading failed and the error was already
+                    # pushed by the loader. Bail cleanly — the finally
+                    # block will finalize the run.
+                    return
+                beam, beam_summary = beam_context
+            lattice: LatticeDesign | None = None
+            lattice_summary: str | None = None
+            if run.lattice_file_path is not None:
+                lattice_context = _load_lattice_file_context(run)
+                lattice, lattice_summary = lattice_context
+            _parse_step(
+                run,
+                beam=beam,
+                beam_summary=beam_summary,
+                lattice=lattice,
+                lattice_summary=lattice_summary,
+            )
+            # Auto-adopt the parse ONLY in autonomous (hpc) mode where
+            # there's no human at the terminal to click Confirm. dev / test
+            # / any interactive mode stops here and waits for a second
+            # /api/start call carrying the user's confirmed (possibly
+            # edited) requirements — even when the user uploaded files.
+            # File uploads are inputs, not a signal to bypass review; the
+            # user still gets to see the parsed goal + objectives + typed
+            # objectives before BO burns through the evaluation budget.
+            if _mode_is_autonomous(run.config) and run.parsed_requirements is not None:
+                run.confirmed_requirements = run.parsed_requirements
+                _run_post_confirm(run)
         else:
+            if run.beam_file_path is not None:
+                context = _load_beam_file_context(run)
+                if context is None:
+                    return
+                prefilled = prefilled.model_copy(
+                    update={"incoming": BeamDescription(beam=context[0])}
+                )
             run.parsed_requirements = prefilled
             run.confirmed_requirements = prefilled
             _save_artifact(run, "requirements.json", prefilled.model_dump(mode="json"))
-            run.push("step", {"step": "step-parser", "status": "done"})
+            # Explicit prefill (test fixtures, periodic-solution E2E) —
+            # the LLM parser didn't run because the caller handed us a
+            # fully-formed ParsedRequirements. Emit `skipped` so the
+            # frontend can distinguish "we ran and succeeded" from "we
+            # deliberately bypassed the LLM."
+            run.push(
+                "step",
+                {
+                    "step": "step-parser",
+                    "status": "skipped",
+                    "reason": "requirements pre-supplied",
+                },
+            )
             run.push("section", {"id": "sec-requirements"})
             run.push("requirements", prefilled.model_dump(mode="json"))
-            if _design_loop(run):
-                if _budget_step(run):
-                    _optimization_step(run)
-            _report_step(run)
+            _run_post_confirm(run)
         run.push("done", {"run_id": run.run_id})
     except Exception as exc:
         error = str(exc)
         run.push("error_msg", {"message": error})
     finally:
         _finalize_run(run, error)
+        # Finished runs retain SSE history for replay. Release macroparticles
+        # and native tracking outputs once all consumers have written artifacts.
+        run.simulation_output = run.best_simulation_output = None
+        for req in (run.parsed_requirements, run.confirmed_requirements):
+            if req is not None and isinstance(req.incoming, BeamDescription):
+                req.incoming.beam._particle_beam = None
         run.close()
+
+
+def _apply_user_objectives(run: Run) -> None:
+    """Apply the explicit VOCS objective override before rendering or scoring."""
+    if not run.user_objectives or run.confirmed_requirements is None:
+        return
+    run.confirmed_requirements = run.confirmed_requirements.model_copy(
+        update={"objectives": list(run.user_objectives)}
+    )
+    # Persisted so a past-run replay shows the effective objectives, not
+    # the prompt-derived ones that were superseded.
+    _save_artifact(
+        run,
+        "requirements.json",
+        run.confirmed_requirements.model_dump(mode="json"),
+    )
+    run.push("requirements", run.confirmed_requirements.model_dump(mode="json"))
+
+
+def _objective_seed(run: Run):
+    """Return the native output for the actual starting settings."""
+    lattice = run.lattice_design
+    initials = {
+        k: v.initial
+        for k, v in (run.user_variables or {}).items()
+        if v.initial is not None
+    }
+    if lattice is None or not initials:
+        return run.simulation_output, lattice
+    assert run.confirmed_requirements is not None
+    lattice = apply_parameters(lattice, initials)
+    sample = simulate_design_full(
+        beam_for_pipeline(run.confirmed_requirements),
+        lattice,
+        seed=run.seed,
+        **_backend_kwargs_for_run(run),
+    )
+    return sample, lattice
+
+
+def _program_kwarg_for(run: Run, problem: OptimizationProblem) -> ObjectiveProgram:
+    """Check the executable objective against the actual seed tracking output."""
+    assert run.confirmed_requirements is not None
+    program = run.objective_program
+    if program is None:
+        raise ValueError("No objective program was prepared for optimization")
+    sample, seed_lattice = _objective_seed(run)
+    if sample is not None:
+        validate_objective_sample(
+            program, sample, problem, run.confirmed_requirements, seed_lattice, run.seed
+        )
+    return program
+
+
+def _populate_objective_program(run: Run) -> None:
+    """Turn the user's confirmed free-text objectives into an
+    :class:`ObjectiveProgram` for downstream Xopt evaluators.
+
+    Calls :func:`render_objective_program`, which handles the full routing
+    matrix: empty → final-β fallback, all-templated → deterministic template
+    composition, mixed / prose / constraint → LLM. When the LLM path is
+    required but unavailable, ``render_objective_program`` raises
+    :class:`ObjectivesUnprocessable` — this function catches it once to
+    push a rich, user-visible ``step-error`` event with the specific
+    untemplated strings surfaced, then re-raises so the outer
+    ``_run_pipeline`` try/except finalizes the run without launching BO.
+    Refusing to run is the load-bearing fix from the adversarial verify
+    pass: silent β-minimization when the pipeline can't parse the user's
+    intent has burned the user twice and must not repeat.
+
+    Downstream consumers (orchestrator, reporter, quality gate) all read
+    the ``ObjectiveProgram`` directly — the pre-refactor typed_objectives
+    round-trip is gone, so this function's only outputs are
+    ``run.objective_program`` and the step event.
+    """
+    assert run.confirmed_requirements is not None
+    try:
+        config = resolve_report_llm_config()
+    except Exception:
+        # No LLM config resolvable (env vars unset or the resolver was
+        # monkey-patched to fail in tests). Pass None so
+        # render_objective_program takes only the deterministic branches;
+        # if the input needs the LLM (constraint, prose, mixed) it will
+        # raise ObjectivesUnprocessable and we surface a user-visible refusal.
+        config = None
+    try:
+        run.objective_program = render_objective_program(
+            list(run.confirmed_requirements.objectives),
+            goal=run.confirmed_requirements.goal,
+            config=config,
+        )
+    except ObjectivesUnprocessable as exc:
+        run.push(
+            "step",
+            {
+                "step": "step-objectives",
+                "status": "error",
+                "message": str(exc),
+                "untemplated": exc.untemplated,
+                # UI hint: this is the load-bearing signal the frontend
+                # can use to render a red banner ("we cannot score this
+                # prompt without an LLM; either configure one or rewrite
+                # your objective in β/α/ξ terms") — much better than a
+                # silent β-minimization run.
+                "refused": True,
+            },
+        )
+        raise
+    _save_artifact(run, "objective_program.json", asdict(run.objective_program))
+    # deterministic=True means "no LLM was involved in generating this
+    # program" — a template-composed or fallback program. LLM programs get
+    # the flag false so the frontend can badge them accordingly.
+    deterministic = run.objective_program.name != "llm_generated"
+    run.push(
+        "step",
+        {
+            "step": "step-objectives",
+            "status": "done",
+            "deterministic": deterministic,
+            "program_name": run.objective_program.name,
+            "program_rationale": run.objective_program.rationale,
+        },
+    )
+
+
+def _guard_incoming_beam(run: Run) -> bool:
+    """Reject the run early when it needs a beam the executor can't resolve.
+
+    Post-B2 periodic runs are supported (routed to Elegant's matched=1
+    solver via :func:`_backend_kwargs_for_run`); the only remaining
+    rejection case is an unresolved ``BeamFileReference`` reaching this
+    point without ingestion having converted it — a pipeline bug, but
+    surfacing it here beats crashing inside :func:`resolved_beam`.
+    Returns True when the run is OK to proceed, False when rejected.
+    """
+    assert run.confirmed_requirements is not None
+    incoming = run.confirmed_requirements.incoming
+    if isinstance(incoming, GaussianProfile):
+        incoming.tracking_input()
+    if isinstance(incoming, BeamFileReference):
+        run.push("step", {"step": "step-parser", "status": "error"})
+        run.push(
+            "error_msg",
+            {
+                "message": (
+                    f"beam file reference {incoming.path!r} reached the "
+                    "pipeline unresolved — the ingestion layer must convert "
+                    "BeamFileReference to a described beam before dispatch."
+                )
+            },
+        )
+        return False
+    return True
+
+
+def _backend_kwargs_for_run(run: Run) -> dict[str, object]:
+    """Backend + matched + executor kwargs for simulate_design /
+    run_optimization / run_stage_plan on this run.
+
+    Periodic runs route to Elegant with matched=1 (Cheetah has no
+    periodic solver — see plan/BackendChoice.md); every other run keeps
+    the pre-B2 default of Cheetah + transport.
+
+    ``executor`` (F1a) is the :class:`~agentic_accelerator_design.execution.ExecutionBackend`
+    selected by :class:`RunConfig.execution_backend` — "local"
+    (in-process, default) today, "globus" / "slurm" later. Resolved via
+    :func:`get_execution_backend` so an invalid config value would surface
+    here rather than mid-BO-iteration."""
+    assert run.confirmed_requirements is not None
+    from .execution import get_execution_backend
+
+    executor = get_execution_backend(run.config.execution_backend)
+    if is_periodic_run(run.confirmed_requirements):
+        return {"backend": "elegant", "matched": True, "executor": executor}
+    return {"backend": "cheetah", "matched": False, "executor": executor}
+
+
+def _load_beam_file_context(run: Run) -> tuple[BeamInput, str] | None:
+    """Load beam from run.beam_file_path and build a summary for the parser.
+
+    Returns ``(beam, summary)`` on success, or ``None`` on failure (after
+    pushing an error event so ``_run_pipeline`` can bail cleanly). The
+    beam-file path is authoritative for the ``incoming`` field regardless
+    of what the LLM parser emits — file wins on beam data.
+    """
+    assert run.beam_file_path is not None
+    try:
+        beam_obj = read_beam_file(run.beam_file_path)
+        beam = cheetah_beam_to_beam_input(beam_obj)
+        if not hasattr(beam_obj, "particles"):
+            raise BeamStatisticsError("Uploaded beam must contain individual particles")
+        beam._particle_beam = beam_obj
+    except (BeamFormatError, BeamStatisticsError) as exc:
+        run.push("step", {"step": "step-parser", "status": "error"})
+        run.push(
+            "error_msg",
+            {"message": f"failed to ingest beam file {run.beam_file_path!r}: {exc}"},
+        )
+        return None
+    return beam, build_beam_summary(beam)
+
+
+def _load_lattice_file_context(run: Run) -> tuple[LatticeDesign, str]:
+    """Give the parser the same selected line used for tracking."""
+    assert run.lattice_file_path is not None
+    parsed = parse_lte(Path(run.lattice_file_path).read_text(), run.lattice_line)
+    summary = build_lattice_summary(parsed.lattice)
+    if parsed.warnings:
+        summary += "\nImport warnings: " + " ".join(parsed.warnings)
+    return parsed.lattice, summary
+
+
+def _deterministic_requirements_from_context(
+    run: Run,
+    beam: BeamInput | None,
+    lattice: LatticeDesign | None,
+) -> ParsedRequirements:
+    """Build ParsedRequirements without calling the LLM parser.
+
+    Used only when the LLM path is unavailable (config resolution error,
+    LLM call error, JSON parse error, ParsedRequirements validation
+    error) — preserves the pre-unified-parser fast-path behavior as an
+    LLM-outage backstop. When a beam was loaded from file, its data
+    populates ``incoming``; when a lattice was loaded from file, its name
+    is mentioned in the goal string; the user's typed prompt (if any)
+    lands in ``objectives`` verbatim as it did on the pre-D fast path.
+    """
+    if beam is not None:
+        assert run.beam_file_path is not None
+        beam_name = Path(run.beam_file_path).name
+        goal_parts = [
+            f"Optimize the user-supplied lattice against the ingested "
+            f"beam distribution `{beam_name}`."
+        ]
+        if lattice is not None:
+            goal_parts.append(
+                f"Lattice `{lattice.name}` has {len(lattice.elements)} " "elements."
+            )
+        return ParsedRequirements(
+            goal=" ".join(goal_parts),
+            incoming=BeamDescription(beam=beam),
+            objectives=[run.prompt] if run.prompt else [],
+            notes=NotesBundle(beam=f"Beam file: {run.beam_file_path}"),
+        )
+    # No beam file → deterministic fallback can't synthesize a plausible
+    # `incoming`. Bubble up so the caller can decide (today: this path
+    # only fires when we tried the LLM and it failed AND there's no beam
+    # file, which is a genuine error state — surface it clearly rather
+    # than fabricate a beam).
+    raise RuntimeError(
+        "deterministic fallback requires a beam file to construct incoming "
+        "beam context; no beam file supplied and LLM parser unavailable."
+    )
 
 
 def _save_artifact(run: Run, filename: str, payload) -> None:
@@ -386,6 +1439,31 @@ def _save_artifact(run: Run, filename: str, payload) -> None:
     run_dir = _runs_dir / run.run_id
     run_dir.mkdir(parents=True, exist_ok=True)
     path = run_dir / filename
+    if isinstance(payload, str):
+        path.write_text(payload)
+    else:
+        path.write_text(json.dumps(payload, indent=2))
+
+
+def _save_stage_artifact(run: Run, stage_id: str, filename: str, payload) -> None:
+    """Write one per-stage artifact under ``runs/<run_id>/stages/<stage_id>/``.
+
+    Rejects ``stage_id`` or ``filename`` containing path-traversal characters
+    (``..``, ``/``, ``\\``) or absolute paths so a mis-formed stage id from
+    an LLM plan (unlikely — StageSpec's validator rules that out — but
+    defensive) can never escape the run directory.
+    """
+    for label, part in (("stage_id", stage_id), ("filename", filename)):
+        if not part:
+            raise ValueError(f"empty {label}")
+        if ".." in part or "/" in part or "\\" in part:
+            raise ValueError(f"{label}={part!r} contains a path-traversal character")
+        if part.startswith((".", "-")) and label == "filename":
+            # Hidden files or option-like names would be surprising here.
+            raise ValueError(f"filename={part!r} may not start with '.' or '-'")
+    stage_dir = _runs_dir / run.run_id / "stages" / stage_id
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    path = stage_dir / filename
     if isinstance(payload, str):
         path.write_text(payload)
     else:
@@ -412,10 +1490,18 @@ def _evaluate_run_quality(run: "Run", error: str | None) -> tuple[str, str]:
     """
     if error is not None:
         return "failed", error
+    for stage in run.stage_results:
+        if stage.status == "aborted":
+            return "infeasible", (
+                stage.verdict.reason if stage.verdict else "Stage aborted"
+            )
     if run.sparse_verdict is not None and not run.sparse_verdict.feasible:
         return "infeasible", run.sparse_verdict.reason or "verdict marked infeasible"
     if run.optimization_result is None:
-        return "incomplete", "optimization step did not run"
+        return (
+            "incomplete",
+            run.optimization_skip_reason or "optimization step did not run",
+        )
     opt = run.optimization_result
     if opt.status != "ok" or opt.best_loss is None:
         return "failed", opt.error or "optimization returned no best loss"
@@ -443,58 +1529,57 @@ def _evaluate_run_quality(run: "Run", error: str | None) -> tuple[str, str]:
                     f"(+{delta / denom * 100:.0f}%)"
                 )
 
-    target = run.confirmed_requirements.target if run.confirmed_requirements else None
     tuned_out = run.tuned_simulation.outgoing if run.tuned_simulation else None
     misses: list[str] = []
-    if target is not None and tuned_out is not None:
-        if (
-            target.beta_x_m is not None
-            and abs(tuned_out.beta_x_m - target.beta_x_m) / max(target.beta_x_m, 1.0e-9)
-            > _BETA_REL_TOLERANCE
-        ):
-            misses.append(
-                f"β_x={tuned_out.beta_x_m:.3g} vs target {target.beta_x_m:.3g}"
-            )
-        if (
-            target.beta_y_m is not None
-            and abs(tuned_out.beta_y_m - target.beta_y_m) / max(target.beta_y_m, 1.0e-9)
-            > _BETA_REL_TOLERANCE
-        ):
-            misses.append(
-                f"β_y={tuned_out.beta_y_m:.3g} vs target {target.beta_y_m:.3g}"
-            )
-        if (
-            target.alpha_x is not None
-            and abs(tuned_out.alpha_x - target.alpha_x) > _ALPHA_ABS_TOLERANCE
-        ):
-            misses.append(
-                f"α_x={tuned_out.alpha_x:+.3g} vs target {target.alpha_x:+.3g}"
-            )
-        if (
-            target.alpha_y is not None
-            and abs(tuned_out.alpha_y - target.alpha_y) > _ALPHA_ABS_TOLERANCE
-        ):
-            misses.append(
-                f"α_y={tuned_out.alpha_y:+.3g} vs target {target.alpha_y:+.3g}"
-            )
-    chrom = run.tuned_chromaticity
-    if target is not None and chrom is not None and chrom.well_defined:
-        if (
-            target.chromaticity_x is not None
-            and chrom.xi_x is not None
-            and abs(chrom.xi_x - target.chromaticity_x) > _CHROMATICITY_ABS_TOLERANCE
-        ):
-            misses.append(
-                f"ξ_x={chrom.xi_x:+.3g} vs target {target.chromaticity_x:+.3g}"
-            )
-        if (
-            target.chromaticity_y is not None
-            and chrom.xi_y is not None
-            and abs(chrom.xi_y - target.chromaticity_y) > _CHROMATICITY_ABS_TOLERANCE
-        ):
-            misses.append(
-                f"ξ_y={chrom.xi_y:+.3g} vs target {target.chromaticity_y:+.3g}"
-            )
+    program = run.objective_program
+    targets = (
+        run.optimization_problem.expected_targets
+        if run.optimization_problem
+        else program.expected_targets if program else None
+    )
+    if targets and tuned_out is not None:
+        # Template-composed programs expose the per-key target; check
+        # β/α/ξ residuals against tolerance without needing typed classes.
+        chrom = run.tuned_chromaticity
+        for key, target in targets.items():
+            if (
+                key == "beta_x_match"
+                and abs(tuned_out.beta_x_m - target) / max(abs(target), 1e-9)
+                > _BETA_REL_TOLERANCE
+            ):
+                misses.append(f"β_x={tuned_out.beta_x_m:.3g} vs target {target:.3g}")
+            elif (
+                key == "beta_y_match"
+                and abs(tuned_out.beta_y_m - target) / max(abs(target), 1e-9)
+                > _BETA_REL_TOLERANCE
+            ):
+                misses.append(f"β_y={tuned_out.beta_y_m:.3g} vs target {target:.3g}")
+            elif (
+                key == "alpha_x_match"
+                and abs(tuned_out.alpha_x - target) > _ALPHA_ABS_TOLERANCE
+            ):
+                misses.append(f"α_x={tuned_out.alpha_x:+.3g} vs target {target:+.3g}")
+            elif (
+                key == "alpha_y_match"
+                and abs(tuned_out.alpha_y - target) > _ALPHA_ABS_TOLERANCE
+            ):
+                misses.append(f"α_y={tuned_out.alpha_y:+.3g} vs target {target:+.3g}")
+            elif (
+                key == "chrom_x_match"
+                and chrom is not None
+                and chrom.well_defined
+                and chrom.xi_x is not None
+            ):
+                if abs(chrom.xi_x - target) > _CHROMATICITY_ABS_TOLERANCE:
+                    misses.append(f"ξ_x={chrom.xi_x:+.3g} vs target {target:+.3g}")
+            elif (
+                key == "chrom_y_match"
+                and chrom is not None
+                and chrom.well_defined
+                and chrom.xi_y is not None
+            ):
+                if abs(chrom.xi_y - target) > _CHROMATICITY_ABS_TOLERANCE:
+                    misses.append(f"ξ_y={chrom.xi_y:+.3g} vs target {target:+.3g}")
 
     if improvement < _MIN_IMPROVEMENT_FRACTION:
         return (
@@ -510,10 +1595,18 @@ def _evaluate_run_quality(run: "Run", error: str | None) -> tuple[str, str]:
         )
     if misses:
         return "partial", "targets missed: " + "; ".join(misses)
-    if target is None:
+    # `targets` is populated only for template-composed programs; LLM
+    # programs bake targets into source and we can't compare structurally.
+    # Treat the "no target dict" case as an unqualified OK — the BO
+    # improvement is the only signal we have.
+    has_scoreable = bool(
+        run.optimization_result is not None
+        and SCORABLE_MATCH_KEYS & set(run.optimization_result.objective_names or [])
+    )
+    if not has_scoreable:
         return (
             "ok",
-            f"BO improved loss by {improvement * 100:.1f}% (no target specified)",
+            f"BO improved the recorded residual by {improvement * 100:.1f}%",
         )
     return (
         "ok",
@@ -539,6 +1632,8 @@ def _finalize_run(run: Run, error: str | None) -> None:
         artifacts["sparse_eval"] = "sparse_eval.json"
     if run.sparse_verdict is not None:
         artifacts["sparse_verdict"] = "sparse_verdict.json"
+    if run.redesign_history:
+        artifacts["redesigns"] = "redesigns.json"
     if run.retry_history:
         artifacts["retries"] = "retries.json"
     if run.optimization_result is not None:
@@ -562,9 +1657,8 @@ def _finalize_run(run: Run, error: str | None) -> None:
         "name": run.report_name or run.run_id,
         "status": status,
         "quality_reason": quality_reason,
-        # Persistent V3 hook: a "partial" run is exactly the case where the
-        # autonomous outer loop should try again with new planner context.
-        # V2 surfaces this; V3 consumes it.
+        # Persistent autonomous-loop hook: a "partial" run is exactly the case
+        # where a subsequent planning pass should try again with new context.
         "replan_recommended": status == "partial",
         "best_loss": best_loss,
         "objective_names": objective_names,
@@ -575,21 +1669,108 @@ def _finalize_run(run: Run, error: str | None) -> None:
         "artifacts": artifacts,
         "attempts": len(run.retry_history) + 1,
     }
+    # stage_ids only appears for orchestrator runs — legacy/single-stage
+    # runs omit the key so the read-shim in /api/run correctly falls back
+    # to the synthetic 'legacy' bundle.
+    if run.stage_ids:
+        summary["stage_ids"] = list(run.stage_ids)
     _save_artifact(run, "result.json", summary)
-    run.push("result_quality", {"status": status, "reason": quality_reason})
 
 
-def _parse_step(run: Run) -> None:
+def _parse_step(
+    run: Run,
+    beam: BeamInput | None = None,
+    beam_summary: str | None = None,
+    lattice: LatticeDesign | None = None,
+    lattice_summary: str | None = None,
+) -> None:
+    """Run the parser: LLM path with beam/lattice context when available,
+    deterministic fallback when the LLM path is unavailable or errors.
+
+    Post-D unified-parser contract: this step ALWAYS runs (no more
+    fast-path skip). When ``beam`` is loaded from an uploaded file, the
+    file's beam data is authoritative and overlays whatever the LLM
+    emitted for ``incoming`` — the file wins on beam physics so the LLM
+    can't accidentally invent placeholder Twiss values that disagree
+    with what BO actually simulates against.
+
+    The LLM path fails-open to :func:`_deterministic_requirements_from_context`
+    on any of: config resolution error (LLM env vars unset or resolver
+    monkeypatched to raise as in fast-path E2E tests), LLM API error,
+    JSON parse error, ParsedRequirements validation error. The fallback
+    requires a beam file — a run with no beam file AND no working LLM
+    parser cannot proceed and surfaces a clear error rather than
+    fabricating a beam.
+    """
     run.push("step", {"step": "step-parser", "status": "running"})
     run.push("thinking", {"active": True, "step": "step-parser"})
+    mode = "llm"
+    fallback_reason: str | None = None
+    requirements: ParsedRequirements | None = None
     try:
-        config = resolve_report_llm_config()
-        requirements = parse_requirements(run.prompt, config)
+        try:
+            config = resolve_report_llm_config()
+        except Exception as exc:
+            mode = "deterministic"
+            fallback_reason = f"LLM config unavailable: {exc}"
+        else:
+            try:
+                requirements = parse_requirements(
+                    run.prompt,
+                    config,
+                    beam_summary=beam_summary,
+                    lattice_summary=lattice_summary,
+                )
+            except Exception as exc:
+                mode = "deterministic"
+                fallback_reason = f"LLM parser failed: {exc}"
+        if requirements is None:
+            # Deterministic-fallback path — raises RuntimeError when no
+            # beam file is present, letting `_run_pipeline`'s outer
+            # try/except surface it as a normal pipeline error.
+            requirements = _deterministic_requirements_from_context(run, beam, lattice)
     finally:
         run.push("thinking", {"active": False, "step": "step-parser"})
+    if beam is not None:
+        # Beam file is authoritative for `incoming`. Overlay unconditionally
+        # so an LLM-emitted stub or hallucinated Twiss values can't disagree
+        # with what BO actually simulates against.
+        requirements = requirements.model_copy(
+            update={"incoming": BeamDescription(beam=beam)}
+        )
+        # Also thread the beam-file provenance into notes if the parser
+        # didn't already include it — the frontend surfaces this.
+        existing_beam_note = requirements.notes.beam or ""
+        provenance = f"Beam file: {run.beam_file_path}"
+        if provenance not in existing_beam_note:
+            merged_note = (
+                f"{existing_beam_note}\n{provenance}".strip()
+                if existing_beam_note
+                else provenance
+            )
+            requirements = requirements.model_copy(
+                update={
+                    "notes": requirements.notes.model_copy(update={"beam": merged_note})
+                }
+            )
+    if lattice is not None and requirements.tunable_element_kinds:
+        present = {el.kind for el in lattice.elements}
+        missing = sorted(set(requirements.tunable_element_kinds) - present)
+        if missing:
+            notice = f"Requested tuning kinds absent from {lattice.name}: {', '.join(missing)}."
+            requirements.notes.lattice = " ".join(
+                filter(None, (requirements.notes.lattice, notice))
+            )
     run.parsed_requirements = requirements
     _save_artifact(run, "requirements.json", requirements.model_dump(mode="json"))
-    run.push("step", {"step": "step-parser", "status": "done"})
+    done_payload: dict[str, object] = {
+        "step": "step-parser",
+        "status": "done",
+        "mode": mode,
+    }
+    if fallback_reason is not None:
+        done_payload["fallback_reason"] = fallback_reason
+    run.push("step", done_payload)
     run.push("section", {"id": "sec-requirements"})
     run.push("requirements", requirements.model_dump(mode="json"))
 
@@ -607,21 +1788,79 @@ def _design_step(run: Run) -> None:
         )
     finally:
         run.push("thinking", {"active": False, "step": "step-planner"})
-    design = augment_lattice_units(run.confirmed_requirements.beam, design)
+    if remaining_violations:
+        raise ValueError(
+            "Unmet lattice constraints: " + "; ".join(remaining_violations)
+        )
+    design = augment_lattice_units(
+        beam_for_pipeline(run.confirmed_requirements), design
+    )
     run.lattice_design = design
     _save_artifact(run, "lattice.json", design.model_dump(mode="json"))
-    if remaining_violations:
-        run.push(
-            "constraint_warning",
-            {"violations": remaining_violations},
-        )
     run.push("step", {"step": "step-planner", "status": "done"})
+
+
+def _design_from_lattice_file(run: Run) -> bool:
+    """Skip the LLM planner: parse the user's .lte, simulate once, sparse-eval.
+
+    Called from `_design_loop` when `run.lattice_file_path` is set. No retries
+    during this initial evaluation. A stage judge can request a later redesign.
+    Returns True iff
+    the lattice tracks and the sparse-eval pass produced a usable result.
+    """
+    assert run.confirmed_requirements is not None
+    assert run.lattice_file_path is not None
+
+    try:
+        text = Path(run.lattice_file_path).read_text()
+        parsed = parse_lte(text, run.lattice_line)
+    except (OSError, LteParseError) as exc:
+        run.push("step", {"step": "step-planner", "status": "error"})
+        run.push(
+            "error_msg",
+            {"message": f"failed to parse {run.lattice_file_path!r}: {exc}"},
+        )
+        return False
+
+    design = augment_lattice_units(
+        beam_for_pipeline(run.confirmed_requirements), parsed.lattice
+    )
+    run.lattice_design = design
+    _save_artifact(run, "lattice.json", design.model_dump(mode="json"))
+    run.push("section", {"id": "sec-lattice"})
+    run.push("lattice", design.model_dump(mode="json"))
+    # No initial LLM planner call on this path — emit `skipped` (not
+    # `running` → `done`) so consumers can grey the section out truthfully.
+    run.push(
+        "step",
+        {
+            "step": "step-planner",
+            "status": "skipped",
+            "reason": "lattice supplied by file",
+            "path": run.lattice_file_path,
+        },
+    )
+
+    _simulation_step(run)
+    sim_ok = run.simulation_result is not None and run.simulation_result.status == "ok"
+    if not sim_ok:
+        # User's own design doesn't track; surface but don't retry.
+        return False
+
+    # Sparse-eval still runs so we get an OptimizationProblem + a baseline
+    # loss the optimizer downstream can pick up from — but skip the LLM
+    # judge, since we're not deciding whether to try a different topology.
+    return _run_sparse_pass(run)
 
 
 def _design_loop(run: Run) -> bool:
     """Run design → simulate → preeval until the verdict LLM declares done or
     the no-improvement / max-retries ceiling is hit. Returns True iff the loop
     ended with a feasible winner."""
+    # Fast path: user supplied a .lte file. Their lattice is authoritative;
+    # skip the LLM planner and its retry loop entirely.
+    if run.lattice_file_path is not None:
+        return _design_from_lattice_file(run)
     max_attempts = run.max_retries + 1
     no_improvement_streak = 0
     try:
@@ -806,6 +2045,7 @@ def _update_best_if_better(run: Run, attempt: int, sparse_loss: float | None) ->
 
     if should_update:
         run.best_lattice = run.lattice_design
+        run.best_simulation_output = run.simulation_output
         run.best_simulation = run.simulation_result
         run.best_sparse_result = run.sparse_eval_result
         run.best_sparse_verdict = run.sparse_verdict
@@ -834,6 +2074,7 @@ def _finalize_winner(run: Run) -> bool:
     winner_changed = run.lattice_design is not run.best_lattice
     if winner_changed:
         run.lattice_design = run.best_lattice
+        run.simulation_output = run.best_simulation_output
         run.simulation_result = run.best_simulation
         run.sparse_eval_result = run.best_sparse_result
         run.sparse_verdict = run.best_sparse_verdict
@@ -887,12 +2128,11 @@ def _finalize_winner(run: Run) -> bool:
     if run.lattice_design is not None and run.confirmed_requirements is not None:
         try:
             problem = build_optimization_problem(
-                run.lattice_design, run.confirmed_requirements
+                run.lattice_design,
+                run.confirmed_requirements,
+                user_variables=run.user_variables,
+                objective_program=run.objective_program,
             )
-            if run.simulation_result is not None:
-                problem = prune_nondispersive_sextupoles(
-                    problem, run.lattice_design, run.simulation_result
-                )
             run.optimization_problem = problem
             _save_artifact(
                 run,
@@ -927,9 +2167,13 @@ def _simulation_step(run: Run) -> None:
     assert run.confirmed_requirements is not None
     assert run.lattice_design is not None
     run.push("step", {"step": "step-sim", "status": "running"})
-    result = simulate_design(
-        run.confirmed_requirements.beam, run.lattice_design, seed=run.seed
+    run.simulation_output = simulate_design_full(
+        beam_for_pipeline(run.confirmed_requirements),
+        run.lattice_design,
+        seed=run.seed,
+        **_backend_kwargs_for_run(run),
     )
+    result = run.simulation_output.result
     run.simulation_result = result
     _save_artifact(run, "simulation.json", result.model_dump(mode="json"))
     if result.status == "ok":
@@ -948,25 +2192,24 @@ def _run_sparse_pass(run: Run) -> bool:
     if run.simulation_result is None or run.simulation_result.status != "ok":
         run.push("step", {"step": "step-preeval", "status": "skipped"})
         return False
+    if run.objective_program is not None and not run.objective_program.expected_keys:
+        sample, lattice = _objective_seed(run)
+        resolve_objective_keys(
+            run.objective_program, sample, run.confirmed_requirements, lattice, run.seed
+        )
+        _save_artifact(run, "objective_program.json", asdict(run.objective_program))
     try:
         problem = build_optimization_problem(
-            run.lattice_design, run.confirmed_requirements
+            run.lattice_design,
+            run.confirmed_requirements,
+            user_variables=run.user_variables,
+            objective_program=run.objective_program,
         )
     except ValueError as exc:
         run.push("step", {"step": "step-preeval", "status": "skipped"})
+        run.optimization_skip_reason = str(exc)
         run.push("preeval_skipped", {"reason": str(exc)})
         return False
-    # Drop sextupoles with zero chromatic kick by construction (placed outside
-    # any dispersive region) so Xopt doesn't waste evals on dead variables.
-    if run.simulation_result is not None:
-        problem = prune_nondispersive_sextupoles(
-            problem, run.lattice_design, run.simulation_result
-        )
-        if problem.variables_skipped:
-            run.push(
-                "variables_skipped",
-                {"skipped": problem.variables_skipped},
-            )
     run.optimization_problem = problem
     _save_artifact(run, "optimization_problem.json", problem.model_dump(mode="json"))
 
@@ -979,14 +2222,16 @@ def _run_sparse_pass(run: Run) -> bool:
 
     sparse = run_optimization(
         problem=problem,
-        beam=run.confirmed_requirements.beam,
+        beam=beam_for_pipeline(run.confirmed_requirements),
         lattice=run.lattice_design,
         requirements=run.confirmed_requirements,
+        objective_program=_program_kwarg_for(run, problem),
         on_iteration=on_iter,
         random_evaluations=5,
         bayes_evaluations=0,
         seed=run.seed,
         stop_event=run.stop_event,
+        **_backend_kwargs_for_run(run),
     )
     run.sparse_eval_result = sparse
     _save_artifact(run, "sparse_eval.json", sparse.model_dump(mode="json"))
@@ -1027,22 +2272,8 @@ def _judge_via_llm(run: Run) -> SparseVerdict | None:
 
 
 def _maybe_compute_chromaticity(run: Run) -> Chromaticity | None:
-    assert run.confirmed_requirements is not None
     assert run.lattice_design is not None
-    target = run.confirmed_requirements.target
-    has_target = target is not None and (
-        target.chromaticity_x is not None or target.chromaticity_y is not None
-    )
-    has_sext = any(el.kind == "sextupole" for el in run.lattice_design.elements)
-    if not has_target and not has_sext:
-        return None
-    try:
-        return compute_chromaticity(
-            run.confirmed_requirements, run.lattice_design, seed=run.seed
-        )
-    except Exception:
-        # Advisory context for the verdict LLM; never crash the pipeline.
-        return None
+    return _maybe_compute_chromaticity_on(run, run.lattice_design)
 
 
 def _is_contender(sparse_loss: float | None, best_so_far: float | None) -> bool:
@@ -1084,13 +2315,34 @@ def _sparse_eval_step(run: Run) -> bool:
     return True
 
 
+_AUTONOMOUS_MODES: frozenset[str] = frozenset({"hpc"})
+
+
+def _mode_is_autonomous(config: RunConfig) -> bool:
+    """True when the pipeline should skip human-in-the-loop gates.
+    RunConfig canonicalises the legacy ``prod`` alias to ``hpc`` at
+    construction time, so this just checks membership in one set.
+    """
+    return config.mode in _AUTONOMOUS_MODES
+
+
 def _mark_downstream_skipped(run: Run) -> None:
     for step in ("step-budget", "step-optimizer", "step-best"):
         run.push("step", {"step": step, "status": "skipped"})
 
 
 def _budget_step(run: Run) -> bool:
-    """Block until the user sets an optimization budget; True to continue."""
+    """Set the optimization budget for the run.
+
+    In ``dev`` / ``test`` mode this blocks on ``/api/set_budget`` so a
+    human at the terminal can review the AI's suggestion. In ``hpc`` /
+    ``prod`` mode the pipeline is unattended (no browser is watching a
+    days-long cluster run), so we auto-adopt the suggested value and
+    emit the same events with ``autonomous: True`` so the frontend can
+    render a read-only "AI chose N" instead of an input field.
+    ``/api/set_budget`` is retained for CLI/API callers that want to
+    override the value in either mode.
+    """
     assert run.confirmed_requirements is not None
     assert run.lattice_design is not None
     if run.simulation_result is None or run.simulation_result.status != "ok":
@@ -1101,7 +2353,10 @@ def _budget_step(run: Run) -> bool:
     if problem is None:
         try:
             problem = build_optimization_problem(
-                run.lattice_design, run.confirmed_requirements
+                run.lattice_design,
+                run.confirmed_requirements,
+                user_variables=run.user_variables,
+                objective_program=run.objective_program,
             )
         except ValueError as exc:
             run.push("step", {"step": "step-budget", "status": "skipped"})
@@ -1112,8 +2367,14 @@ def _budget_step(run: Run) -> bool:
         _save_artifact(
             run, "optimization_problem.json", problem.model_dump(mode="json")
         )
+    cap = max_budget(run.config)
     parsed = run.confirmed_requirements.optimization_budget
     suggested = parsed if parsed is not None else suggest_budget(problem)
+    # Clamp so the suggestion can't exceed the mode cap — an LLM that
+    # recommends 5000 evaluations in test mode would otherwise
+    # immediately fail /api/set_budget or blow past the test budget.
+    suggested = min(suggested, cap)
+    autonomous = _mode_is_autonomous(run.config)
     run.push("step", {"step": "step-budget", "status": "running"})
     run.push("section", {"id": "sec-opt-budget"})
     run.push(
@@ -1123,14 +2384,18 @@ def _budget_step(run: Run) -> bool:
             "parsed_from_prompt": parsed,
             "num_variables": len(problem.variables),
             "objective_description": problem.objective_description,
+            "max_budget": cap,
+            "run_mode": run.config.mode,
+            "autonomous": autonomous,
         },
     )
-    while not run.stop_event.is_set():
-        if run.budget_event.wait(timeout=0.5):
-            break
-    if run.stop_event.is_set():
-        run.push("step", {"step": "step-budget", "status": "error"})
-        return False
+    if not autonomous:
+        while not run.stop_event.is_set():
+            if run.budget_event.wait(timeout=0.5):
+                break
+        if run.stop_event.is_set():
+            run.push("step", {"step": "step-budget", "status": "error"})
+            return False
     if run.budget_value is None:
         run.budget_value = suggested
     run.push("step", {"step": "step-budget", "status": "done"})
@@ -1154,14 +2419,16 @@ def _optimization_step(run: Run) -> None:
 
     result = run_optimization(
         problem=problem,
-        beam=run.confirmed_requirements.beam,
+        beam=beam_for_pipeline(run.confirmed_requirements),
         lattice=run.lattice_design,
         requirements=run.confirmed_requirements,
+        objective_program=_program_kwarg_for(run, problem),
         on_iteration=on_iteration,
         random_evaluations=random_n,
         bayes_evaluations=bayes_n,
         seed=run.seed,
         stop_event=run.stop_event,
+        **_backend_kwargs_for_run(run),
     )
     run.optimization_result = result
     _save_artifact(run, "optimization.json", result.model_dump(mode="json"))
@@ -1172,15 +2439,361 @@ def _optimization_step(run: Run) -> None:
     run.push("optimization", result.model_dump(mode="json"))
     if result.status == "ok" and result.best_params:
         _emit_best_solution(run, result)
+        _verification_step(run)
 
 
-def _emit_best_solution(run: Run, result: OptimizationResult) -> None:
+def _stages_step(run: Run) -> None:
+    """Multi-stage orchestrator entry: derive a StagePlan and drive each
+    stage in order, feeding tuned lattices forward.
+
+    Falls back to :func:`_optimization_step` when :func:`derive_stage_plan`
+    returns None (no scorable objectives) so the "empty/free-text-only"
+    edge case keeps the single-stage code path.
+
+    Emits the existing outer ``step-optimizer`` running/done frame so the
+    current frontend (which keys off step-optimizer) keeps working
+    unchanged; per-stage ``step-stage-<idx>`` events are also emitted for
+    the accordion UI that lands in commit 5. Terminal-stage artifacts
+    (``optimization.json``, ``optimization_problem.json``) are written at
+    the top level so single-stage runs stay byte-identical to the legacy
+    _optimization_step output.
+    """
+    assert run.confirmed_requirements is not None
+    assert run.lattice_design is not None
+    assert run.optimization_problem is not None
+    assert run.budget_value is not None
+
+    plan = derive_stage_plan(
+        run.confirmed_requirements,
+        run.confirmed_requirements.objectives,
+        lattice=run.lattice_design,
+    )
+    if plan is None:
+        # No scorable objectives — fall back to the legacy single-stage
+        # path. _optimization_step handles the same "MinimizeFinalBeta
+        # injection" via typed_objectives, so behavior is preserved.
+        _optimization_step(run)
+        return
+
+    run.stage_plan = plan
+    run.stage_ids = [s.id for s in plan.stages]
+    random_n, bayes_n = split_budget(run.budget_value)
+    run.push("step", {"step": "step-optimizer", "status": "running"})
+    run.push("section", {"id": "sec-optimization"})
+    # Persist the plan JSON at top level so past-run replay can enumerate
+    # the stages, and pre-write each stage's spec.json so an early kill
+    # still leaves a discoverable per-stage layout on disk.
+    _save_artifact(run, "stage_plan.json", plan.model_dump(mode="json"))
+    for spec in plan.stages:
+        _save_stage_artifact(run, spec.id, "spec.json", spec.model_dump(mode="json"))
+
+    def _on_event(event: dict) -> None:
+        # Fan out per-stage events over SSE. Frontend accordion (commit 5)
+        # consumes these; today they're harmless dead events for the
+        # current frontend.
+        kind = event["event"]
+        stage_id = event["stage_id"]
+        stage_index = event["stage_index"]
+        payload = event["payload"]
+        if kind == "stage_started":
+            run.push(
+                "step",
+                {
+                    "step": f"step-stage-{stage_index + 1}",
+                    "status": "running",
+                    "stage_id": stage_id,
+                    "spec": payload["spec"],
+                },
+            )
+            # Mirror the current optimization_problem event so existing
+            # sec-optimization renders the per-stage problem too.
+            run.push("stage_started", event)
+        elif kind == "stage_program":
+            # Persist the per-stage ObjectiveProgram as a stage artifact so
+            # past-run replay / the reporter can surface WHICH residual
+            # formula this stage ran against — parallel to the top-level
+            # objective_program.json written for the whole run. Forward the
+            # event so the frontend accordion can render the LLM's stage-
+            # scoped rationale beside the iteration chart.
+            _save_stage_artifact(
+                run,
+                stage_id,
+                "objective_program.json",
+                {
+                    "name": payload.get("program_name"),
+                    "source": payload.get("program_source"),
+                    "expected_keys": payload.get("expected_keys"),
+                    "expected_targets": payload.get("expected_targets"),
+                    "rationale": payload.get("program_rationale"),
+                },
+            )
+            run.push("stage_program", event)
+        elif kind == "stage_iter":
+            # Forward each iteration under the legacy event name so the
+            # current chart keeps updating; also emit a stage-tagged
+            # event for the accordion.
+            run.push("optimization_iter", payload)
+            run.push("stage_iter", event)
+        elif kind == "stage_done":
+            _save_stage_artifact(run, stage_id, "result.json", payload["result"])
+            run.push(
+                "step",
+                {
+                    "step": f"step-stage-{stage_index + 1}",
+                    "status": "done",
+                    "stage_id": stage_id,
+                },
+            )
+            run.push("stage_done", event)
+        elif kind == "stage_failed":
+            _save_stage_artifact(run, stage_id, "result.json", payload["result"])
+            run.push(
+                "step",
+                {
+                    "step": f"step-stage-{stage_index + 1}",
+                    "status": "error",
+                    "stage_id": stage_id,
+                    "error": event["payload"].get("error", ""),
+                },
+            )
+            run.push("stage_failed", event)
+        elif kind == "stage_aborted":
+            # Judge-vetoed stage: optimizer succeeded but the LLM judge
+            # voted abort_plan. Persist the full StageResult (status=
+            # 'aborted', tuned artifacts populated, verdict attached) and
+            # emit a step frame with status='aborted' so the frontend pill
+            # reads distinctly from an optimizer failure.
+            _save_stage_artifact(run, stage_id, "result.json", payload["result"])
+            run.push(
+                "step",
+                {
+                    "step": f"step-stage-{stage_index + 1}",
+                    "status": "aborted",
+                    "stage_id": stage_id,
+                    "reason": event["payload"].get("reason", ""),
+                },
+            )
+            run.push("stage_aborted", event)
+        elif kind == "stage_skipped":
+            # Skipped stages still land a result.json so the frontend has
+            # something to render in the accordion instead of a hole.
+            _save_stage_artifact(
+                run,
+                stage_id,
+                "result.json",
+                {
+                    "stage_id": stage_id,
+                    "status": "skipped",
+                    "reason": payload.get("reason", ""),
+                },
+            )
+            run.push(
+                "step",
+                {
+                    "step": f"step-stage-{stage_index + 1}",
+                    "status": "skipped",
+                    "stage_id": stage_id,
+                    "reason": event["payload"].get("reason", ""),
+                },
+            )
+            run.push("stage_skipped", event)
+        elif kind == "stage_verdict":
+            # Judge annotation; the verdict rides on StageResult into
+            # result.json via stage_done, so no separate artifact is
+            # written. Forward the event only. Step 6 adds an
+            # attempt_index field so per-attempt verdicts stay
+            # distinguishable in the accordion.
+            run.push("stage_verdict", event)
+        elif kind == "stage_retry_attempting":
+            # Step 6: judge voted retry_same_stage and the orchestrator
+            # is about to loop. No artifact written — the previous
+            # attempt's data lives in the winning StageResult's
+            # prior_attempts once the loop exits. Frontend uses this
+            # event to update the accordion pill and reset per-iter
+            # buffers.
+            run.push("stage_retry_attempting", event)
+        elif kind == "stage_redesign_requested":
+            # A2b: judge voted next_action=redesign_topology on this
+            # stage. The orchestrator's retry loop still ACCEPTS the
+            # current attempt (so downstream stages have something to
+            # work with if we run out of redesign budget), but bubbles
+            # the vote up here so _run_post_confirm's outer loop can
+            # re-invoke the planner with the failing lattice + judge
+            # reason and re-run stages on a fresh topology. Only the
+            # FIRST stage to vote redesign in a given _stages_step pass
+            # wins — later stages voting the same way would clobber the
+            # first stage's failing_lattice with a further-downstream
+            # (potentially tuned-by-frozen-values) lattice that's less
+            # informative for the planner.
+            if run.pending_redesign_reason is None:
+                run.pending_redesign_reason = payload.get("reason") or (
+                    "stage judge requested a topology redesign but did not "
+                    "supply a reason"
+                )
+                failing = payload.get("failing_lattice")
+                if failing is not None:
+                    run.pending_redesign_failing_lattice = LatticeDesign.model_validate(
+                        failing
+                    )
+                run.pending_redesign_stage_id = stage_id
+            run.push("stage_redesign_requested", event)
+
+    try:
+        stage_runtime = resolve_report_llm_config()
+    except Exception:
+        stage_runtime = None
+
+    stage_results = run_stage_plan(
+        plan=plan,
+        lattice=run.lattice_design,
+        requirements=run.confirmed_requirements,
+        objectives=run.confirmed_requirements.objectives,
+        on_event=_on_event,
+        stop_event=run.stop_event,
+        random_evaluations=random_n,
+        bayes_evaluations=bayes_n,
+        seed=run.seed,
+        user_variables=run.user_variables,
+        runtime=stage_runtime,
+        judge=judge_stage_result,
+        max_stage_retries=max_stage_retries(run.config),
+        objective_program=_program_kwarg_for(run, run.optimization_problem),
+        coverage_sample=run.simulation_output,
+        **_backend_kwargs_for_run(run),
+    )
+    run.stage_results = stage_results
+
+    # Find the last stage that produced a real OptimizationResult; that
+    # stage's outputs become the top-level artifacts for byte-parity with
+    # the pre-orchestrator flow. Iterate in reverse to skip 'skipped'
+    # tails and land on the last 'ok' or 'failed' stage that has data.
+    terminal: StageResult | None = None
+    for r in reversed(stage_results):
+        if r.optimization_result is not None:
+            terminal = r
+            break
+
+    failed = next((stage for stage in stage_results if stage.status == "failed"), None)
+    if failed is not None:
+        run.push("step", {"step": "step-optimizer", "status": "error"})
+        raise ValueError(f"{failed.stage_id}: {failed.error}")
+
+    if terminal is None or terminal.status == "aborted":
+        # No stage produced a usable result; surface as optimizer error and
+        # skip best-solution + verification.
+        run.push("step", {"step": "step-optimizer", "status": "error"})
+        if terminal is not None and terminal.optimization_result is not None:
+            run.optimization_result = terminal.optimization_result
+            _save_artifact(
+                run,
+                "optimization.json",
+                terminal.optimization_result.model_dump(mode="json"),
+            )
+            run.push(
+                "optimization", terminal.optimization_result.model_dump(mode="json")
+            )
+        return
+
+    # Success path: terminal has a good OptimizationResult + tuned lattice.
+    # Persist the exact VOCS used in this stage, including any explicit knob selection.
+    if terminal.problem is not None:
+        run.optimization_problem = terminal.problem
+        _save_artifact(
+            run, "optimization_problem.json", terminal.problem.model_dump(mode="json")
+        )
+    terminal_starting_lattice = terminal.tuned_lattice or run.lattice_design
+
+    run.optimization_result = terminal.optimization_result
+    _save_artifact(
+        run,
+        "optimization.json",
+        terminal.optimization_result.model_dump(mode="json"),
+    )
+    run.push("step", {"step": "step-optimizer", "status": "done"})
+    run.push("optimization", terminal.optimization_result.model_dump(mode="json"))
+
+    if terminal.optimization_result.best_params:
+        _emit_best_solution(
+            run,
+            terminal.optimization_result,
+            lattice=terminal_starting_lattice,
+            tuned_simulation=terminal.simulation_result,
+        )
+        _verification_step(run)
+
+
+def _verification_step(run: Run) -> None:
+    """Re-run the tuned lattice through the verifier backend and emit an event.
+
+    Whether verification runs comes from plan_verification(run.config):
+    dev/prod default ON, test default OFF, verify_override wins. Runs
+    AFTER _emit_best_solution so any waiting cost sits behind the
+    primary result the user already sees. Failures never break the run
+    — they surface as summary.status="failed".
+    """
+    assert run.confirmed_requirements is not None
+    if run.tuned_lattice is None or run.tuned_simulation is None:
+        return
+
+    plan = plan_verification(
+        run.config,
+        periodic=is_periodic_run(run.confirmed_requirements),
+    )
+    if not plan.should_run:
+        return
+
+    available, reason = get_backend(plan.verifier_backend).is_available()
+    if not available:
+        skipped = VerificationSummary(
+            primary_backend=plan.primary_backend,
+            verifier_backend=plan.verifier_backend,
+            status="skipped",
+            agreement="unknown",
+            error=reason,
+        )
+        run.verification_summary = skipped
+        _save_artifact(run, "verification.json", skipped.model_dump(mode="json"))
+        return
+
+    run.push("step", {"step": "step-verification", "status": "running"})
+    summary = compute_verification(
+        beam_for_pipeline(run.confirmed_requirements),
+        run.tuned_lattice,
+        run.tuned_simulation,
+        plan,
+    )
+    run.verification_summary = summary
+    _save_artifact(run, "verification.json", summary.model_dump(mode="json"))
+    step_status = "done" if summary.status == "ok" else summary.status
+    run.push("step", {"step": "step-verification", "status": step_status})
+
+
+def _emit_best_solution(
+    run: Run,
+    result: OptimizationResult,
+    *,
+    lattice: LatticeDesign | None = None,
+    tuned_simulation: SimulationResult | None = None,
+) -> None:
+    """Re-simulate the tuned lattice from ``result.best_params`` and emit
+    the best-solution SSE event.
+
+    ``lattice`` names the base lattice apply_parameters writes into. The
+    default (None) uses ``run.lattice_design`` — the single-stage legacy
+    behavior. The multi-stage orchestrator passes the terminal stage's
+    starting lattice here so best_params (which are indexed against that
+    lattice's elements) land on the right magnets.
+    """
     assert run.lattice_design is not None
     assert run.confirmed_requirements is not None
+    base = lattice if lattice is not None else run.lattice_design
     run.push("step", {"step": "step-best", "status": "running"})
-    tuned = apply_parameters(run.lattice_design, result.best_params)
-    tuned = augment_lattice_units(run.confirmed_requirements.beam, tuned)
-    tuned_sim = simulate_design(run.confirmed_requirements.beam, tuned, seed=run.seed)
+    tuned = apply_parameters(base, result.best_params)
+    beam = beam_for_pipeline(run.confirmed_requirements)
+    tuned = augment_lattice_units(beam, tuned)
+    tuned_sim = tuned_simulation or simulate_design(
+        beam, tuned, seed=run.seed, **_backend_kwargs_for_run(run)
+    )
     run.tuned_lattice = tuned
     run.tuned_simulation = tuned_sim
     best_payload: dict = {
@@ -1210,10 +2823,10 @@ def _emit_best_solution(run: Run, result: OptimizationResult) -> None:
     # Hook for V3's autonomous loop: when BO didn't actually improve from the
     # planner seed, mark the run as a candidate for re-planning so the next
     # iteration can either try a topologically different design or widen the
-    # search. V2 surfaces the signal; the indefinite-loop wrapper in V3 acts on it.
+    # search. best_payload.replan_recommended rides on the best_solution SSE
+    # event; the indefinite-loop wrapper in V3 reads it from there.
     if quality_status == "partial":
         best_payload["replan_recommended"] = True
-        run.push("bo_replan_recommended", {"reason": quality_reason})
     _save_artifact(run, "best_solution.json", best_payload)
     run.push("section", {"id": "sec-best-solution"})
     run.push("best_solution", best_payload)
@@ -1225,12 +2838,10 @@ def _maybe_compute_chromaticity_on(
     run: Run, lattice: LatticeDesign
 ) -> Chromaticity | None:
     assert run.confirmed_requirements is not None
-    target = run.confirmed_requirements.target
-    has_target = target is not None and (
-        target.chromaticity_x is not None or target.chromaticity_y is not None
-    )
+    keys = run.objective_program.expected_keys if run.objective_program else []
+    has_chrom_target = bool(CHROMATICITY_KEYS.intersection(keys or []))
     has_sext = any(el.kind == "sextupole" for el in lattice.elements)
-    if not has_target and not has_sext:
+    if not has_chrom_target and not has_sext:
         return None
     try:
         return compute_chromaticity(run.confirmed_requirements, lattice, seed=run.seed)
@@ -1247,31 +2858,80 @@ def _report_step(run: Run) -> None:
         run.push("step", {"step": "step-reporter", "status": "skipped"})
         return
     run.push("step", {"step": "step-reporter", "status": "running"})
-    run.push("thinking", {"active": True, "step": "step-reporter"})
-    try:
-        config = resolve_report_llm_config()
-        output = generate_report(
-            requirements=run.confirmed_requirements,
-            lattice=run.lattice_design,
-            simulation=run.simulation_result,
-            optimization=run.optimization_result,
-            tuned_simulation=run.tuned_simulation,
-            config=config,
-            sparse_verdict=run.sparse_verdict,
-            chromaticity=run.tuned_chromaticity or run.chromaticity,
+    # Fast path: both lattice and beam were supplied as files, so the LLM
+    # never framed the run — build a deterministic report from run state
+    # instead of pretending to summarize prose we don't have. Periodic
+    # runs are also fast-path-shaped from the report's standpoint — there
+    # was no external beam to describe, and Elegant's matched=1 output is
+    # what the report renders; skip the LLM narrator for those too.
+    deterministic = run.lattice_file_path is not None and (
+        run.beam_file_path is not None or is_periodic_run(run.confirmed_requirements)
+    )
+    if deterministic:
+        try:
+            output = build_deterministic_report(
+                requirements=run.confirmed_requirements,
+                lattice=run.lattice_design,
+                simulation=run.simulation_result,
+                optimization=run.optimization_result,
+                tuned_simulation=run.tuned_simulation,
+                lattice_file_path=run.lattice_file_path,
+                beam_file_path=run.beam_file_path,
+                chromaticity=run.tuned_chromaticity or run.chromaticity,
+                stage_results=run.stage_results or None,
+                stage_plan=run.stage_plan,
+            )
+        except Exception as exc:
+            run.push("step", {"step": "step-reporter", "status": "error"})
+            run.push("report_error", {"message": str(exc)})
+            return
+    else:
+        run.push("thinking", {"active": True, "step": "step-reporter"})
+        try:
+            config = resolve_report_llm_config()
+            output = generate_report(
+                requirements=run.confirmed_requirements,
+                lattice=run.lattice_design,
+                simulation=run.simulation_result,
+                optimization=run.optimization_result,
+                tuned_simulation=run.tuned_simulation,
+                config=config,
+                sparse_verdict=run.sparse_verdict,
+                chromaticity=run.tuned_chromaticity or run.chromaticity,
+                stage_results=run.stage_results or None,
+                stage_plan=run.stage_plan,
+                objective_program=run.objective_program,
+            )
+        except Exception as exc:
+            run.push("step", {"step": "step-reporter", "status": "error"})
+            run.push("report_error", {"message": str(exc)})
+            return
+        finally:
+            run.push("thinking", {"active": False, "step": "step-reporter"})
+    if run.redesign_history:
+        if deterministic and any(
+            r["status"] == "applied" for r in run.redesign_history
+        ):
+            output.name = f"Redesigned line {run.lattice_design.name}"[:80]
+        history = "\n".join(
+            f"- {entry['message']} Reason: {entry['reason']}"
+            for entry in run.redesign_history
         )
-    except Exception as exc:
-        run.push("step", {"step": "step-reporter", "status": "error"})
-        run.push("report_error", {"message": str(exc)})
-        return
-    finally:
-        run.push("thinking", {"active": False, "step": "step-reporter"})
+        output.report = (
+            "## Lattice redesign history\n\n" + history + "\n\n" + output.report
+        )
     run.report_name = output.name
     _save_artifact(run, "report.json", output.model_dump(mode="json"))
     _save_artifact(run, "report.md", output.report)
-    run.push("step", {"step": "step-reporter", "status": "done"})
+    run.push(
+        "step",
+        {"step": "step-reporter", "status": "done", "deterministic": deterministic},
+    )
     run.push("section", {"id": "sec-results"})
-    run.push("report", output.model_dump(mode="json"))
+    payload = output.model_dump(mode="json")
+    if deterministic:
+        payload["deterministic"] = True
+    run.push("report", payload)
 
 
 class _NoCacheStatic(StaticFiles):

@@ -12,6 +12,28 @@
   <div class="header-inner">
     <span class="logo">Agentic Accelerator Design</span>
     <div class="header-spacer"></div>
+    <div class="mode-picker" id="mode-picker">
+      <button class="mode-picker-button" id="mode-picker-button" type="button" aria-haspopup="true" aria-expanded="false">
+        <span class="mode-picker-label">mode</span>
+        <span class="mode-picker-value" id="mode-picker-value">dev</span>
+        <span class="mode-picker-chevron">▾</span>
+      </button>
+      <div class="mode-picker-popover" id="mode-picker-popover" hidden role="menu">
+        <p class="mode-picker-help">The AI's behavior depends on the mode. Switch before starting a run.</p>
+        <button type="button" class="mode-option" data-mode="test" role="menuitem">
+          <span class="mode-option-name">test</span>
+          <span class="mode-option-desc">CI-sized, tiny budget cap (50), no retries. For automated checks.</span>
+        </button>
+        <button type="button" class="mode-option" data-mode="dev" role="menuitem">
+          <span class="mode-option-name">dev</span>
+          <span class="mode-option-desc">Local development. Budget cap 500, up to 3 retries per stage. Human confirms parsed requirements + budget before optimizing.</span>
+        </button>
+        <button type="button" class="mode-option" data-mode="hpc" role="menuitem">
+          <span class="mode-option-name">hpc</span>
+          <span class="mode-option-desc">Fully autonomous. Budget cap 100 000. AI runs for hours, days, or weeks with no human clicks. Meant for cluster deployments.</span>
+        </button>
+      </div>
+    </div>
     <button class="btn btn-outline" id="btn-past-runs">Past Runs ▾</button>
     <button class="btn btn-danger" id="btn-stop" disabled>■ Stop</button>
     <button class="btn btn-primary" id="btn-new">＋ New Design</button>
@@ -68,13 +90,90 @@
   </div>
 </div>
 
-<main>
+<div class="run-header-strip" id="run-header-strip" hidden aria-label="Run status">
+  <span class="run-pill run-pill-mode" id="run-pill-mode" hidden>
+    <span class="run-pill-label">mode</span>
+    <span class="run-pill-value" id="run-pill-mode-value">—</span>
+  </span>
+  <span class="run-pill run-pill-backend" id="run-pill-backend" hidden>
+    <span class="run-pill-label">backend</span>
+    <span class="run-pill-value" id="run-pill-backend-value">—</span>
+  </span>
+  <span class="run-pill run-pill-elapsed" id="run-pill-elapsed" hidden>
+    <span class="run-pill-icon">⏱</span>
+    <span class="run-pill-value" id="run-pill-elapsed-value">00:00</span>
+  </span>
+  <span class="run-pill run-pill-heartbeat" id="run-pill-heartbeat" hidden title="Heartbeat">
+    <span class="run-pill-icon run-pill-heartbeat-dot">●</span>
+  </span>
+  <span class="run-pill run-pill-connection" id="run-pill-connection" hidden>
+    <span class="run-pill-icon run-pill-conn-dot">●</span>
+    <span class="run-pill-value" id="run-pill-connection-value">connecting</span>
+  </span>
+</div>
+
+<div class="app-shell">
+
+  <aside class="rail rail-left" id="rail-left" aria-label="Pipeline overview">
+    <nav class="rail-pipeline" aria-label="Pipeline">
+      <h4 class="rail-heading">Pipeline</h4>
+      <ol class="tree-steps" id="pipeline-tree"></ol>
+    </nav>
+  </aside>
+
+  <main>
 
   <section id="sec-prompt" class="section visible">
     <div class="card">
-      <div class="card-title">Lattice Design Request</div>
-      <p class="card-subtitle">Describe the accelerator lattice you want to design. The pipeline will parse your requirements, design the lattice, and run Bayesian optimisation.</p>
-      <textarea id="prompt-input" placeholder="e.g. I need a FODO lattice to transport a 100 MeV proton beam with final beta functions matched to 3 m in both planes."></textarea>
+      <div class="card-title">The AI designs your accelerator</div>
+      <p class="card-subtitle">Describe the goal — the AI parses it, proposes a lattice, optimizes across stages, judges its own work, and iterates. In <strong>hpc</strong> mode it can run unattended for hours, days, or weeks. Upload a <code>.lte</code> file to start from an existing line, or ask the planner to design one.</p>
+      <textarea id="prompt-input" placeholder="e.g. 100 MeV proton beam, match β = 3 m in both planes at exit, quadrupoles only, keep the total length under 5 m."></textarea>
+
+      <div class="upload-row">
+        <label class="upload-field">
+          <span class="upload-field-label">Lattice (.lte, optional)</span>
+          <input type="file" id="upload-lattice" accept=".lte">
+          <span class="upload-field-status" id="upload-lattice-status" hidden></span>
+          <button type="button" class="upload-clear" id="upload-lattice-clear" hidden aria-label="Clear lattice">✕</button>
+        </label>
+        <label class="upload-field">
+          <span class="upload-field-label">Beam (.pkl, optional)</span>
+          <input type="file" id="upload-beam">
+          <span class="upload-field-status" id="upload-beam-status" hidden></span>
+          <button type="button" class="upload-clear" id="upload-beam-clear" hidden aria-label="Clear beam">✕</button>
+        </label>
+        <label id="line-picker" hidden>Elegant beamline <select id="lattice-line"></select></label>
+        <p class="upload-hint">Transport lines use Cheetah particle tracking. Matched periodic optics use Elegant.</p>
+      </div>
+
+      <div class="fast-path-preview" id="fast-path-preview" hidden></div>
+
+      <details class="vocs-override" id="vocs-override">
+        <summary>Advanced: VOCS override</summary>
+        <p class="vocs-help">Pin the exact variables and objectives the optimizer tunes, skipping the planner's auto-derivation. Variable names use <code>element.field</code> form (e.g. <code>QF.k1_1_per_m2</code>).</p>
+        <div class="vocs-block">
+          <div class="vocs-block-head">
+            <h5>Variables</h5>
+            <button type="button" class="btn btn-outline btn-sm" id="vocs-add-var">＋ Add variable</button>
+          </div>
+          <table class="vocs-var-table" id="vocs-var-table">
+            <thead>
+              <tr><th>Name</th><th>Lower</th><th>Upper</th><th>Initial</th><th></th></tr>
+            </thead>
+            <tbody id="vocs-var-tbody"></tbody>
+          </table>
+          <p class="vocs-empty" id="vocs-var-empty">No variables declared — the AI will derive them from the lattice.</p>
+        </div>
+        <div class="vocs-block">
+          <div class="vocs-block-head">
+            <h5>Objectives</h5>
+            <button type="button" class="btn btn-outline btn-sm" id="vocs-add-obj">＋ Add objective</button>
+          </div>
+          <ul class="vocs-obj-list" id="vocs-obj-list"></ul>
+          <p class="vocs-empty" id="vocs-obj-empty">No objectives override — the AI will use the prompt.</p>
+        </div>
+      </details>
+
       <div class="prompt-actions">
         <button class="btn btn-primary" id="btn-run">▶ Run Design Pipeline</button>
         <span class="prompt-example" id="btn-example">Use example prompt</span>
@@ -109,10 +208,7 @@
     </div>
   </section>
 
-  <div id="retry-banner" class="retry-banner hidden">
-    <span class="retry-banner-pill" id="retry-banner-pill"></span>
-    <span id="retry-banner-text"></span>
-  </div>
+  <!-- retry-banner + error-banner moved to right rail (C13). -->
 
   <section id="sec-lattice" class="section hidden">
     <div class="card">
@@ -125,6 +221,13 @@
     <div class="card">
       <div class="card-title">Optimization Budget</div>
       <div id="budget-body"></div>
+    </div>
+  </section>
+
+  <section id="sec-stages" class="section hidden">
+    <div class="card">
+      <div class="card-title">Stages</div>
+      <div id="stages-accordion"></div>
     </div>
   </section>
 
@@ -149,11 +252,24 @@
     </div>
   </section>
 
-  <div id="error-banner" class="error-banner hidden">
-    <strong>Error:</strong> <span id="error-msg"></span>
-  </div>
+  </main>
 
-</main>
+  <aside class="rail rail-right" id="rail-right" aria-label="Live activity">
+    <div id="retry-banner" class="retry-banner hidden">
+      <span class="retry-banner-pill" id="retry-banner-pill"></span>
+      <span id="retry-banner-text"></span>
+    </div>
+    <div id="error-banner" class="error-banner hidden">
+      <strong>Error:</strong> <span id="error-msg"></span>
+    </div>
+    <section class="rail-activity">
+      <h4 class="rail-heading">AI activity</h4>
+      <ol class="activity-feed" id="activity-feed"></ol>
+      <p class="activity-empty" id="activity-empty">The AI's decisions will stream here as it works.</p>
+    </section>
+  </aside>
+
+</div>
 
 <script src="/app.js"></script>
 </body>

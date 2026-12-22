@@ -1,5 +1,5 @@
-"""HTTP-layer integration tests for the multi-objective optimization (MOBO)
-wiring on v2-multiobjective.
+"""HTTP-layer integration tests for the current multi-objective optimization
+(MOBO) wiring.
 
 These tests do not exercise the BO inner loop or any LLM call. They seed
 result.json + best_solution.json + optimization.json + optimization_problem.json

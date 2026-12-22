@@ -29,6 +29,7 @@ from agentic_accelerator_design.simulation import (
     octupole_gradient_to_k3,
     sextupole_gradient_to_k2,
     simulate_design,
+    simulate_design_full,
     solenoid_field_to_k,
     total_energy_eV,
 )
@@ -439,3 +440,61 @@ def test_simulate_design_noise_floor_with_sextupole_below_five_percent():
     mean = sum(bx) / len(bx)
     spread = statistics.pstdev(bx) / mean
     assert spread < 0.05, f"beta_x sample noise {spread:.3%} exceeds 5% floor"
+
+
+def test_cheetah_r16_for_monoenergetic_beam_through_sector_bend_and_drift():
+    angle, length, drift = -0.4, 0.3, 0.7
+    lattice = LatticeDesign(
+        name="line",
+        elements=[
+            Dipole(name="B", length_m=length, bend_angle_rad=angle),
+            Drift(name="D", length_m=drift),
+        ],
+    )
+    tracked = simulate_design_full(_proton_beam(), lattice, backend="cheetah")
+    assert tracked.result.status == "ok"
+    start, bend, end = tracked.per_element_full
+    assert start.r16_m == 0
+    expected = length / angle * (1 - math.cos(angle))
+    assert bend.r16_m == pytest.approx(expected, rel=2e-6)
+    assert end.r16_m == pytest.approx(expected + drift * math.sin(angle), rel=2e-6)
+
+
+def test_accelerating_cavity_phase_is_in_radians():
+    beam = _proton_beam()
+    cavity = Cavity(
+        name="RF",
+        length_m=0.1,
+        voltage_V=1e6,
+        phase_rad=math.pi / 3,
+        frequency_Hz=1.3e9,
+    )
+    result = simulate_design(beam, LatticeDesign(name="line", elements=[cavity]))
+    assert result.status == "ok", result.error
+    # Positive RF voltage decelerates protons; 60 degrees gives half crest.
+    assert result.outgoing.energy_eV - result.incoming.energy_eV == pytest.approx(
+        -0.5e6, abs=150
+    )
+
+
+def test_transverse_deflecting_cavity_quarter_cycle_vertical_kick():
+    from agentic_accelerator_design.models import TransverseDeflectingCavity
+
+    beam = _proton_beam()
+    beam.bunch_length_m = 1e-6
+    cavity = TransverseDeflectingCavity(
+        name="TDC",
+        length_m=0,
+        voltage_V=1e5,
+        frequency_Hz=1e9,
+        phase_rad=math.pi / 2,
+        tilt_rad=math.pi / 2,
+    )
+    output = simulate_design_full(beam, LatticeDesign(name="line", elements=[cavity]))
+    assert output.result.status == "ok", output.result.error
+    pc = momentum_eV_over_c(
+        total_energy_eV(beam.particle, beam.energy_eV), beam.particle
+    )
+    assert output.outgoing_beam.mu_py.item() == pytest.approx(-1e5 / pc, rel=1e-3)
+    assert abs(output.outgoing_beam.mu_px.item()) < 1e-7
+    assert output.per_element_full[-1].r16_m is None
